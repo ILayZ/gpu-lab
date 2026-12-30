@@ -533,6 +533,64 @@ class SafetyTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     job.cleanup_quote_only()
 
+    def test_quote_unexpected_ids_survive_rename_and_omission_before_cleanup(self):
+        pod="123e4567-e89b-12d3-a456-426614174000"
+        name="madrona-bench-123"
+        env={"CONFIRM":job.QUOTE_CONFIRM,"GITHUB_REPOSITORY":"ILayZ/lumine2-fnaf","GITHUB_REF":"refs/heads/main",
+             "GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","LIUM_API_KEY":"fake"}
+        template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
+        feed={"count":1,"nodes":[self.node()]}
+        owned=dict(id=pod,pod_name=name)
+        renamed=dict(id=pod,pod_name="someone-else")
+        def keygen(cmd,**kwargs): Path(cmd[-1]+".pub").write_text("ssh-ed25519 fake")
+        scenarios=(
+            ("response-renamed",self.quote() | {"pod_id":pod},[[renamed]],"identity_mismatch_check_dashboard",True),
+            ("observed-renamed",self.quote(),[[owned],[renamed]],"identity_mismatch_check_dashboard",True),
+            ("response-omitted",self.quote() | {"pod_id":pod},[[],[],[]],"unknown_check_dashboard_do_not_retry",True),
+            ("malformed-id",self.quote() | {"pod_id":"malformed-sensitive-id"},[[],[],[]],"unknown_check_dashboard_do_not_retry",False),
+            ("error-response",job.LiumAPIError(409,"POST",unexpected_response=True,unexpected_ids=[pod]),[[renamed]],"identity_mismatch_check_dashboard",True),
+        )
+        for label,response,tail,expected,canonical in scenarios:
+            with self.subTest(label=label),tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
+                replies=iter([[template],[],feed,response]+tail)
+                observation=False
+                def mock_api(*args,**kwargs):
+                    nonlocal observation
+                    reply=next(replies)
+                    # On the cleanup read, inspect the receipt before the
+                    # renamed/omitted response can overwrite the observation.
+                    if args[0]=="/pods" and observation:
+                        saved=json.loads((Path(d)/"quote-only.json").read_text())
+                        if canonical:
+                            self.assertEqual(saved["unexpected_dry_run_pods"],[pod])
+                        else:
+                            self.assertTrue(saved["unexpected_dry_run_response"])
+                    if args[0]=="/executors/rent-by-spec" and label!="observed-renamed":
+                        observation=True
+                    elif args[0]=="/pods" and reply==[owned] and label=="observed-renamed":
+                        observation=True
+                    if isinstance(reply,Exception):
+                        raise reply
+                    return reply
+                with patch.object(job,"RESULTS",Path(d)),patch.object(job,"api",side_effect=mock_api) as api,patch.object(job.subprocess,"run",side_effect=keygen),patch.object(job.time,"sleep"),patch.object(job.signal,"signal"):
+                    with self.assertRaises(SystemExit):
+                        job.quote_only()
+                    receipt=json.loads((Path(d)/"quote-only.json").read_text())
+                    self.assertEqual(receipt["cleanup"],expected)
+                    self.assertIsNone(receipt["paid_rental"])
+                    if canonical:
+                        self.assertEqual(receipt["unexpected_dry_run_pods"],[pod])
+                    else:
+                        self.assertTrue(receipt["unexpected_dry_run_response"])
+                        self.assertNotIn("malformed-sensitive-id",json.dumps(receipt))
+                    self.assertFalse(any(c.args[0].endswith("/rent") or c.args[1:2]==("DELETE",) for c in api.call_args_list))
+
+    def test_error_response_pod_identity_is_canonical_and_not_raw(self):
+        pod="123e4567-e89b-12d3-a456-426614174000"
+        self.assertEqual(job.response_pod_identity(json.dumps({"error":{"pod_id":pod.upper()}}).encode()),(True,[pod]))
+        self.assertEqual(job.response_pod_identity(b'{"pod_id":"malformed-sensitive-id"}'),(True,[]))
+        self.assertEqual(job.response_pod_identity(b'{"pod_id":null}'),(False,[]))
+
     def test_quote_cleanup_only_recovers_after_interrupted_controller(self):
         pod="123e4567-e89b-12d3-a456-426614174000"
         name="madrona-bench-123"
