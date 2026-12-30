@@ -158,13 +158,28 @@ class SafetyTests(unittest.TestCase):
             self.assertEqual(len(posts),2)
             self.assertTrue(all(c.args[2].get("dry_run") is True for c in posts))
             self.assertTrue(all("idem" not in c.kwargs for c in posts))
-            self.assertTrue(all(c.args[2]["user_public_key"] == ["fake"] and c.args[2]["gpu_type"] == "RTX4090" for c in posts))
+            self.assertTrue(all(c.args[2]["user_public_key"] == "fake" and c.args[2]["gpu_type"] == "RTX 4090" for c in posts))
             self.assertTrue(all(c.args[2]["max_price_per_gpu_hour"]==.30 for c in posts))
         with self.assertRaises(RuntimeError):
             job.dryrun_quotes(self.quote() | {"pod_id":NODE})
         with self.assertRaises(RuntimeError):
             job.dryrun_quotes(self.quote() | {"dry_run":False})
         self.assertEqual(job.dryrun_quotes(self.quote(price=.31)),{})
+        self.assertEqual(job.dryrun_quotes(self.quote() | {"template_id": OTHER_NODE}),{NODE:.26})
+
+    def test_native_minimal_payload_and_static_validation_classification(self):
+        payload = job.dryrun_payload("fake", "123", False)
+        self.assertEqual(payload, {"dry_run":True,"pod_name":"madrona-bench-123",
+            "user_public_key":"fake","gpu_type":"RTX 4090","gpu_count":1,
+            "min_vram_gb":24,"min_ram_gb":24,"min_disk_gb":80,
+            "min_download_mbps":100,"max_price_per_gpu_hour":.30,"termination_hours":1})
+        self.assertEqual(job.dryrun_payload("fake","123",True),payload | {"rent_as_spot":True})
+        data={"detail":[{"loc":["__root__"],"type":"value_error",
+            "msg":"Value error, template_id or dockerfile_content secret-test",
+            "input":"secret-test","ctx":{"error":"secret-test"}}]}
+        result=job.safe_validation_fields(json.dumps(data).encode())
+        self.assertEqual(result,[{"loc":["__root__"],"type":"value_error","reason":"template_or_dockerfile"}])
+        self.assertNotIn("secret-test",json.dumps(result))
 
     def test_sanitized_error_metadata_and_definite_denial_allowlist(self):
         rid="123e4567-e89b-12d3-a456-426614174000"
