@@ -71,7 +71,9 @@ def safe_error_fields(raw, header_request_id=None):
     detail = body.get("detail")
     error = nested if isinstance(nested, dict) else detail if isinstance(detail, dict) else body
     code = error.get("code")
-    if not isinstance(code, str) or code not in KNOWN_ERROR_CODES:
+    contradictory = any(("success" in d and d["success"] is not False) or d.get("pod_id") is not None
+                        for d in (body, error))
+    if contradictory or not isinstance(code, str) or code not in KNOWN_ERROR_CODES:
         code = None
     request_id = error.get("request_id") or body.get("request_id") or header_request_id
     if not isinstance(request_id, str) or not re.fullmatch(r"[a-fA-F0-9]{16,64}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", request_id):

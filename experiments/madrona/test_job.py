@@ -132,6 +132,13 @@ class SafetyTests(unittest.TestCase):
         self.assertTrue(err.definitely_rejected_rent())
         self.assertEqual(err.diagnostic(),{"http_status":409,"error_code":"node_unavailable","request_id":rid})
         self.assertEqual(job.safe_error_fields(b'{"error":{"code":"secret","request_id":"secret"}}'),(None,None))
+        for contradictory in ({"success":True,"error":{"code":"node_unavailable"}},
+                              {"pod_id":rid,"error":{"code":"node_unavailable"}},
+                              {"error":{"code":"node_unavailable","success":True}},
+                              {"error":{"code":"node_unavailable","pod_id":rid}}):
+            code,_=job.safe_error_fields(json.dumps(contradictory).encode())
+            self.assertIsNone(code)
+            self.assertFalse(job.LiumAPIError(409,"POST",code).definitely_rejected_rent())
         self.assertFalse(job.LiumAPIError(409,"POST","idempotency_outcome_unknown").definitely_rejected_rent())
         self.assertFalse(job.LiumAPIError(500,"POST","node_unavailable").definitely_rejected_rent())
         self.assertFalse(job.LiumAPIError(409,"POST").definitely_rejected_rent())
