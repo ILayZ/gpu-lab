@@ -1,0 +1,55 @@
+name: Synthetic graphics CPU smoke
+on:
+  push:
+    branches:
+      - dot/gp102-graphics-smoke
+    paths:
+      - 'experiments/graphics_smoke/**'
+      - '.github/workflows/graphics-smoke.yml'
+  pull_request:
+    paths:
+      - 'experiments/graphics_smoke/**'
+      - '.github/workflows/graphics-smoke.yml'
+permissions:
+  contents: read
+jobs:
+  graphics-software:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install software graphics on ephemeral CPU runner
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libx11-dev libgl-dev libglx-dev libvulkan-dev mesa-vulkan-drivers libgl1-mesa-dri xvfb xauth
+      - name: Unit tests and fail closed without display
+        working-directory: experiments/graphics_smoke
+        run: python3 -m unittest -v test_smoke
+      - name: Real software graphics and deliberately rejected hardware mode
+        working-directory: experiments/graphics_smoke
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          xvfb-run -a -s '-screen 0 640x480x24' python3 run.py --isolated-display --software-ci --out results/software
+          if xvfb-run -a -s '-screen 0 640x480x24' python3 run.py --isolated-display --out results/rejected-hardware; then
+            echo 'Unexpected hardware success on CPU-only runner' >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          software = json.loads(Path("results/software/report.json").read_text())
+          rejected = json.loads(Path("results/rejected-hardware/report.json").read_text())
+          assert software["status"] == "complete" and software["hardware_verified"] is False
+          assert rejected["status"] == "blocked" and rejected["hardware_verified"] is False
+          print("Actual CPU diagnostic complete; hardware mode rejected.")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: graphics-smoke-cpu
+          path: experiments/graphics_smoke/results/
+          if-no-files-found: ignore
+          retention-days: 7
