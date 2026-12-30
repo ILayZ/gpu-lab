@@ -25,7 +25,7 @@ DELETE_RESERVE = 30
 MAX_BYTES = 40 * 1024 * 1024
 # Fixed safe filenames for the first supported experiment. Do not fetch
 # env, credentials, private keys, arbitrary paths or game footage.
-FILES = re.compile(r"(?:apt(?:-cuda)?|build|clone|cmake-install|configure|install|nvrtc-(?:sources|witness)|remote|gpu-smoke|(?:cpu|gpu|render)-[0-9]{1,6})\.log|(?:cpu|gpu|render)-[0-9]{1,6}\.json|gpu-smoke\.json|(?:gpu|gpu-telemetry|stages)\.csv|gpu-telemetry\.err|(?:cuda-ldd|cuda-link|cuda-packages|nvcc|submodules|versions)\.txt|exit\.json")
+FILES = re.compile(r"(?:apt(?:-cuda)?|build|clone|cmake-install|configure|install|nvrtc-(?:sources|witness)|remote|gpu-smoke|(?:cpu|gpu|render)-[0-9]{1,6})\.log|(?:cpu|gpu|render)-[0-9]{1,6}\.json|gpu-smoke\.json|(?:gpu|gpu-telemetry|stages)\.csv|gpu-telemetry\.err|(?:cuda-ldd|cuda-link|cuda-packages|nvcc|submodules|versions)\.txt|exit\.json|aloma-report\.(?:json|log)")
 
 @dataclass(frozen=True)
 class Owned:
