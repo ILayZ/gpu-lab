@@ -67,4 +67,7 @@ if [[ -f results/gpu-256.json ]]; then
         fi
     done
 fi
-test -f results/gpu-256.json
+for n in 1 64 256; do
+    test -f "results/cpu-$n.json" && test -f "results/gpu-$n.json" || exit 1
+done
+test -f results/gpu-smoke.json

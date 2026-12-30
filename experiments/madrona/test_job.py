@@ -1,4 +1,6 @@
+import datetime as dt
 import io
+import json
 import os
 from pathlib import Path
 import tarfile
@@ -18,13 +20,13 @@ class SafetyTests(unittest.TestCase):
                     price_per_gpu_hour=.26, disk_free_gb=246, ram_gb=31, cuda_driver="13.2")
 
     def test_exact_offer(self):
-        self.assertEqual(job.validate_offer([self.node()])["id"], job.NODE)
+        self.assertEqual(job.validate_offer({"count":1,"nodes":[self.node()]})["id"], job.NODE)
         for k, v in (("id", "other"), ("country_code", "ES"), ("city", "Paris"),
                      ("price_per_gpu_hour", .27), ("available_now", False),
                      ("gpu_memory_gb", 48), ("min_rentable_gpu_count", 2),
                      ("disk_free_gb", 10), ("tier", "secure")):
             with self.subTest(k=k), self.assertRaises(RuntimeError):
-                job.validate_offer([self.node() | {k: v}])
+                job.validate_offer({"count":1,"nodes":[self.node() | {k: v}]})
 
     def test_template(self):
         row = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch", docker_image_tag=job.TAG)
@@ -63,13 +65,15 @@ class SafetyTests(unittest.TestCase):
                "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
         template = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch",
                         docker_image_tag=job.TAG)
-        calls = [[self.node()], [template], rent_response]
+        calls = [{"count":1,"nodes":[self.node()]}, [template], [], rent_response]
         if schedule_response is not None:
-            calls += [schedule_response, {}]
+            calls += [schedule_response, {}, [], {"pod_id": "123e4567-e89b-12d3-a456-426614174000", "removed": True, "billed_seconds": 10, "total": .001}]
+        else:
+            calls += [[]] * 6
         def fake_keygen(cmd, **kwargs):
             Path(cmd[-1] + ".pub").write_text("ssh-ed25519 fake")
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, env, clear=True):
-            with patch.object(job, "RESULTS", Path(d)), patch.object(job, "api", side_effect=calls) as api, patch.object(job.subprocess, "run", side_effect=fake_keygen):
+            with patch.object(job, "RESULTS", Path(d)), patch.object(job, "api", side_effect=calls) as api, patch.object(job.subprocess, "run", side_effect=fake_keygen), patch.object(job.time,"sleep"):
                 with self.assertRaises(RuntimeError):
                     job.main()
                 return api.call_args_list, (Path(d) / "controller.json").read_text()
@@ -78,15 +82,57 @@ class SafetyTests(unittest.TestCase):
         pod = "123e4567-e89b-12d3-a456-426614174000"
         calls, receipt = self._lifecycle({"success": True, "pod_id": pod},
                                          RuntimeError("schedule failed"))
-        self.assertEqual(len(calls), 5)
-        self.assertEqual(calls[-1].args[:2], (f"/pods/{pod}", "DELETE"))
-        self.assertIn("delete_request_accepted", receipt)
+        self.assertEqual(len(calls), 8)
+        self.assertEqual(calls[-3].args[:2], (f"/pods/{pod}?expected_name=madrona-bench-123", "DELETE"))
+        self.assertIn("verified_absent", receipt)
+        self.assertIn("billed_seconds", receipt)
 
     def test_ambiguous_rent_never_retried_or_deleted_by_name(self):
         calls, receipt = self._lifecycle(RuntimeError("lost response"))
-        self.assertEqual(len(calls), 3)
-        self.assertEqual(calls[-1].args[:2], (f"/executors/{job.NODE}/rent", "POST"))
+        self.assertEqual(len(calls), 10)
+        self.assertEqual(calls[3].args[:2], (f"/executors/{job.NODE}/rent", "POST"))
+        self.assertTrue(all(c.args==("/pods",) for c in calls[4:]))
         self.assertIn("unknown_check_dashboard_do_not_retry", receipt)
+
+    def test_documented_pod_fields(self):
+        for v in ("1", 1):
+            self.assertTrue(job.exactly_one_gpu(v))
+        for v in (True, "2", 2, 1.0, None):
+            self.assertFalse(job.exactly_one_gpu(v))
+        now = dt.datetime.now(dt.timezone.utc)
+        self.assertIsNone(job.check_price({"status":"STARTING","price":None},now))
+        self.assertEqual(job.check_price({"status":"RUNNING","price":.26},now),.26)
+        for obj in ({"status":"RUNNING","price":None},{"price":.28},
+                    {"price":.26,"pending_price":.35,"price_change_effective_at":now.isoformat()}):
+            with self.assertRaises(RuntimeError):
+                job.check_price(obj,now)
+
+    def test_reconcile_only_exact_new_pod(self):
+        now=dt.datetime.now(dt.timezone.utc)
+        pod="123e4567-e89b-12d3-a456-426614174000"
+        row=dict(id=pod,pod_name="madrona-bench-123",gpu_count="1",executor_id=job.NODE,created_at=now.isoformat())
+        self.assertEqual(job.match_new_pod([row],"madrona-bench-123",now),pod)
+        self.assertIsNone(job.match_new_pod([row],"unrelated",now))
+        for rows in ([row,row],[row|{"executor_id":"wrong"}],[row|{"created_at":(now-dt.timedelta(days=1)).isoformat()}],[row|{"gpu_count":"2"}]):
+            with self.assertRaises(RuntimeError):
+                job.match_new_pod(rows,"madrona-bench-123",now)
+
+    def test_report_rejects_bad_rate_and_missing_backend(self):
+        r=dict(backend="gpu",worlds=1,steps_per_repeat=10,repeats=1,agents_per_world=2,
+               warmup_steps=20,seed=17,world_seed=5,auto_reset=True,render=False,
+               upstream=bench.UPSTREAM,engine=bench.ENGINE,seconds=[2.0],
+               world_steps_per_s=[5.0],median_world_steps_per_s=5.0,gpu_name="NVIDIA RTX 4090")
+        with tempfile.TemporaryDirectory() as d:
+            f=Path(d)/"gpu-smoke.json"
+            f.write_text(json.dumps(r))
+            job.validate_report(f,"gpu",1,10,1)
+            for changed in ({"backend":"cpu"},{"world_steps_per_s":[6]},{"gpu_name":"RTX 3090"}):
+                f.write_text(json.dumps(r|changed))
+                with self.assertRaises(RuntimeError):
+                    job.validate_report(f,"gpu",1,10,1)
+            f.write_text(json.dumps(r))
+            with self.assertRaises(FileNotFoundError):
+                job.validate_matched_results(Path(d))
 
     def test_archive(self):
         def make(name, symlink=False):
