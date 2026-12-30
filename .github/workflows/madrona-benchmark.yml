@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       confirmation:
-        description: 'Leave blank for free validation; exactly rent Grenoble 4090 1h for one paid run.'
+        description: 'Leave blank for free validation; exactly rent cheapest RTX4090 1h max $0.30 for one paid run.'
         type: string
         required: false
         default: ''
@@ -73,8 +73,8 @@ jobs:
           path: experiments/madrona/results-cuda/
           if-no-files-found: ignore
           retention-days: 7
-  grenoble:
-    if: github.event_name == 'workflow_dispatch' && inputs.confirmation == 'rent Grenoble 4090 1h' && github.repository == 'ILayZ/lumine2-fnaf' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+  single-gpu:
+    if: github.event_name == 'workflow_dispatch' && inputs.confirmation == 'rent cheapest RTX4090 1h max $0.30' && github.repository == 'ILayZ/lumine2-fnaf' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
     environment: lium-lumine2
     concurrency:
       group: madrona-grenoble-rental
@@ -90,7 +90,7 @@ jobs:
           cd experiments/madrona
           python3 -m unittest -v test_job
           bash -n run.sh
-      - name: Rent exactly one Grenoble GPU, run and delete
+      - name: Rent exactly one selected GPU, run and delete
         env:
           LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
           CONFIRM: ${{ inputs.confirmation }}
@@ -104,7 +104,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: madrona-grenoble-results
+          name: madrona-gpu-results
           path: experiments/madrona/results/
           if-no-files-found: ignore
           retention-days: 7

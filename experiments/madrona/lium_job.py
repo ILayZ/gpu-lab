@@ -1,7 +1,8 @@
-"""One exact Grenoble rental, with provider-side TTL and unconditional cleanup.
+"""One globally selected Lium 4090 rental, with TTL and unconditional cleanup.
 No secret is forwarded to the isolated benchmark host.
 """
 import datetime as dt
+from decimal import Decimal
 import io
 import ipaddress
 import json
@@ -24,10 +25,10 @@ import urllib.parse
 import uuid
 
 API = "https://lium.io/api"
-NODE = "b76fbf9d-d729-4b0f-8e51-6f09b33414d6"
+MAX_PRICE = .30
 TEMPLATE = "337fa40e-c9fd-4743-9698-6973d88e0dfc"
 TAG = "2.12.0-py3.12-cuda12.6-devel-ubuntu24.04-dind-lium1"
-CONFIRM = "rent Grenoble 4090 1h"
+CONFIRM = "rent cheapest RTX4090 1h max $0.30"
 HERE = Path(__file__).resolve().parent
 RESULTS = HERE / "results"
 REMOTE = "/tmp/madrona-bench"
@@ -60,26 +61,72 @@ def api(path, method="GET", body=None, key=None, idem=None):
         raise RuntimeError(f"Lium API HTTP {e.code} ({method})") from None
 
 
+def finite_number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def at_least(value, minimum):
+    return finite_number(value) and value >= minimum
+
+
+def cuda_supported(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?", value):
+        return False
+    return tuple(map(int, value.split(".")[:2])) >= (12, 6)
+
+
+def valid_price(price):
+    return finite_number(price) and 0 < price <= MAX_PRICE
+
+
 def validate_offer(feed):
+    """Select one globally available exact 24 GB card; never lease a cluster."""
     if not isinstance(feed, dict) or not isinstance(feed.get("nodes"), list):
         raise RuntimeError("unexpected public inventory envelope")
     rows = feed["nodes"]
     if feed.get("count") != len(rows) or not all(isinstance(n, dict) for n in rows):
         raise RuntimeError("unexpected public inventory")
-    found = [n for n in rows if n.get("id") == NODE]
-    if len(found) != 1:
-        raise RuntimeError("Grenoble unavailable")
-    n = found[0]
-    if not (n.get("country_code") == "FR" and n.get("city") == "Saint-Martin-le-Vinoux"
-            and n.get("gpu_model") == "RTX 4090" and n.get("gpu_memory_gb") == 24
-            and n.get("tier") == "spot" and n.get("available_now") is True
-            and n.get("available_gpu_count", 0) >= 1
-            and n.get("min_rentable_gpu_count") == 1
-            and 0 < n.get("price_per_gpu_hour", 99) <= .26
-            and n.get("disk_free_gb", 0) >= 80
-            and n.get("ram_gb", 0) >= 24 and float(n.get("cuda_driver") or 0) >= 12.6):
-        raise RuntimeError("specific offer no longer fits; no rental")
-    return n
+    candidates = []
+    seen = set()
+    for n in rows:
+        try:
+            node_id = str(uuid.UUID(n["id"]))
+        except (KeyError, ValueError, TypeError, AttributeError):
+            continue
+        if node_id in seen:
+            raise RuntimeError("duplicate node identity in inventory")
+        seen.add(node_id)
+        if not (n.get("gpu_model") == "RTX 4090" and n.get("gpu_memory_gb") == 24
+                and n.get("available_now") is True
+                and at_least(n.get("available_gpu_count"), 1)
+                and type(n.get("min_rentable_gpu_count")) is int
+                and n["min_rentable_gpu_count"] == 1
+                and at_least(n.get("disk_free_gb"), 80)
+                and at_least(n.get("ram_gb"), 24)
+                and cuda_supported(n.get("cuda_driver"))):
+            continue
+        tier = n.get("tier")
+        listed = n.get("price_per_gpu_hour")
+        spot = n.get("spot_price_per_gpu_hour")
+        # OpenAPI: Spot node rents at listed rate, Secure node can use its
+        # separately available Spot offer only when explicitly requested.
+        offers = []
+        if tier in ("secure", "spot") and valid_price(listed):
+            offers.append((listed, tier == "spot", tier))
+        if tier == "secure" and valid_price(spot) and at_least(n.get("spot_available_gpu_count"), 1):
+            offers.append((spot, True, "spot"))
+        for price, rent_as_spot, rented_tier in offers:
+            candidates.append({**n, "id": node_id, "selected_price": price,
+                               "rent_as_spot": rent_as_spot, "selected_tier": rented_tier})
+    if not candidates:
+        raise RuntimeError("no qualifying worldwide 4090 at <= $0.30/h; no rental")
+    def order(n):
+        reliability = n.get("reliability_score")
+        return (n["selected_price"], n["rent_as_spot"],
+                -(reliability if finite_number(reliability) else -1),
+                not bool(n.get("city") and n.get("country_code")), -n["disk_free_gb"],
+                n["id"])
+    return min(candidates, key=order)
 
 
 def validate_template(rows):
@@ -140,13 +187,17 @@ def pod_name(run_id):
     return "madrona-bench-" + run_id
 
 
-def provision_payload(pubkey, run_id):
+def provision_payload(pubkey, run_id, offer):
+    if not valid_price(offer.get("selected_price")):
+        raise ValueError("quote exceeds the rental cap")
+    # Lium permits increases up to $0.01 above expected price. Clamp the
+    # expected price to $0.29 so even that tolerance cannot exceed $0.30.
     return {"pod_name": pod_name(run_id), "user_public_key": pubkey,
             "template_id": TEMPLATE, "gpu_count": 1, "termination_hours": 1,
             "enable_jupyter": False, "enable_backups": False,
             "initial_port_count": 0, "move_on_failed_start": False,
-            "rent_as_spot": True, "skip_add_agent_ssh_key": True,
-            "expected_price_per_gpu_hour": .26, "reserved": False}
+            "rent_as_spot": offer["rent_as_spot"], "skip_add_agent_ssh_key": True,
+            "expected_price_per_gpu_hour": float(min(Decimal(str(offer["selected_price"])), Decimal("0.29"))), "reserved": False}
 
 
 
@@ -171,7 +222,7 @@ def list_pods(key):
     return rows
 
 
-def match_new_pod(rows, name, started):
+def match_new_pod(rows, name, started, node):
     # Unique name preflight, exact node, time and UUID. Never delete using a name alone.
     matches = [r for r in rows if r.get("pod_name") == name]
     if not matches:
@@ -181,18 +232,18 @@ def match_new_pod(rows, name, started):
     row = matches[0]
     assert row.get("pod_name") == name
     template = row.get("template") or {}
-    if (row.get("executor_id") != NODE or not exactly_one_gpu(row.get("gpu_count"))
+    if (row.get("executor_id") != node or not exactly_one_gpu(row.get("gpu_count"))
             or not row.get("created_at") or not started - dt.timedelta(seconds=30) <= utc(row["created_at"]) <= dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=30)
             or (template.get("id") is not None and template["id"] != TEMPLATE)):
         raise RuntimeError("pod identity cannot be reconciled")
     return str(uuid.UUID(row["id"]))
 
 
-def recover_pod(key, name, started):
+def recover_pod(key, name, started, node):
     # The only paid POST was sent once; read-after-error cannot create a second pod.
     for _ in range(6):
         try:
-            pod = match_new_pod(list_pods(key), name, started)
+            pod = match_new_pod(list_pods(key), name, started, node)
             if pod:
                 return pod
         except (RuntimeError, ValueError, KeyError, OSError):
@@ -240,11 +291,11 @@ def check_price(status, end_at):
     price = status.get("price")
     if price is None and status.get("status") != "RUNNING":
         return None
-    if type(price) not in (int, float) or not 0 < price <= .27:
+    if type(price) not in (int, float) or not valid_price(price):
         raise RuntimeError("unexpected billed hourly rate")
     for value, when in (("pending_price", "price_change_effective_at"), ("intro_normal_price", "intro_ends_at")):
         rate = status.get(value)
-        if rate is not None and (type(rate) not in (int, float) or not 0 < rate <= .27):
+        if rate is not None and (type(rate) not in (int, float) or not valid_price(rate)):
             if not status.get(when) or utc(status[when]) <= end_at:
                 raise RuntimeError("price increase overlaps rental")
     return price
@@ -324,8 +375,13 @@ def cleanup_only():
     if receipt.get("state") == "not_rented":
         return
     name = pod_name(run_id)
-    if (receipt.get("node") != NODE or receipt.get("template") != TEMPLATE
-            or receipt.get("template_tag") != TAG or receipt.get("pod_name") != name):
+    try:
+        node = str(uuid.UUID(receipt["node"]))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise SystemExit("Receipt node identity invalid; inspect dashboard") from None
+    if (receipt.get("template") != TEMPLATE or receipt.get("template_tag") != TAG
+            or receipt.get("pod_name") != name or not valid_price(receipt.get("quote_usd_per_hour"))
+            or receipt.get("selected_tier") not in {"secure", "spot"}):
         raise SystemExit("Receipt identity invalid; inspect dashboard")
     if receipt.get("cleanup") == "identity_mismatch_check_dashboard":
         raise SystemExit("Previous cleanup name guard refused; inspect dashboard")
@@ -336,7 +392,7 @@ def cleanup_only():
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     pod = receipt.get("pod_id")
     if pod is None:
-        pod = recover_pod(key, name, utc(receipt["request_utc"]))
+        pod = recover_pod(key, name, utc(receipt["request_utc"]), node)
     if pod is None:
         receipt["cleanup"] = "unknown_check_dashboard_do_not_retry"
         save_receipt(receipt)
@@ -354,13 +410,20 @@ def main():
     run_id, key = checked_context()
     RESULTS.mkdir(exist_ok=True)
     data = api("/public/v1/nodes")
-    validate_offer(data)
+    offer = validate_offer(data)
+    node = offer["id"]
     validate_template(api("/templates", key=key))
     name = pod_name(run_id)
     if any(p.get("pod_name") == name for p in list_pods(key)):
         raise RuntimeError("experiment name already exists; refusing new rent")
-    receipt = {"node": NODE, "template": TEMPLATE, "template_tag": TAG,
-               "quote_usd_per_hour": .26, "max_requested_hours": 1,
+    receipt = {"node": node, "template": TEMPLATE, "template_tag": TAG,
+               "quote_usd_per_hour": offer["selected_price"], "price_cap_usd_per_hour": MAX_PRICE,
+               "selected_tier": offer["selected_tier"], "selected_model": offer["gpu_model"],
+               "selected_gpu_memory_gb": offer["gpu_memory_gb"], "selected_gpu_count": 1,
+               "selected_city": offer.get("city"), "selected_region": offer.get("region_name") or offer.get("region"),
+               "selected_country": offer.get("country_code"), "selected_ram_gb": offer["ram_gb"],
+               "selected_disk_free_gb": offer["disk_free_gb"], "selected_cuda_driver": offer["cuda_driver"],
+               "max_requested_hours": 1,
                "state": "not_rented", "cleanup": "not_needed"}
     save_receipt(receipt)
     pod_id = None
@@ -377,8 +440,8 @@ def main():
             end_at = started + dt.timedelta(minutes=54)
             receipt.update(state="rent_requested", pod_name=name, request_utc=started.isoformat())
             save_receipt(receipt)
-            resp = api(f"/executors/{NODE}/rent", "POST",
-                       provision_payload(priv.with_suffix(".pub").read_text().strip(), run_id),
+            resp = api(f"/executors/{node}/rent", "POST",
+                       provision_payload(priv.with_suffix(".pub").read_text().strip(), run_id, offer),
                        key, idem="madrona-" + run_id)
             if resp.get("success") is not True:
                 raise RuntimeError("rental not confirmed; inspect account before retry")
@@ -396,7 +459,7 @@ def main():
             save_receipt(receipt)
             # Confirm the paid asset, and do not move or automatically retry.
             while True:
-                if status.get("executor_id") != NODE or not exactly_one_gpu(status.get("gpu_count")) or status.get("pod_name") != name or str(status.get("rental_tier") or "spot").lower() != "spot":
+                if status.get("executor_id") != node or not exactly_one_gpu(status.get("gpu_count")) or status.get("pod_name") != name or str(status.get("rental_tier") or offer["selected_tier"]).lower() != offer["selected_tier"]:
                     raise RuntimeError("wrong rented node")
                 price = check_price(status, end_at)
                 if price is not None:
@@ -461,7 +524,7 @@ def main():
             # Reconcile a lost paid response using the preflight-unique name, exact
             # node, UUID and creation window. Never repeat the rent.
             if pod_id is None and started is not None:
-                pod_id = recover_pod(key, name, started)
+                pod_id = recover_pod(key, name, started, node)
                 if pod_id:
                     receipt.update(pod_id=pod_id, recovered_after_ambiguous_rent=True)
             if pod_id:

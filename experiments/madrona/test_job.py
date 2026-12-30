@@ -11,22 +11,55 @@ from unittest.mock import patch
 import bench
 import lium_job as job
 
+NODE = 'b76fbf9d-d729-4b0f-8e51-6f09b33414d6'
+OTHER_NODE = '60f40ce2-0dcf-4438-9788-6f65cedc3178'
+
 
 class SafetyTests(unittest.TestCase):
     def node(self):
-        return dict(id=job.NODE, country_code="FR", city="Saint-Martin-le-Vinoux",
+        return dict(id=NODE, country_code="FR", city="Saint-Martin-le-Vinoux",
                     gpu_model="RTX 4090", gpu_memory_gb=24, tier="spot",
                     available_now=True, available_gpu_count=1, min_rentable_gpu_count=1,
                     price_per_gpu_hour=.26, disk_free_gb=246, ram_gb=31, cuda_driver="13.2")
 
-    def test_exact_offer(self):
-        self.assertEqual(job.validate_offer({"count":1,"nodes":[self.node()]})["id"], job.NODE)
-        for k, v in (("id", "other"), ("country_code", "ES"), ("city", "Paris"),
-                     ("price_per_gpu_hour", .27), ("available_now", False),
+    def test_exact_offer_requirements_without_geography(self):
+        node = self.node()
+        self.assertEqual(job.validate_offer({"count":1,"nodes":[node]})["id"], NODE)
+        foreign = node | {"id":OTHER_NODE,"country_code":"US","city":"New York","price_per_gpu_hour":.20}
+        self.assertEqual(job.validate_offer({"count":2,"nodes":[node,foreign]})["id"],OTHER_NODE)
+        for k, v in (("id", "invalid"), ("price_per_gpu_hour", .31), ("available_now", False),
                      ("gpu_memory_gb", 48), ("min_rentable_gpu_count", 2),
-                     ("disk_free_gb", 10), ("tier", "secure")):
+                     ("disk_free_gb", 79), ("ram_gb",23), ("cuda_driver","12.5"), ("tier","unknown"),
+                     ("gpu_model","RTX 4090 48GB"), ("available_gpu_count",0), ("price_per_gpu_hour",float("nan"))):
             with self.subTest(k=k), self.assertRaises(RuntimeError):
-                job.validate_offer({"count":1,"nodes":[self.node() | {k: v}]})
+                job.validate_offer({"count":1,"nodes":[node | {k:v}]})
+
+    def test_secure_regular_and_spot_price_selection(self):
+        node=self.node()
+        secure=node | {"id":OTHER_NODE,"tier":"secure","price_per_gpu_hour":.30,"spot_price_per_gpu_hour":.21,"spot_available_gpu_count":1}
+        selected=job.validate_offer({"count":2,"nodes":[node,secure]})
+        self.assertEqual((selected["id"],selected["selected_price"],selected["rent_as_spot"],selected["selected_tier"]),(OTHER_NODE,.21,True,"spot"))
+        secure["spot_available_gpu_count"]=0
+        self.assertEqual(job.validate_offer({"count":2,"nodes":[node,secure]})["id"],NODE)
+        selected=job.validate_offer({"count":1,"nodes":[secure]})
+        self.assertEqual((selected["selected_price"],selected["rent_as_spot"],selected["selected_tier"]),(.30,False,"secure"))
+        payload=job.provision_payload("ssh-ed25519 fake","123",selected)
+        self.assertEqual(payload["expected_price_per_gpu_hour"],.29)
+        self.assertFalse(payload["rent_as_spot"])
+
+    def test_equal_rate_prefer_secure_then_reliability_and_disk(self):
+        node=self.node()
+        secure=node | {"id":OTHER_NODE,"tier":"secure"}
+        selected=job.validate_offer({"count":2,"nodes":[node,secure]})
+        self.assertEqual(selected["id"],OTHER_NODE)
+        secure["tier"]="spot"
+        secure["reliability_score"]=99
+        self.assertEqual(job.validate_offer({"count":2,"nodes":[node,secure]})["id"],OTHER_NODE)
+        secure["reliability_score"]=None
+        secure["disk_free_gb"]=300
+        self.assertEqual(job.validate_offer({"count":2,"nodes":[node,secure]})["id"],OTHER_NODE)
+        with self.assertRaises(RuntimeError):
+            job.validate_offer({"count":2,"nodes":[node,node]})
 
     def test_template(self):
         row = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch", docker_image_tag=job.TAG)
@@ -44,7 +77,8 @@ class SafetyTests(unittest.TestCase):
                 job.parse_ssh(bad)
 
     def test_payload_bounded(self):
-        p = job.provision_payload("ssh-ed25519 example", "123")
+        selected = job.validate_offer({"count":1,"nodes":[self.node()]})
+        p = job.provision_payload("ssh-ed25519 example", "123", selected)
         self.assertEqual(p["gpu_count"], 1)
         self.assertEqual(p["termination_hours"], 1)
         self.assertFalse(p["move_on_failed_start"])
@@ -52,6 +86,7 @@ class SafetyTests(unittest.TestCase):
         self.assertFalse(p["enable_jupyter"])
         self.assertFalse(p["reserved"])
         self.assertEqual(p["expected_price_per_gpu_hour"], .26)
+        self.assertTrue(p["rent_as_spot"])
 
     def test_unconfirmed_main_no_api(self):
         with patch.dict(os.environ, {"CONFIRM": "", "GITHUB_REF": "refs/heads/main"}, clear=True):
@@ -68,7 +103,7 @@ class SafetyTests(unittest.TestCase):
         calls = [{"count":1,"nodes":[self.node()]}, [template], [], rent_response]
         if schedule_response is not None:
             pod = "123e4567-e89b-12d3-a456-426614174000"
-            row = dict(id=pod, pod_name="madrona-bench-123", executor_id=job.NODE, gpu_count="1", status="STARTING")
+            row = dict(id=pod, pod_name="madrona-bench-123", executor_id=NODE, gpu_count="1", status="STARTING")
             calls += [schedule_response, {}, [], {"pod_id": pod, "removed": True, "billed_seconds": 10, "total": .001}]
         else:
             calls += [[]] * 6
@@ -92,8 +127,8 @@ class SafetyTests(unittest.TestCase):
     def test_after_packaging_remote_failure_cleanup_uses_original_name(self):
         pod = "123e4567-e89b-12d3-a456-426614174000"
         name = "madrona-bench-123"
-        row = dict(id=pod, pod_name=name, executor_id=job.NODE, gpu_count="1",
-                   status="RUNNING", rental_tier="spot", price=.26,
+        row = dict(id=pod, pod_name=name, executor_id=OTHER_NODE, gpu_count="1",
+                   status="RUNNING", rental_tier="spot", price=.25,
                    ssh_connect_cmd="ssh -p 40100 root@85.247.15.144",
                    removal_scheduled_at=dt.datetime.now(dt.timezone.utc).isoformat())
         env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
@@ -101,7 +136,8 @@ class SafetyTests(unittest.TestCase):
                "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
         template = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch",
                         docker_image_tag=job.TAG)
-        replies = [{"count":1,"nodes":[self.node()]}, [template], [],
+        foreign = self.node() | {"id":OTHER_NODE,"country_code":"AE","city":"Abu Dhabi","tier":"secure","price_per_gpu_hour":.40,"spot_price_per_gpu_hour":.25,"spot_available_gpu_count":1}
+        replies = [{"count":2,"nodes":[self.node(),foreign]}, [template], [],
                    {"success":True,"pod_id":pod}, {}, row, {}, [],
                    {"pod_id":pod,"removed":True}]
         def fake_run(cmd, **kwargs):
@@ -123,6 +159,16 @@ class SafetyTests(unittest.TestCase):
                     job.main()
                 receipt=json.loads((Path(d)/"controller.json").read_text())
                 self.assertEqual(receipt["pod_name"],name)
+                self.assertEqual(receipt["node"],OTHER_NODE)
+                self.assertEqual(receipt["quote_usd_per_hour"],.25)
+                self.assertEqual(receipt["selected_model"],"RTX 4090")
+                self.assertEqual(receipt["selected_gpu_memory_gb"],24)
+                self.assertEqual(receipt["selected_country"],"AE")
+                self.assertEqual(receipt["selected_city"],"Abu Dhabi")
+                rents=[c for c in api.call_args_list if c.args[0].endswith("/rent")]
+                self.assertEqual(len(rents),1)
+                self.assertEqual(rents[0].args[0],f"/executors/{OTHER_NODE}/rent")
+                self.assertTrue(rents[0].args[2]["rent_as_spot"])
                 self.assertEqual(receipt["cleanup"],"verified_absent")
                 self.assertEqual(receipt["remote_exit_code"],1)
                 deletes=[c for c in api.call_args_list if c.args[1:2]==("DELETE",)]
@@ -155,8 +201,8 @@ class SafetyTests(unittest.TestCase):
         env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
                "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
                "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
-        receipt=dict(node=job.NODE,template=job.TEMPLATE,template_tag=job.TAG,
-                     pod_name=name,pod_id=pod,state="running",cleanup="ttl_only")
+        receipt=dict(node=NODE,template=job.TEMPLATE,template_tag=job.TAG,
+                     pod_name=name,pod_id=pod,state="running",cleanup="ttl_only", quote_usd_per_hour=.26, selected_tier="spot")
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,env,clear=True):
             path=Path(d)/"controller.json"
             with patch.object(job,"RESULTS",Path(d)), patch.object(job,"delete_and_verify",return_value="verified_absent") as delete, patch.object(job,"billing_record",return_value={"removed":True}), patch.object(job.signal,"signal"):
@@ -173,7 +219,7 @@ class SafetyTests(unittest.TestCase):
     def test_ambiguous_rent_never_retried_or_deleted_by_name(self):
         calls, receipt = self._lifecycle(RuntimeError("lost response"))
         self.assertEqual(len(calls), 10)
-        self.assertEqual(calls[3].args[:2], (f"/executors/{job.NODE}/rent", "POST"))
+        self.assertEqual(calls[3].args[:2], (f"/executors/{NODE}/rent", "POST"))
         self.assertTrue(all(c.args==("/pods",) for c in calls[4:]))
         self.assertIn("unknown_check_dashboard_do_not_retry", receipt)
 
@@ -188,9 +234,9 @@ class SafetyTests(unittest.TestCase):
     def test_recover_transient_transport_failure(self):
         now=dt.datetime.now(dt.timezone.utc)
         pod="123e4567-e89b-12d3-a456-426614174000"
-        row=dict(id=pod,pod_name="madrona-bench-123",gpu_count="1",executor_id=job.NODE,created_at=now.replace(tzinfo=None).isoformat())
+        row=dict(id=pod,pod_name="madrona-bench-123",gpu_count="1",executor_id=NODE,created_at=now.replace(tzinfo=None).isoformat())
         with patch.object(job,"list_pods",side_effect=[TimeoutError(), [row]]), patch.object(job.time,"sleep"):
-            self.assertEqual(job.recover_pod("fake","madrona-bench-123",now),pod)
+            self.assertEqual(job.recover_pod("fake","madrona-bench-123",now,NODE),pod)
 
     def test_documented_pod_fields(self):
         for v in ("1", 1):
@@ -200,7 +246,8 @@ class SafetyTests(unittest.TestCase):
         now = dt.datetime.now(dt.timezone.utc)
         self.assertIsNone(job.check_price({"status":"STARTING","price":None},now))
         self.assertEqual(job.check_price({"status":"RUNNING","price":.26},now),.26)
-        for obj in ({"status":"RUNNING","price":None},{"price":.28},
+        self.assertEqual(job.check_price({"status":"RUNNING","price":.30},now),.30)
+        for obj in ({"status":"RUNNING","price":None},{"price":.31},
                     {"price":.26,"pending_price":.35,"price_change_effective_at":now.isoformat()}):
             with self.assertRaises(RuntimeError):
                 job.check_price(obj,now)
@@ -208,12 +255,12 @@ class SafetyTests(unittest.TestCase):
     def test_reconcile_only_exact_new_pod(self):
         now=dt.datetime.now(dt.timezone.utc)
         pod="123e4567-e89b-12d3-a456-426614174000"
-        row=dict(id=pod,pod_name="madrona-bench-123",gpu_count="1",executor_id=job.NODE,created_at=now.isoformat())
-        self.assertEqual(job.match_new_pod([row],"madrona-bench-123",now),pod)
-        self.assertIsNone(job.match_new_pod([row],"unrelated",now))
+        row=dict(id=pod,pod_name="madrona-bench-123",gpu_count="1",executor_id=NODE,created_at=now.isoformat())
+        self.assertEqual(job.match_new_pod([row],"madrona-bench-123",now,NODE),pod)
+        self.assertIsNone(job.match_new_pod([row],"unrelated",now,NODE))
         for rows in ([row,row],[row|{"executor_id":"wrong"}],[row|{"created_at":(now-dt.timedelta(days=1)).isoformat()}],[row|{"gpu_count":"2"}]):
             with self.assertRaises(RuntimeError):
-                job.match_new_pod(rows,"madrona-bench-123",now)
+                job.match_new_pod(rows,"madrona-bench-123",now,NODE)
 
     def test_report_rejects_bad_rate_and_missing_backend(self):
         r=dict(backend="gpu",worlds=1,steps_per_repeat=10,repeats=1,agents_per_world=2,
