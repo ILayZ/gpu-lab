@@ -9,7 +9,14 @@ case "$MODE" in gpu|cpu-smoke|cuda-build) ;; *) exit 2;; esac
 if [[ "$MODE" == cuda-build ]]; then export CUDA_VISIBLE_DEVICES=""; else export CUDA_VISIBLE_DEVICES=0; fi
 export PIP_DISABLE_PIP_VERSION_CHECK=1
 export DEBIAN_FRONTEND=noninteractive
+stage() { printf '%s,%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >> "$HERE/results/stages.csv"; }
+stage start
 if [[ "$MODE" == gpu ]]; then
+    # GPU load over time; the controller copies results/ while this runs.
+    nvidia-smi --query-gpu=timestamp,utilization.gpu,utilization.memory,memory.used,temperature.gpu,power.draw,power.limit,clocks.sm,clocks.mem,pstate \
+        --format=csv -l 5 > results/gpu-telemetry.csv 2> results/gpu-telemetry.err &
+    SMI_PID=$!
+    trap 'stage end; kill "$SMI_PID" 2>/dev/null || true; wait "$SMI_PID" 2>/dev/null || true' EXIT
     nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv > results/gpu.csv
     nvcc --version > results/nvcc.txt
     python -c 'import torch; assert torch.cuda.is_available() and torch.cuda.device_count()==1 and "RTX 4090" in torch.cuda.get_device_name(0)'
@@ -53,9 +60,11 @@ if [[ "$MODE" == cpu-smoke ]]; then
 else
     CUDA_FLAGS=(-DMADRONA_REQUIRE_CUDA=ON "-DCUDAToolkit_ROOT=$CUDA_ROOT" "-DCUDA_NVJITLINK_LIBRARY=$CUDA_LIB/libnvJitLink.so")
 fi
+stage configure
 cmake -S upstream -B upstream/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DMADRONA_REQUIRE_PYTHON=ON "-DPython_EXECUTABLE=$(command -v python)" "${CUDA_FLAGS[@]}" > results/configure.log 2>&1
 # Restrict parallelism to avoid OOM on the 31 GB node.
+stage build
 cmake --build upstream/build --target madrona_escape_room --parallel 4 > results/build.log 2>&1
 # Upstream's pinned editable backend only redirects Python imports to the
 # already-built CMake extension; it does not rebuild or choose a CUDA mode.
@@ -83,19 +92,23 @@ if [[ "$MODE" == cpu-smoke ]]; then
 fi
 # Independent processes release simulator GPU memory after each size.
 # CPU and GPU share seed/action schedule and matched sizes.
+stage cpu-bench
 for n in 1 64 256; do
     timeout 120 python bench.py --backend cpu --worlds "$n" --output "results/cpu-$n.json" > "results/cpu-$n.log" 2>&1 || { echo "CPU $n failed" >> results/failures.txt; }
 done
 # Mandatory CUDA smoke, never fall back to CPU. Reuse kernels only within this exact build.
 export MADRONA_MWGPU_KERNEL_CACHE="$HERE/mw-kernel-cache"
 export MADRONA_BVH_KERNEL_CACHE="$HERE/bvh-kernel-cache"
+stage gpu-smoke
 timeout 300 python bench.py --backend gpu --worlds 1 --steps 10 --repeats 1 --output results/gpu-smoke.json > results/gpu-smoke.log 2>&1
+stage gpu-bench
 for n in 1 64 256 1024 4096 8192; do
     if ! timeout 120 python bench.py --backend gpu --worlds "$n" --output "results/gpu-$n.json" > "results/gpu-$n.log" 2>&1; then
         echo "GPU $n failed; stop increasing batch" >> results/failures.txt
         break
     fi
 done
+stage render
 # Optional renderer. Fixed 64x64 from this pinned binding; no claim about full-res.
 if [[ -f results/gpu-256.json ]]; then
     export MADRONA_MWGPU_KERNEL_CACHE="$HERE/render-mw-kernel-cache"
