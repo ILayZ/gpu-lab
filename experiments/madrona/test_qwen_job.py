@@ -48,6 +48,35 @@ class QwenSelection(unittest.TestCase):
         self.assertIsNone(job.check_price({'status':'PENDING','price':None,'pending_price':.30},hard_end))
 
 
+    def test_tier_pending_is_narrow_and_never_runnable(self):
+        pod="123e4567-e89b-12d3-a456-426614174000"; name=job.pod_name("123")
+        row={"id":pod,"executor_id":test_job.NODE,"pod_name":name,"gpu_count":"1","status":"PENDING"}
+        # Every unpopulated value waits only during known boot states.
+        for value,field in [(None,"missing"),("","blank"),(" \t","blank")]:
+            for state in job.BOOT_STATES:
+                with self.subTest(value=value,state=state), tempfile.TemporaryDirectory() as d,patch.object(job,"RESULTS",Path(d)):
+                    receipt={}
+                    self.assertFalse(job.validate_rented_identity(row|{"rental_tier":value,"status":state},pod,test_job.NODE,name,"secure",receipt))
+                    self.assertEqual(receipt["identity_check"]["result"],"rental_tier_pending")
+                    self.assertEqual(receipt["identity_check"]["tier_field"],field)
+                    self.assertTrue(receipt["identity_check"]["rental_tier_pending"])
+        for value,field in [(None,"missing"),("","blank"),(" \t","blank"),("UNKNOWN_PRIVATE","invalid_string"),(" secure ","invalid_string"),(True,"invalid_type"),({},"invalid_type"),("spot","recognized")]:
+            # Unknown or conflicting never waits; even missing/blank fails at RUNNING.
+            states=("RUNNING",) if field in ("missing","blank") else ("PENDING","RUNNING")
+            for state in states:
+                with self.subTest(value=value,state=state),tempfile.TemporaryDirectory() as d,patch.object(job,"RESULTS",Path(d)):
+                    receipt={}
+                    with self.assertRaisesRegex(RuntimeError,"rental_tier_mismatch"):
+                        job.validate_rented_identity(row|{"rental_tier":value,"status":state},pod,test_job.NODE,name,"secure",receipt)
+                    self.assertEqual(receipt["identity_check"]["tier_field"],field)
+                    self.assertNotIn("UNKNOWN_PRIVATE",json.dumps(receipt))
+        with tempfile.TemporaryDirectory() as d,patch.object(job,"RESULTS",Path(d)):
+            receipt={}
+            self.assertFalse(job.validate_rented_identity(row,pod,test_job.NODE,name,"secure",receipt))
+            with self.assertRaisesRegex(RuntimeError,"gpu_count_mismatch_or_invalid"):
+                job.validate_rented_identity(row|{"gpu_count":"2"},pod,test_job.NODE,name,"secure",receipt)
+            self.assertTrue(job.validate_rented_identity(row|{"status":"RUNNING","rental_tier":"SECURE"},pod,test_job.NODE,name,"secure",receipt))
+
     def test_paid_context_mock_full_lifecycle(self):
         pod="123e4567-e89b-12d3-a456-426614174000"
         name=job.pod_name("123")
@@ -55,11 +84,13 @@ class QwenSelection(unittest.TestCase):
                  ssh_connect_cmd="ssh -p 40100 root@85.247.15.144",removal_scheduled_at=dt.datetime.now(dt.timezone.utc).isoformat())
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
         quote=test_job.SafetyTests().quote();quote['price_per_hour']=.30
-        replies=[[template],[],{"count":1,"nodes":[self.node]},quote,[],{"success":True,"pod_id":pod},row,{},row,{},[],{"pod_id":pod,"removed":True}]
+        pending=row|{"status":"PENDING","rental_tier":" ","price":None}
+        replies=[[template],[],{"count":1,"nodes":[self.node]},quote,[],{"success":True,"pod_id":pod},pending,{},pending,row,{},[],{"pod_id":pod,"removed":True}]
         env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/lumine2-fnaf','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/lumine2-fnaf/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
         def fake_run(cmd,**kwargs):
             if cmd[0]=='ssh-keygen':Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
             elif 'mkdir -p' in cmd[-1]:
+                self.assertEqual(json.loads((Path(d)/'controller.json').read_text())['identity_check']['observed_tier'],'secure')
                 with tarfile.open(fileobj=io.BytesIO(kwargs['input']),mode='r:gz') as t:self.assertEqual(t.getnames(),list(job.PACKAGE_FILES))
             elif 'tar -czf' in cmd[-1]:kwargs['stdout'].write(test_job.results_archive({'qwen-report.json':b'{}'}))
             return type('Result',(),{'returncode':0})()
@@ -77,7 +108,7 @@ class QwenSelection(unittest.TestCase):
 
     def test_pending_price_after_target_before_ttl_deletes_without_ssh(self):
         pod="123e4567-e89b-12d3-a456-426614174000"; name=job.pod_name("123"); now=dt.datetime.now(dt.timezone.utc)
-        row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status="PENDING",rental_tier="secure",price=None,pending_price=.31,price_change_effective_at=(now+dt.timedelta(minutes=40)).isoformat(),removal_scheduled_at=now.isoformat())
+        row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status="PENDING",rental_tier=" ",price=None,pending_price=.31,price_change_effective_at=(now+dt.timedelta(minutes=40)).isoformat(),removal_scheduled_at=now.isoformat())
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
         quote=test_job.SafetyTests().quote();quote['price_per_hour']=.30
         replies=[[template],[],{"count":1,"nodes":[self.node]},quote,[],{"success":True,"pod_id":pod},row,{},row,{},[],{"pod_id":pod,"removed":True}]
@@ -90,6 +121,23 @@ class QwenSelection(unittest.TestCase):
                 popen.assert_not_called();receipt=json.loads((Path(d)/'controller.json').read_text());self.assertEqual(receipt['cleanup'],'verified_absent')
                 self.assertEqual(len([c for c in api.call_args_list if c.args[0].endswith('/rent')]),1)
                 self.assertTrue(any(c.args[:2]==(f'/pods/{pod}?expected_name={name}','DELETE') for c in api.call_args_list))
+
+    def test_empty_tier_boot_expiry_and_missing_running_abort_without_ssh(self):
+        pod="123e4567-e89b-12d3-a456-426614174000"; name=job.pod_name("123"); now=dt.datetime.now(dt.timezone.utc)
+        template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
+        quote=test_job.SafetyTests().quote();quote['price_per_hour']=.30
+        for state,value,error in [("PENDING"," ","boot failed or exceeded"),("RUNNING",None,"rental_tier_mismatch"),("PENDING","unknown","rental_tier_mismatch")]:
+            row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status=state,rental_tier=value,price=.30,removal_scheduled_at=now.isoformat())
+            replies=[[template],[],{"count":1,"nodes":[self.node]},quote,[],{"success":True,"pod_id":pod},row,{},row,{},[],{"pod_id":pod,"removed":True}]
+            env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/lumine2-fnaf','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/lumine2-fnaf/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
+            def keygen(cmd,**kwargs):
+                self.assertEqual(cmd[0],'ssh-keygen');Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
+            with self.subTest(state=state,value=value),tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
+                with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=replies) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.subprocess,'Popen') as popen,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch.object(job.time,'monotonic',side_effect=[0,1000]):
+                    with self.assertRaisesRegex(RuntimeError,error):job.main()
+                    popen.assert_not_called();receipt=json.loads((Path(d)/'controller.json').read_text());self.assertEqual(receipt['cleanup'],'verified_absent')
+                    self.assertEqual(len([c for c in api.call_args_list if c.args[0].endswith('/rent')]),1)
+                    self.assertTrue(any(c.args[:2]==(f'/pods/{pod}?expected_name={name}','DELETE') for c in api.call_args_list))
 
 
 if __name__=='__main__':unittest.main()
