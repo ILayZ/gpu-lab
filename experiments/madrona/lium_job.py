@@ -32,6 +32,7 @@ KNOWN_ERROR_CODES = DEFINITE_REJECTIONS | {"node_below_bandwidth_floor", "idempo
 TEMPLATE = "337fa40e-c9fd-4743-9698-6973d88e0dfc"
 TAG = "2.12.0-py3.12-cuda12.6-devel-ubuntu24.04-dind-lium1"
 CONFIRM = "rent cheapest RTX4090 1h max $0.30"
+QUOTE_CONFIRM = "quote only RTX4090 max $0.30"
 HERE = Path(__file__).resolve().parent
 RESULTS = HERE / "results"
 REMOTE = "/tmp/madrona-bench"
@@ -44,16 +45,22 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class LiumAPIError(RuntimeError):
-    def __init__(self, status, method, code=None, request_id=None):
+    def __init__(self, status, method, code=None, request_id=None, validation=None, unexpected_response=False, unexpected_ids=None):
         super().__init__(f"Lium API HTTP {status} ({method})")
         self.status = status
         self.method = method
         self.code = code if isinstance(code, str) and code in KNOWN_ERROR_CODES else None
         self.request_id = request_id
+        self.validation = validation or []
+        self.unexpected_response = unexpected_response
+        self.unexpected_ids = unexpected_ids or []
 
     def diagnostic(self):
-        return {"http_status": self.status, "error_code": self.code or "unclassified",
-                "request_id": self.request_id}
+        result = {"http_status": self.status, "error_code": self.code or "unclassified",
+                  "request_id": self.request_id}
+        if self.validation:
+            result["validation"] = self.validation
+        return result
 
     def definitely_rejected_rent(self):
         return self.method == "POST" and self.status in (400, 409) and self.code in DEFINITE_REJECTIONS
@@ -81,6 +88,79 @@ def safe_error_fields(raw, header_request_id=None):
     return code, request_id
 
 
+VALIDATION_FIELDS = {
+    "body", "query", "header", "path", "pod_name", "template_id", "gpu_type",
+    "gpu_count", "min_vram_gb", "min_ram_gb", "min_disk_gb", "min_download_mbps",
+    "max_price_per_gpu_hour", "user_public_key", "rent_as_spot", "dry_run",
+    "termination_hours", "enable_jupyter", "enable_backups", "initial_port_count",
+    "move_on_failed_start", "skip_add_agent_ssh_key", "idempotency_key",
+    "Idempotency-Key", "idempotency-key", "enable_volume_encryption",
+}
+VALIDATION_TYPES = {"missing", "extra_forbidden", "value_error", "string_type", "string_pattern_mismatch",
+                    "uuid_parsing", "uuid_version", "uuid_type", "bool_type", "bool_parsing",
+                    "int_type", "int_parsing", "float_type", "float_parsing", "greater_than_equal",
+                    "less_than_equal", "greater_than", "less_than", "literal_error", "enum",
+                    "list_type", "union_tag_invalid", "json_invalid", "too_short", "too_long"}
+
+
+def safe_validation_fields(raw):
+    """Report only allowlisted field locations/types, never msg/input/context."""
+    try:
+        body = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return []
+    if not isinstance(body, dict):
+        return []
+    rows = []
+    for container in (body, body.get("error"), body.get("detail")):
+        if isinstance(container, list):
+            rows.extend(container[:20])
+        elif isinstance(container, dict):
+            for name in ("detail", "validation_errors"):
+                errors = container.get(name)
+                if isinstance(errors, list):
+                    rows.extend(errors[:20])
+                elif isinstance(errors, dict):
+                    rows.extend({"loc": [k]} for k in list(errors)[:20])
+    result = []
+    for row in rows[:40]:
+        if not isinstance(row, dict):
+            continue
+        loc = row.get("loc") or row.get("field")
+        if isinstance(loc, str):
+            loc = [loc]
+        if not isinstance(loc, (tuple, list)):
+            continue
+        path = [v if isinstance(v, str) and v in VALIDATION_FIELDS
+                else v if type(v) is int and 0 <= v < 100
+                else "other" for v in loc[:6]]
+        kind = row.get("type")
+        kind = kind if isinstance(kind, str) and kind in VALIDATION_TYPES else "other"
+        item = {"loc": path, "type": kind}
+        if item not in result:
+            result.append(item)
+    return result[:20]
+
+
+def response_pod_identity(raw):
+    """Extract canonical pod IDs only, plus a flag for any malformed non-null ID."""
+    try:
+        body = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return False, []
+    if not isinstance(body, dict):
+        return False, []
+    values = [d["pod_id"] for d in (body, body.get("error"), body.get("detail"))
+              if isinstance(d, dict) and d.get("pod_id") is not None]
+    ids = set()
+    for value in values:
+        try:
+            ids.add(str(uuid.UUID(value)))
+        except (ValueError, TypeError, AttributeError):
+            pass
+    return bool(values), sorted(ids)
+
+
 def api(path, method="GET", body=None, key=None, idem=None):
     if not path.startswith("/") or path.startswith("//"):
         raise ValueError("relative API path required")
@@ -102,10 +182,13 @@ def api(path, method="GET", body=None, key=None, idem=None):
         # bounded body to extract a known code and safe request identifier.
         try:
             raw = e.read(65537)
-            code, request_id = safe_error_fields(raw if len(raw) <= 65536 else b"", e.headers.get("X-Request-ID"))
+            raw = raw if len(raw) <= 65536 else b""
+            code, request_id = safe_error_fields(raw, e.headers.get("X-Request-ID"))
+            validation = safe_validation_fields(raw) if e.code == 422 else []
+            unexpected, ids = response_pod_identity(raw) if path == "/executors/rent-by-spec" else (False, [])
         except Exception:
-            code, request_id = None, None
-        raise LiumAPIError(e.code, method, code, request_id) from None
+            code, request_id, validation, unexpected, ids = None, None, [], False, []
+        raise LiumAPIError(e.code, method, code, request_id, validation, unexpected, ids) from None
 
 
 def finite_number(value):
@@ -187,19 +270,14 @@ def validate_offer(feed):
     return candidates[0]
 
 
-def idem_key(run_id, label):
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"https://github.com/ILayZ/lumine2-fnaf/actions/runs/{run_id}/madrona/{label}"))
-
-
 def dryrun_payload(pubkey, run_id, spot):
     # Explicit true, never use this endpoint to provision a paid rental.
-    return {"dry_run": True, "pod_name": pod_name(run_id), "user_public_key": pubkey,
-            "template_id": TEMPLATE, "gpu_type": "NVIDIA GeForce RTX 4090", "gpu_count": 1,
+    return {"dry_run": True, "pod_name": pod_name(run_id), "user_public_key": [pubkey],
+            "template_id": TEMPLATE, "gpu_type": "RTX4090", "gpu_count": 1,
             "min_vram_gb": 24, "min_ram_gb": 24, "min_disk_gb": 80,
             "min_download_mbps": 100, "max_price_per_gpu_hour": MAX_PRICE,
-            "rent_as_spot": spot, "termination_hours": 1, "move_on_failed_start": False,
-            "enable_jupyter": False, "enable_backups": False, "initial_port_count": 0,
-            "skip_add_agent_ssh_key": True}
+            "rent_as_spot": spot, "termination_hours": 1,
+            "enable_jupyter": False, "enable_backups": False}
 
 
 def dryrun_quotes(response):
@@ -228,17 +306,33 @@ def dryrun_quotes(response):
     return quotes
 
 
-def refuse_dry_run_pod(key, name):
-    """Stop before any further POST if a dry run left a pod in the account.
+def remember_unexpected_dry_run(receipt, path, values, from_response=False):
+    """Persist observed canonical IDs before any later read or exception."""
+    if receipt is None:
+        return
+    known = set(receipt.get("unexpected_dry_run_pods", []))
+    invalid = False
+    for value in values:
+        try:
+            known.add(str(uuid.UUID(value)))
+        except (ValueError, TypeError, AttributeError):
+            invalid = True
+    if known:
+        receipt["unexpected_dry_run_pods"] = sorted(known)
+    if from_response or invalid:
+        receipt["unexpected_dry_run_response"] = True
+    save_receipt(receipt, path)
 
-    A normal-looking reply does not prove that nothing was created. A failed
-    listing raises too; main() then runs cleanup_after_dry_run.
-    """
-    if any(r["pod_name"] == name for r in list_pods(key)):
+
+def refuse_dry_run_pod(key, name, receipt=None, path=None):
+    """Stop before any further POST if a dry run left a pod in the account."""
+    own = [r["id"] for r in list_pods(key) if r["pod_name"] == name]
+    if own:
+        remember_unexpected_dry_run(receipt, path, own)
         raise RuntimeError("dry run created a pod; do not rent")
 
 
-def select_live_offer(pubkey, run_id, attempt, excluded, key):
+def select_live_offer(pubkey, run_id, attempt, excluded, key, receipt=None, receipt_path=None):
     # Native dry run confirms real pod-sized resources and server-side live
     # feasibility; cross-check exact model/24 GB/driver with public catalogue.
     candidates = candidate_offers(api("/public/v1/nodes"))
@@ -252,16 +346,26 @@ def select_live_offer(pubkey, run_id, attempt, excluded, key):
         if not matching:
             continue
         try:
-            response = api("/executors/rent-by-spec", "POST", dryrun_payload(pubkey, run_id, spot),
-                           key, idem=idem_key(run_id, f"dry-{attempt}-{spot}"))
+            # Official SDK deliberately omits Idempotency-Key on a dry run.
+            payload = dryrun_payload(pubkey, run_id, spot)
+            if payload.get("dry_run") is not True:
+                raise RuntimeError("native quote must be a dry run")
+            response = api("/executors/rent-by-spec", "POST", payload, key)
         except LiumAPIError as err:
+            if err.unexpected_response:
+                remember_unexpected_dry_run(receipt, receipt_path, err.unexpected_ids, from_response=True)
+                raise
+            print("Dry run response:", json.dumps(err.diagnostic()), flush=True)
             if err.status == 409 and err.code == "no_executor_matches_spec":
                 print("Dry run: no provider match", flush=True)
-                refuse_dry_run_pod(key, pod_name(run_id))
+                refuse_dry_run_pod(key, pod_name(run_id), receipt, receipt_path)
                 continue
             raise
+        if isinstance(response, dict) and response.get("pod_id") is not None:
+            remember_unexpected_dry_run(receipt, receipt_path, [response["pod_id"]], from_response=True)
+            raise RuntimeError("native dry-run returned a pod; do not rent")
         quotes = dryrun_quotes(response)
-        refuse_dry_run_pod(key, pod_name(run_id))
+        refuse_dry_run_pod(key, pod_name(run_id), receipt, receipt_path)
         for n in matching:
             if n["id"] in quotes:
                 confirmed.append({**n, "catalogue_price": n["selected_price"],
@@ -490,14 +594,15 @@ def validate_matched_results(dest):
 def limit_file():
     resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_ARTIFACT + 1, MAX_ARTIFACT + 1))
 
-def save_receipt(receipt):
-    tmp = RESULTS / "controller.tmp"
+def save_receipt(receipt, path=None):
+    target = path if path is not None else RESULTS / "controller.json"
+    tmp = target.with_suffix(".tmp")
     tmp.write_text(json.dumps(receipt, indent=2) + "\n")
-    tmp.replace(RESULTS / "controller.json")
+    tmp.replace(target)
 
 
-def checked_context():
-    if (os.getenv("CONFIRM") != CONFIRM or os.getenv("GITHUB_REPOSITORY") != "ILayZ/lumine2-fnaf"
+def checked_context(expected_confirmation=CONFIRM):
+    if (os.getenv("CONFIRM") != expected_confirmation or os.getenv("GITHUB_REPOSITORY") != "ILayZ/lumine2-fnaf"
             or os.getenv("GITHUB_REF") != "refs/heads/main" or os.getenv("GITHUB_RUN_ATTEMPT") != "1"):
         raise SystemExit("explicit first-attempt main-only GPU dispatch required")
     run_id = os.environ.get("GITHUB_RUN_ID", "")
@@ -509,33 +614,50 @@ def checked_context():
     return run_id, key
 
 
-def cleanup_after_dry_run(key, name, receipt):
-    """A dry run must not rent. If the provider rented anyway, delete it.
+def cleanup_after_dry_run(key, name, receipt, path=None):
+    """Delete only pods with the run's preflight-unique name; guard each UUID.
 
-    The run-unique name was absent at preflight and no paid request is pending,
-    so any pod with this name was created by this run. Lium checks the name again.
+    Preserve known unexpected IDs and an identity mismatch through fallback
+    cleanup. A renamed pod cannot be silently counted as absent.
     """
+    if receipt.get("cleanup") == "identity_mismatch_check_dashboard":
+        return "identity_mismatch_check_dashboard"
+    try:
+        known = {str(uuid.UUID(x)) for x in receipt.get("unexpected_dry_run_pods", [])}
+    except (ValueError, TypeError, AttributeError):
+        return "identity_mismatch_check_dashboard"
     absent = False
     for _ in range(3):
         try:
-            own = [str(uuid.UUID(r["id"])) for r in list_pods(key) if r["pod_name"] == name]
-            # Only the latest read counts: a later failure may hide a late pod.
+            rows = list_pods(key)
+            own = [str(uuid.UUID(r["id"])) for r in rows if r["pod_name"] == name]
+            if any(r["id"] in known and r["pod_name"] != name for r in rows):
+                return "identity_mismatch_check_dashboard"
             absent = not own
         except Exception as err:
             print("Dry-run listing:", type(err).__name__, flush=True)
             own, absent = [], False
         if own:
-            receipt["unexpected_dry_run_pods"] = own
-            save_receipt(receipt)
+            known.update(own)
+            receipt["unexpected_dry_run_pods"] = sorted(known)
+            save_receipt(receipt, path)
             results = [delete_and_verify(key, pod, name) for pod in own]
-            # A refused name guard must stay visible whatever happened later.
             if "identity_mismatch_check_dashboard" in results:
                 return "identity_mismatch_check_dashboard"
-            # verified_absent means no pod with this name is left at all, so
-            # otherwise the last result covers every pod.
-            return results[-1]
+            # Every known UUID must be absent, not merely the last same-name pod.
+            try:
+                rows = list_pods(key)
+                if any(r["id"] in known and r["pod_name"] != name for r in rows):
+                    return "identity_mismatch_check_dashboard"
+                if known.issubset(set(own)) and not any(r["pod_name"] == name or r["id"] in known for r in rows):
+                    return "verified_absent"
+            except Exception:
+                pass
+            return "unknown_check_dashboard_do_not_retry"
         time.sleep(5)
-    return "verified_absent" if absent else "unknown_check_dashboard_do_not_retry"
+    # An observed response UUID that never appeared in the listing cannot
+    # be assumed removed; leave the account watchdog a durable unknown.
+    return "verified_absent" if absent and not known and not receipt.get("unexpected_dry_run_response") else "unknown_check_dashboard_do_not_retry"
 
 
 def cleanup_only():
@@ -601,6 +723,86 @@ def record_offer(receipt, offer):
                    selected_disk_free_gb=offer["disk_free_gb"], selected_cuda_driver=offer["cuda_driver"])
 
 
+def finish_quote_cleanup(key, name, receipt, path):
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    receipt["cleanup"] = cleanup_after_dry_run(key, name, receipt, path)
+    absent = receipt["cleanup"] == "verified_absent"
+    receipt["account_own_name_absent"] = True if absent else None
+    if receipt.get("unexpected_dry_run_pods") or receipt.get("unexpected_dry_run_response"):
+        receipt["state"] = "unexpected_quote_pod_removed" if absent else "unexpected_quote_pod_check_dashboard"
+        # Provider bug may have billed an unintended pod; do not claim zero cost.
+        receipt["paid_rental"] = None
+    elif absent:
+        receipt["state"] = "quote_confirmed_no_pod" if receipt.get("quote_validated") else "quote_failed_no_named_rent"
+        receipt["paid_rental"] = False
+    else:
+        receipt["state"] = "quote_account_check_failed"
+        receipt["paid_rental"] = None
+    save_receipt(receipt, path)
+    if not absent or receipt.get("unexpected_dry_run_pods") or receipt.get("unexpected_dry_run_response"):
+        raise SystemExit("Quote-only cleanup or unexpected pod; inspect dashboard, no paid run")
+
+
+def quote_only():
+    """Authenticated no-rent preflight; never invokes the named rent endpoint."""
+    run_id, key = checked_context(QUOTE_CONFIRM)
+    RESULTS.mkdir(exist_ok=True)
+    name = pod_name(run_id)
+    receipt = {"state": "not_rented", "pod_name": name, "named_rent_requests": 0,
+               "paid_rental": None, "quote_validated": False,
+               "cleanup": "not_needed", "price_cap_usd_per_hour": MAX_PRICE}
+    path = RESULTS / "quote-only.json"
+    save_receipt(receipt, path)
+    try:
+        validate_template(api("/templates", key=key))
+        if any(p.get("pod_name") == name for p in list_pods(key)):
+            raise RuntimeError("quote-only name conflict")
+        with tempfile.TemporaryDirectory(prefix="madrona-quote-") as workdir:
+            priv = Path(workdir) / "key"
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "madrona-quote-" + run_id, "-f", str(priv)],
+                           env=child_env(), check=True, timeout=15)
+            pubkey = priv.with_suffix(".pub").read_text().strip()
+            receipt.update(state="dry_run_requested", cleanup="unknown_check_dashboard_do_not_retry")
+            save_receipt(receipt, path)
+            offer = select_live_offer(pubkey, run_id, 1, set(), key, receipt, path)
+            record_offer(receipt, offer)
+            receipt["quote_validated"] = True
+            save_receipt(receipt, path)
+    except LiumAPIError as err:
+        receipt.update(err.diagnostic())
+        raise
+    finally:
+        if receipt["state"] == "dry_run_requested":
+            finish_quote_cleanup(key, name, receipt, path)
+        else:
+            save_receipt(receipt, path)
+    print("Native quote confirmed; no named rental submitted", flush=True)
+
+
+def cleanup_quote_only():
+    """Separate always-run free-quote cleanup, never a named rent."""
+    run_id, key = checked_context(QUOTE_CONFIRM)
+    name = pod_name(run_id)
+    path = RESULTS / "quote-only.json"
+    if not path.is_file():
+        print("No quote receipt; no recorded dry run")
+        return
+    receipt = json.loads(path.read_text())
+    if receipt.get("pod_name") != name or receipt.get("named_rent_requests") != 0:
+        raise SystemExit("Quote receipt identity invalid; inspect dashboard")
+    if receipt.get("state") == "not_rented":
+        return
+    if receipt.get("state") not in {"dry_run_requested", "quote_confirmed_no_pod", "quote_failed_no_named_rent",
+                                    "unexpected_quote_pod_removed", "unexpected_quote_pod_check_dashboard", "quote_account_check_failed"}:
+        raise SystemExit("Quote receipt state invalid; inspect dashboard")
+    if receipt.get("cleanup") == "verified_absent":
+        if receipt.get("unexpected_dry_run_pods") or receipt.get("unexpected_dry_run_response"):
+            raise SystemExit("Unexpected dry-run pod was removed; no paid run")
+        return
+    finish_quote_cleanup(key, name, receipt, path)
+
+
 def main():
     run_id, key = checked_context()
     RESULTS.mkdir(exist_ok=True)
@@ -629,7 +831,7 @@ def main():
                 receipt.update(state="dry_run_requested", pod_name=name,
                                cleanup="unknown_check_dashboard_do_not_retry")
                 save_receipt(receipt)
-                offer = select_live_offer(pubkey, run_id, attempt, excluded, key)
+                offer = select_live_offer(pubkey, run_id, attempt, excluded, key, receipt)
                 node = offer["id"]
                 if node in excluded:
                     raise RuntimeError("refusing previously rejected node")
@@ -637,8 +839,11 @@ def main():
                 started = dt.datetime.now(dt.timezone.utc)
                 deadline = time.monotonic() + 50 * 60
                 end_at = started + dt.timedelta(minutes=54)
+                # SDK uses UUID4 for the paid request; persist before sending.
+                request_key = str(uuid.uuid4())
                 current = {"number": attempt, "node": node, "quote_usd_per_hour": offer["selected_price"],
-                           "tier": offer["selected_tier"], "request_utc": started.isoformat()}
+                           "tier": offer["selected_tier"], "request_utc": started.isoformat(),
+                           "idempotency_key": request_key}
                 receipt["attempts"].append(current)
                 receipt.update(state="rent_requested", cleanup="unknown_check_dashboard_do_not_retry",
                                pod_name=name, request_utc=started.isoformat())
@@ -646,7 +851,7 @@ def main():
                 try:
                     resp = api(f"/executors/{node}/rent", "POST",
                                provision_payload(pubkey, run_id, offer), key,
-                               idem=idem_key(run_id, f"rent-{attempt}"))
+                               idem=request_key)
                 except LiumAPIError as err:
                     current.update(err.diagnostic())
                     save_receipt(receipt)
@@ -775,6 +980,10 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, interrupted)
     if sys.argv[1:] == ["--cleanup-only"]:
         cleanup_only()
+    elif sys.argv[1:] == ["--quote-only"]:
+        quote_only()
+    elif sys.argv[1:] == ["--cleanup-quote-only"]:
+        cleanup_quote_only()
     elif not sys.argv[1:]:
         main()
     else:

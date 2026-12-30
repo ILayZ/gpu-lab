@@ -6,6 +6,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+import uuid
 from unittest.mock import patch
 
 import bench
@@ -118,6 +119,8 @@ class SafetyTests(unittest.TestCase):
             posts=[c for c in api.call_args_list if c.args[1:2]==("POST",)]
             self.assertEqual(len(posts),2)
             self.assertTrue(all(c.args[2].get("dry_run") is True for c in posts))
+            self.assertTrue(all("idem" not in c.kwargs for c in posts))
+            self.assertTrue(all(c.args[2]["user_public_key"] == ["fake"] and c.args[2]["gpu_type"] == "RTX4090" for c in posts))
             self.assertTrue(all(c.args[2]["max_price_per_gpu_hour"]==.30 for c in posts))
         with self.assertRaises(RuntimeError):
             job.dryrun_quotes(self.quote() | {"pod_id":NODE})
@@ -144,7 +147,42 @@ class SafetyTests(unittest.TestCase):
         self.assertFalse(job.LiumAPIError(409,"POST","idempotency_outcome_unknown").definitely_rejected_rent())
         self.assertFalse(job.LiumAPIError(500,"POST","node_unavailable").definitely_rejected_rent())
         self.assertFalse(job.LiumAPIError(409,"POST").definitely_rejected_rent())
-        self.assertNotEqual(job.idem_key("123","rent-1"),job.idem_key("123","rent-2"))
+        raw=json.dumps({"detail":[{"loc":["body","gpu_type"],"type":"literal_error","msg":"secret","input":"secret"},{"loc":["header","idempotency-key"],"type":"uuid_version"},{"loc":["body","private-token"],"type":"private-token"}]}).encode()
+        self.assertEqual(job.safe_validation_fields(raw),[{"loc":["body","gpu_type"],"type":"literal_error"},{"loc":["header","idempotency-key"],"type":"uuid_version"},{"loc":["body","other"],"type":"other"}])
+        self.assertNotIn("secret",json.dumps(job.LiumAPIError(422,"POST","validation_error",None,job.safe_validation_fields(raw)).diagnostic()))
+
+    def test_quote_only_never_names_paid_rental_even_when_validation_fails(self):
+        env={"CONFIRM":job.QUOTE_CONFIRM,"GITHUB_REPOSITORY":"ILayZ/lumine2-fnaf","GITHUB_REF":"refs/heads/main",
+             "GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","LIUM_API_KEY":"fake"}
+        template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
+        feed={"count":1,"nodes":[self.node()]}
+        def keygen(cmd,**kwargs): Path(cmd[-1]+".pub").write_text("ssh-ed25519 fake")
+        for fail in (False, True):
+            with self.subTest(fail=fail),tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
+                first=job.LiumAPIError(422,"POST","validation_error",None,[{"loc":["body","gpu_type"],"type":"literal_error"}]) if fail else self.quote()
+                replies=[[template],[],feed,first]+([] if fail else [[],self.quote(),[]])+[[],[],[]]
+                with patch.object(job,"RESULTS",Path(d)),patch.object(job,"api",side_effect=replies) as api,patch.object(job.subprocess,"run",side_effect=keygen),patch.object(job.time,"sleep"),patch.object(job.signal,"signal"):
+                    if fail:
+                        with self.assertRaises(job.LiumAPIError):
+                            job.quote_only()
+                    else:
+                        job.quote_only()
+                    receipt=json.loads((Path(d)/"quote-only.json").read_text())
+                    self.assertEqual(receipt["named_rent_requests"],0)
+                    self.assertTrue(receipt["account_own_name_absent"])
+                    self.assertFalse(receipt["paid_rental"])
+                    posts=[c for c in api.call_args_list if c.args[1:2]==("POST",)]
+                    self.assertEqual(len(posts),1 if fail else 2)
+                    self.assertTrue(all(c.args[0]=="/executors/rent-by-spec" and c.args[2]["dry_run"] is True and "idem" not in c.kwargs for c in posts))
+                    if fail:
+                        self.assertEqual(receipt["validation"],[{"loc":["body","gpu_type"],"type":"literal_error"}])
+                    else:
+                        self.assertEqual(receipt["state"],"quote_confirmed_no_pod")
+                        self.assertEqual(receipt["node"],NODE)
+                with patch.object(job,"api") as api:
+                    with self.assertRaises(SystemExit):
+                        job.main()
+                    api.assert_not_called()
 
     def _lifecycle(self, rent_response, schedule_response=None):
         env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
@@ -286,7 +324,19 @@ class SafetyTests(unittest.TestCase):
         replies=[[template],[],job.LiumAPIError(409,"POST","node_unavailable"),[],
                  {"success":True,"pod_id":pod},RuntimeError("schedule failed"),{},[],{"pod_id":pod,"removed":True}]
         with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
-            with patch.object(job,"RESULTS",Path(d)),patch.object(job,"api",side_effect=replies) as api,patch.object(job,"select_live_offer",side_effect=[first,second]) as select,patch.object(job.subprocess,"run",side_effect=keygen),patch.object(job.time,"sleep"),patch.object(job.signal,"signal"):
+            responses=iter(replies)
+            def mock_api(*args,**kwargs):
+                if args[0].endswith("/rent"):
+                    key=kwargs["idem"]
+                    self.assertEqual(uuid.UUID(key).version,4)
+                    before=json.loads((Path(d)/"controller.json").read_text())
+                    self.assertEqual(before["attempts"][-1]["idempotency_key"],key)
+                    self.assertEqual(before["state"],"rent_requested")
+                reply=next(responses)
+                if isinstance(reply,Exception):
+                    raise reply
+                return reply
+            with patch.object(job,"RESULTS",Path(d)),patch.object(job,"api",side_effect=mock_api) as api,patch.object(job,"select_live_offer",side_effect=[first,second]) as select,patch.object(job.subprocess,"run",side_effect=keygen),patch.object(job.time,"sleep"),patch.object(job.signal,"signal"):
                 with self.assertRaisesRegex(RuntimeError,"schedule failed"):
                     job.main()
                 r=json.loads((Path(d)/"controller.json").read_text())
@@ -451,7 +501,7 @@ class SafetyTests(unittest.TestCase):
         rows = [dict(id=pod, pod_name=name), dict(id=OTHER_NODE, pod_name="someone-else")]
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, env, clear=True), \
                 patch.object(job, "RESULTS", Path(d)), patch.object(job.signal, "signal"), \
-                patch.object(job, "list_pods", return_value=rows), \
+                patch.object(job, "list_pods", side_effect=[rows, [rows[1]]]), \
                 patch.object(job, "delete_and_verify", return_value="verified_absent") as delete:
             path = Path(d) / "controller.json"
             path.write_text(json.dumps({"state": "dry_run_requested", "pod_name": name,
@@ -459,6 +509,117 @@ class SafetyTests(unittest.TestCase):
             job.cleanup_only()
             delete.assert_called_once_with("fake", pod, name)
             self.assertEqual(json.loads(path.read_text())["cleanup"], "verified_absent")
+
+    def test_quote_only_unexpected_hidden_pod_is_deleted_and_fails(self):
+        pod="123e4567-e89b-12d3-a456-426614174000"
+        name="madrona-bench-123"
+        env={"CONFIRM":job.QUOTE_CONFIRM,"GITHUB_REPOSITORY":"ILayZ/lumine2-fnaf","GITHUB_REF":"refs/heads/main",
+             "GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","LIUM_API_KEY":"fake"}
+        template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
+        row=dict(id=pod,pod_name=name)
+        def keygen(cmd,**kwargs): Path(cmd[-1]+".pub").write_text("ssh-ed25519 fake")
+        replies=[[template],[],{"count":1,"nodes":[self.node()]},self.quote(),[row],[row],{},[],[]]
+        with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
+            with patch.object(job,"RESULTS",Path(d)),patch.object(job,"api",side_effect=replies) as api,patch.object(job.subprocess,"run",side_effect=keygen),patch.object(job.time,"sleep"),patch.object(job.signal,"signal"):
+                with self.assertRaises(SystemExit):
+                    job.quote_only()
+                receipt=json.loads((Path(d)/"quote-only.json").read_text())
+                self.assertEqual(receipt["state"],"unexpected_quote_pod_removed")
+                self.assertEqual(receipt["cleanup"],"verified_absent")
+                self.assertEqual(receipt["unexpected_dry_run_pods"],[pod])
+                self.assertIsNone(receipt["paid_rental"])
+                self.assertFalse(any(c.args[0].endswith("/rent") for c in api.call_args_list))
+                self.assertEqual(len([c for c in api.call_args_list if c.args[1:2]==("DELETE",)]),1)
+                with self.assertRaises(SystemExit):
+                    job.cleanup_quote_only()
+
+    def test_quote_unexpected_ids_survive_rename_and_omission_before_cleanup(self):
+        pod="123e4567-e89b-12d3-a456-426614174000"
+        name="madrona-bench-123"
+        env={"CONFIRM":job.QUOTE_CONFIRM,"GITHUB_REPOSITORY":"ILayZ/lumine2-fnaf","GITHUB_REF":"refs/heads/main",
+             "GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","LIUM_API_KEY":"fake"}
+        template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
+        feed={"count":1,"nodes":[self.node()]}
+        owned=dict(id=pod,pod_name=name)
+        renamed=dict(id=pod,pod_name="someone-else")
+        def keygen(cmd,**kwargs): Path(cmd[-1]+".pub").write_text("ssh-ed25519 fake")
+        scenarios=(
+            ("response-renamed",self.quote() | {"pod_id":pod},[[renamed]],"identity_mismatch_check_dashboard",True),
+            ("observed-renamed",self.quote(),[[owned],[renamed]],"identity_mismatch_check_dashboard",True),
+            ("response-omitted",self.quote() | {"pod_id":pod},[[],[],[]],"unknown_check_dashboard_do_not_retry",True),
+            ("malformed-id",self.quote() | {"pod_id":"malformed-sensitive-id"},[[],[],[]],"unknown_check_dashboard_do_not_retry",False),
+            ("error-response",job.LiumAPIError(409,"POST",unexpected_response=True,unexpected_ids=[pod]),[[renamed]],"identity_mismatch_check_dashboard",True),
+        )
+        for label,response,tail,expected,canonical in scenarios:
+            with self.subTest(label=label),tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
+                replies=iter([[template],[],feed,response]+tail)
+                observation=False
+                def mock_api(*args,**kwargs):
+                    nonlocal observation
+                    reply=next(replies)
+                    # On the cleanup read, inspect the receipt before the
+                    # renamed/omitted response can overwrite the observation.
+                    if args[0]=="/pods" and observation:
+                        saved=json.loads((Path(d)/"quote-only.json").read_text())
+                        if canonical:
+                            self.assertEqual(saved["unexpected_dry_run_pods"],[pod])
+                        else:
+                            self.assertTrue(saved["unexpected_dry_run_response"])
+                    if args[0]=="/executors/rent-by-spec" and label!="observed-renamed":
+                        observation=True
+                    elif args[0]=="/pods" and reply==[owned] and label=="observed-renamed":
+                        observation=True
+                    if isinstance(reply,Exception):
+                        raise reply
+                    return reply
+                with patch.object(job,"RESULTS",Path(d)),patch.object(job,"api",side_effect=mock_api) as api,patch.object(job.subprocess,"run",side_effect=keygen),patch.object(job.time,"sleep"),patch.object(job.signal,"signal"):
+                    with self.assertRaises(SystemExit):
+                        job.quote_only()
+                    receipt=json.loads((Path(d)/"quote-only.json").read_text())
+                    self.assertEqual(receipt["cleanup"],expected)
+                    self.assertIsNone(receipt["paid_rental"])
+                    if canonical:
+                        self.assertEqual(receipt["unexpected_dry_run_pods"],[pod])
+                    else:
+                        self.assertTrue(receipt["unexpected_dry_run_response"])
+                        self.assertNotIn("malformed-sensitive-id",json.dumps(receipt))
+                    self.assertFalse(any(c.args[0].endswith("/rent") or c.args[1:2]==("DELETE",) for c in api.call_args_list))
+
+    def test_error_response_pod_identity_is_canonical_and_not_raw(self):
+        pod="123e4567-e89b-12d3-a456-426614174000"
+        self.assertEqual(job.response_pod_identity(json.dumps({"error":{"pod_id":pod.upper()}}).encode()),(True,[pod]))
+        self.assertEqual(job.response_pod_identity(b'{"pod_id":"malformed-sensitive-id"}'),(True,[]))
+        self.assertEqual(job.response_pod_identity(b'{"pod_id":null}'),(False,[]))
+
+    def test_quote_cleanup_only_recovers_after_interrupted_controller(self):
+        pod="123e4567-e89b-12d3-a456-426614174000"
+        name="madrona-bench-123"
+        env={"CONFIRM":job.QUOTE_CONFIRM,"GITHUB_REPOSITORY":"ILayZ/lumine2-fnaf","GITHUB_REF":"refs/heads/main",
+             "GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","LIUM_API_KEY":"fake"}
+        receipt={"pod_name":name,"named_rent_requests":0,"state":"dry_run_requested",
+                 "cleanup":"unknown_check_dashboard_do_not_retry","quote_validated":False}
+        row=dict(id=pod,pod_name=name)
+        with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
+            with patch.object(job,"RESULTS",Path(d)),patch.object(job,"list_pods",side_effect=[[row],[]]),patch.object(job,"delete_and_verify",return_value="verified_absent") as delete,patch.object(job.time,"sleep"),patch.object(job.signal,"signal"):
+                (Path(d)/"quote-only.json").write_text(json.dumps(receipt))
+                with self.assertRaises(SystemExit):
+                    job.cleanup_quote_only()
+                delete.assert_called_once_with("fake",pod,name)
+                after=json.loads((Path(d)/"quote-only.json").read_text())
+                self.assertEqual(after["state"],"unexpected_quote_pod_removed")
+
+    def test_dry_run_cleanup_tracks_renamed_known_uuid_and_sticky_refusal(self):
+        name="madrona-bench-123"
+        row=dict(id=NODE,pod_name=name)
+        renamed=dict(id=NODE,pod_name="other")
+        with tempfile.TemporaryDirectory() as d,patch.object(job,"RESULTS",Path(d)),patch.object(job,"list_pods",side_effect=[[row],[renamed]]),patch.object(job,"delete_and_verify",return_value="not_confirmed_check_dashboard") as delete:
+            receipt={}
+            result=job.cleanup_after_dry_run("fake",name,receipt)
+            self.assertEqual(result,"identity_mismatch_check_dashboard")
+            self.assertEqual(receipt["unexpected_dry_run_pods"],[NODE])
+            receipt["cleanup"]=result
+            self.assertEqual(job.cleanup_after_dry_run("fake",name,receipt),result)
+            delete.assert_called_once()
 
     def test_lium_utc_variants(self):
         expected = dt.datetime(2026, 12, 30, 14, 24, 47, tzinfo=dt.timezone.utc)

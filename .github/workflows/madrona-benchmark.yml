@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       confirmation:
-        description: 'Leave blank for free validation; exactly rent cheapest RTX4090 1h max $0.30 for at most one successful bounded rental.'
+        description: 'Leave blank for free validation; quote only RTX4090 max $0.30 for authenticated free quote; rent cheapest RTX4090 1h max $0.30 for at most one successful rental.'
         type: string
         required: false
         default: ''
@@ -71,6 +71,40 @@ jobs:
         with:
           name: madrona-cuda-validation
           path: experiments/madrona/results-cuda/
+          if-no-files-found: ignore
+          retention-days: 7
+  quote-only:
+    if: github.event_name == 'workflow_dispatch' && inputs.confirmation == 'quote only RTX4090 max $0.30' && github.repository == 'ILayZ/lumine2-fnaf' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    environment: lium-lumine2
+    concurrency:
+      group: madrona-grenoble-rental
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate controller before obtaining key
+        run: |
+          cd experiments/madrona
+          python3 -m unittest -v test_job
+      - name: Verify live Lium dry-run quote (never rent)
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+          CONFIRM: ${{ inputs.confirmation }}
+        run: python3 -I experiments/madrona/lium_job.py --quote-only
+      - name: Confirm no unexpected dry-run pod remains
+        if: always()
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+          CONFIRM: ${{ inputs.confirmation }}
+        run: python3 -I experiments/madrona/lium_job.py --cleanup-quote-only
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: madrona-free-quote
+          path: experiments/madrona/results/quote-only.json
           if-no-files-found: ignore
           retention-days: 7
   single-gpu:
