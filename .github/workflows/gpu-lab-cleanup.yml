@@ -1,0 +1,22 @@
+name: GPU Lab cleanup rehearsal (no live operation)
+on:
+  pull_request:
+    paths:
+      - 'experiments/gpulab/**'
+      - 'experiments/madrona/lium_job.py'
+      - '.github/workflows/gpu-lab-cleanup.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mock-cleanup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest -v experiments.gpulab.test_cleanup
+  # Phase B does not enable scheduled or live cleanup. Phase C must wire
+  # the approved ownership key, SSH key, bounded provider adapter and
+  # durable artifact sink, then explicitly enable schedule + apply.
