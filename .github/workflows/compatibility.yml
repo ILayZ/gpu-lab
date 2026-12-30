@@ -1,0 +1,72 @@
+name: GPU Lab compatibility metadata (free)
+on:
+  push:
+    branches:
+      - dot/gpulab29-compatibility
+    paths:
+      - 'experiments/compatibility/**'
+      - '.github/workflows/compatibility.yml'
+  pull_request:
+    paths:
+      - 'experiments/compatibility/**'
+      - '.github/workflows/compatibility.yml'
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          python3 experiments/compatibility/preflight.py validate-matrix
+          python3 -m json.tool experiments/compatibility/matrix.schema.json >/dev/null
+      - name: Mock and negative regressions
+        working-directory: experiments/compatibility
+        run: python3 -m unittest -v test_preflight
+      - name: Entry-point evidence checks, never live authorization
+        working-directory: experiments/compatibility
+        run: |
+          set -euo pipefail
+          mkdir results
+          python3 - <<'PY'
+          from datetime import datetime, timedelta, timezone
+          import json
+          from pathlib import Path
+          from test_preflight import quote
+          q=quote()
+          now=datetime.now(timezone.utc)
+          q.update(observed_at=now.isoformat(), expires_at=(now+timedelta(seconds=30)).isoformat())
+          Path("results/quote.json").write_text(json.dumps(q))
+          q["advertised"]["sm"]="sm_86"
+          Path("results/wrong-sm.json").write_text(json.dumps(q))
+          PY
+          set +e
+          python3 preflight.py check madrona-escape-room-cuda-sm89-v1 quote results/quote.json >results/matched-mock.json
+          matched_rc=$?
+          python3 preflight.py check madrona-escape-room-cuda-sm89-v1 quote results/wrong-sm.json >results/rejected-mock.json
+          rejected_rc=$?
+          python3 preflight.py collect madrona-escape-room-cuda-sm89-v1 --disk-path /tmp >results/local-cpu-observation.json
+          cpu_rc=$?
+          set -e
+          test "$matched_rc" = 2 && test "$rejected_rc" = 2 && test "$cpu_rc" = 2
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          def doc(name): return json.loads(Path("results",name).read_text())
+          ok=doc("matched-mock.json"); bad=doc("rejected-mock.json"); cpu=doc("local-cpu-observation.json")
+          assert ok["checks_match"] and ok["compatibility_status"]=="unknown"
+          assert not bad["checks_match"] and bad["compatibility_status"]=="blocked"
+          assert cpu["compatibility_status"]=="unknown"
+          assert all(not x["hardware_verified"] and not x["live_execution_authorized"] for x in (ok,bad,cpu))
+          print("Mock quote match remained unknown; mismatch rejected; CPU local observation unverified.")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: compatibility-free-receipts
+          path: experiments/compatibility/results/
+          if-no-files-found: ignore
+          retention-days: 7
