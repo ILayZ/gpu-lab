@@ -26,6 +26,9 @@ import uuid
 
 API = "https://lium.io/api"
 MAX_PRICE = .30
+MAX_RENT_ATTEMPTS = 3
+DEFINITE_REJECTIONS = {"node_unavailable", "node_rent_in_progress", "node_paused_by_provider", "provider_banned", "price_changed"}
+KNOWN_ERROR_CODES = DEFINITE_REJECTIONS | {"node_below_bandwidth_floor", "idempotency_in_progress", "idempotency_outcome_unknown", "idempotency_key_invalid", "idempotency_key_reused", "no_executor_matches_spec", "node_not_found", "conflict", "gpu_count_invalid", "gpu_split_not_allowed", "template_invalid", "own_rent_in_progress", "image_needs_newer_driver", "client_error", "validation_error", "account_unfunded", "insufficient_balance", "upstream_unavailable", "internal_error"}
 TEMPLATE = "337fa40e-c9fd-4743-9698-6973d88e0dfc"
 TAG = "2.12.0-py3.12-cuda12.6-devel-ubuntu24.04-dind-lium1"
 CONFIRM = "rent cheapest RTX4090 1h max $0.30"
@@ -38,6 +41,44 @@ MAX_ARTIFACT = 40 * 1024 * 1024
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
+
+
+class LiumAPIError(RuntimeError):
+    def __init__(self, status, method, code=None, request_id=None):
+        super().__init__(f"Lium API HTTP {status} ({method})")
+        self.status = status
+        self.method = method
+        self.code = code if isinstance(code, str) and code in KNOWN_ERROR_CODES else None
+        self.request_id = request_id
+
+    def diagnostic(self):
+        return {"http_status": self.status, "error_code": self.code or "unclassified",
+                "request_id": self.request_id}
+
+    def definitely_rejected_rent(self):
+        return self.method == "POST" and self.status in (400, 409) and self.code in DEFINITE_REJECTIONS
+
+
+def safe_error_fields(raw, header_request_id=None):
+    """Retain only known machine codes and UUID/hex request identifiers."""
+    try:
+        body = json.loads(raw)
+    except (ValueError, UnicodeError):
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    nested = body.get("error")
+    detail = body.get("detail")
+    error = nested if isinstance(nested, dict) else detail if isinstance(detail, dict) else body
+    code = error.get("code")
+    contradictory = any(("success" in d and d["success"] is not False) or d.get("pod_id") is not None
+                        for d in (body, error))
+    if contradictory or not isinstance(code, str) or code not in KNOWN_ERROR_CODES:
+        code = None
+    request_id = error.get("request_id") or body.get("request_id") or header_request_id
+    if not isinstance(request_id, str) or not re.fullmatch(r"[a-fA-F0-9]{16,64}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", request_id):
+        request_id = None
+    return code, request_id
 
 
 def api(path, method="GET", body=None, key=None, idem=None):
@@ -57,8 +98,14 @@ def api(path, method="GET", body=None, key=None, idem=None):
                 raise RuntimeError("API response too large")
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as e:
-        # Never publish response bodies or credentials.
-        raise RuntimeError(f"Lium API HTTP {e.code} ({method})") from None
+        # Never publish response bodies/messages or credentials. Read only a
+        # bounded body to extract a known code and safe request identifier.
+        try:
+            raw = e.read(65537)
+            code, request_id = safe_error_fields(raw if len(raw) <= 65536 else b"", e.headers.get("X-Request-ID"))
+        except Exception:
+            code, request_id = None, None
+        raise LiumAPIError(e.code, method, code, request_id) from None
 
 
 def finite_number(value):
@@ -79,7 +126,7 @@ def valid_price(price):
     return finite_number(price) and 0 < price <= MAX_PRICE
 
 
-def validate_offer(feed):
+def candidate_offers(feed):
     """Select one globally available exact 24 GB card; never lease a cluster."""
     if not isinstance(feed, dict) or not isinstance(feed.get("nodes"), list):
         raise RuntimeError("unexpected public inventory envelope")
@@ -98,12 +145,16 @@ def validate_offer(feed):
         seen.add(node_id)
         if not (n.get("gpu_model") == "RTX 4090" and n.get("gpu_memory_gb") == 24
                 and n.get("available_now") is True
-                and at_least(n.get("available_gpu_count"), 1)
+                and (at_least(n.get("available_gpu_count"), 1) or
+                     (n.get("tier") == "secure" and at_least(n.get("spot_available_gpu_count"), 1)))
                 and type(n.get("min_rentable_gpu_count")) is int
                 and n["min_rentable_gpu_count"] == 1
                 and at_least(n.get("disk_free_gb"), 80)
                 and at_least(n.get("ram_gb"), 24)
                 and cuda_supported(n.get("cuda_driver"))):
+            continue
+        if any(finite_number(n.get(k)) and n[k] < 100
+               for k in ("network_upload_mbps", "network_download_mbps")):
             continue
         tier = n.get("tier")
         listed = n.get("price_per_gpu_hour")
@@ -111,22 +162,101 @@ def validate_offer(feed):
         # OpenAPI: Spot node rents at listed rate, Secure node can use its
         # separately available Spot offer only when explicitly requested.
         offers = []
-        if tier in ("secure", "spot") and valid_price(listed):
+        if tier in ("secure", "spot") and at_least(n.get("available_gpu_count"), 1) and valid_price(listed):
             offers.append((listed, tier == "spot", tier))
         if tier == "secure" and valid_price(spot) and at_least(n.get("spot_available_gpu_count"), 1):
             offers.append((spot, True, "spot"))
         for price, rent_as_spot, rented_tier in offers:
             candidates.append({**n, "id": node_id, "selected_price": price,
                                "rent_as_spot": rent_as_spot, "selected_tier": rented_tier})
+    return sorted(candidates, key=offer_order)
+
+
+def offer_order(n):
+    reliability = n.get("reliability_score")
+    return (n["selected_price"], n["rent_as_spot"],
+            -(reliability if finite_number(reliability) else -1),
+            not bool(n.get("city") and n.get("country_code")), -n["disk_free_gb"],
+            n["id"])
+
+
+def validate_offer(feed):
+    candidates = candidate_offers(feed)
     if not candidates:
         raise RuntimeError("no qualifying worldwide 4090 at <= $0.30/h; no rental")
-    def order(n):
-        reliability = n.get("reliability_score")
-        return (n["selected_price"], n["rent_as_spot"],
-                -(reliability if finite_number(reliability) else -1),
-                not bool(n.get("city") and n.get("country_code")), -n["disk_free_gb"],
-                n["id"])
-    return min(candidates, key=order)
+    return candidates[0]
+
+
+def idem_key(run_id, label):
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"https://github.com/ILayZ/lumine2-fnaf/actions/runs/{run_id}/madrona/{label}"))
+
+
+def dryrun_payload(pubkey, run_id, spot):
+    # Explicit true, never use this endpoint to provision a paid rental.
+    return {"dry_run": True, "pod_name": pod_name(run_id), "user_public_key": pubkey,
+            "template_id": TEMPLATE, "gpu_type": "NVIDIA GeForce RTX 4090", "gpu_count": 1,
+            "min_vram_gb": 24, "min_ram_gb": 24, "min_disk_gb": 80,
+            "min_download_mbps": 100, "max_price_per_gpu_hour": MAX_PRICE,
+            "rent_as_spot": spot, "termination_hours": 1, "move_on_failed_start": False,
+            "enable_jupyter": False, "enable_backups": False, "initial_port_count": 0,
+            "skip_add_agent_ssh_key": True}
+
+
+def dryrun_quotes(response):
+    if (not isinstance(response, dict) or response.get("success") is not True
+            or response.get("dry_run") is not True or response.get("pod_id") is not None
+            or response.get("template_id") not in (None, TEMPLATE)):
+        raise RuntimeError("unexpected dry-run response; do not rent")
+    selected = response.get("selected_executor")
+    alternatives = response.get("alternatives_considered")
+    if not isinstance(selected, dict) or not isinstance(alternatives, list):
+        raise RuntimeError("dry-run candidate receipt missing")
+    rows = [{"id": selected.get("id"), "price_per_hour": response.get("price_per_hour")}]
+    rows.extend(alternatives)
+    quotes = {}
+    for row in rows:
+        try:
+            node = str(uuid.UUID(row["id"]))
+            price = row["price_per_hour"]
+        except (KeyError, ValueError, TypeError, AttributeError):
+            raise RuntimeError("invalid native candidate receipt") from None
+        if not valid_price(price):
+            continue
+        if node in quotes and quotes[node] != price:
+            raise RuntimeError("conflicting native quote")
+        quotes[node] = price
+    return quotes
+
+
+def select_live_offer(pubkey, run_id, attempt, excluded, key):
+    # Native dry run confirms real pod-sized resources and server-side live
+    # feasibility; cross-check exact model/24 GB/driver with public catalogue.
+    candidates = candidate_offers(api("/public/v1/nodes"))
+    if not candidates:
+        raise RuntimeError("no qualifying catalogue offer; no rent")
+    confirmed = []
+    for spot in (False, True):
+        # Do not ask the provider for a mode absent in the catalogue.
+        matching = [n for n in candidates if n["id"] not in excluded
+                    and (n["tier"] == "spot" or n["rent_as_spot"] == spot)]
+        if not matching:
+            continue
+        try:
+            response = api("/executors/rent-by-spec", "POST", dryrun_payload(pubkey, run_id, spot),
+                           key, idem=idem_key(run_id, f"dry-{attempt}-{spot}"))
+        except LiumAPIError as err:
+            if err.status == 409 and err.code == "no_executor_matches_spec":
+                print("Dry run: no provider match", flush=True)
+                continue
+            raise
+        quotes = dryrun_quotes(response)
+        for n in matching:
+            if n["id"] in quotes:
+                confirmed.append({**n, "catalogue_price": n["selected_price"],
+                                  "selected_price": quotes[n["id"]]})
+    if not confirmed:
+        raise RuntimeError("no provider-confirmed exact 4090 offer; no rent")
+    return min(confirmed, key=offer_order)
 
 
 def validate_template(rows):
@@ -232,9 +362,12 @@ def match_new_pod(rows, name, started, node):
     row = matches[0]
     assert row.get("pod_name") == name
     template = row.get("template") or {}
+    # Lium copies a selected source template per pod; source_template_id is
+    # the authoritative source identity when reported (rent-by-spec schema).
+    template_source = template.get("source_template_id") or template.get("id")
     if (row.get("executor_id") != node or not exactly_one_gpu(row.get("gpu_count"))
             or not row.get("created_at") or not started - dt.timedelta(seconds=30) <= utc(row["created_at"]) <= dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=30)
-            or (template.get("id") is not None and template["id"] != TEMPLATE)):
+            or (template_source is not None and template_source != TEMPLATE)):
         raise RuntimeError("pod identity cannot be reconciled")
     return str(uuid.UUID(row["id"]))
 
@@ -372,7 +505,7 @@ def cleanup_only():
         print("No controller receipt; no recorded rent request")
         return
     receipt = json.loads(path.read_text())
-    if receipt.get("state") == "not_rented":
+    if receipt.get("state") == "not_rented" or (receipt.get("state") == "rent_rejected" and receipt.get("cleanup") == "verified_absent"):
         return
     name = pod_name(run_id)
     try:
@@ -406,48 +539,86 @@ def cleanup_only():
         raise SystemExit("Cleanup not confirmed; inspect dashboard")
 
 
+def record_offer(receipt, offer):
+    receipt.update(node=offer["id"], quote_usd_per_hour=offer["selected_price"],
+                   catalogue_price_usd_per_hour=offer.get("catalogue_price"),
+                   selected_tier=offer["selected_tier"], selected_model=offer["gpu_model"],
+                   selected_gpu_memory_gb=offer["gpu_memory_gb"], selected_gpu_count=1,
+                   selected_city=offer.get("city"), selected_region=offer.get("region_name") or offer.get("region"),
+                   selected_country=offer.get("country_code"), selected_ram_gb=offer["ram_gb"],
+                   selected_disk_free_gb=offer["disk_free_gb"], selected_cuda_driver=offer["cuda_driver"])
+
+
 def main():
     run_id, key = checked_context()
     RESULTS.mkdir(exist_ok=True)
-    data = api("/public/v1/nodes")
-    offer = validate_offer(data)
-    node = offer["id"]
     validate_template(api("/templates", key=key))
     name = pod_name(run_id)
     if any(p.get("pod_name") == name for p in list_pods(key)):
         raise RuntimeError("experiment name already exists; refusing new rent")
-    receipt = {"node": node, "template": TEMPLATE, "template_tag": TAG,
-               "quote_usd_per_hour": offer["selected_price"], "price_cap_usd_per_hour": MAX_PRICE,
-               "selected_tier": offer["selected_tier"], "selected_model": offer["gpu_model"],
-               "selected_gpu_memory_gb": offer["gpu_memory_gb"], "selected_gpu_count": 1,
-               "selected_city": offer.get("city"), "selected_region": offer.get("region_name") or offer.get("region"),
-               "selected_country": offer.get("country_code"), "selected_ram_gb": offer["ram_gb"],
-               "selected_disk_free_gb": offer["disk_free_gb"], "selected_cuda_driver": offer["cuda_driver"],
-               "max_requested_hours": 1,
-               "state": "not_rented", "cleanup": "not_needed"}
+    receipt = {"template": TEMPLATE, "template_tag": TAG, "price_cap_usd_per_hour": MAX_PRICE,
+               "max_requested_hours": 1, "state": "not_rented", "cleanup": "not_needed",
+               "attempts": []}
     save_receipt(receipt)
     pod_id = None
     started = None
+    node = None
+    excluded = set()
     with tempfile.TemporaryDirectory(prefix="madrona-ssh-") as workdir:
         priv = Path(workdir) / "key"
         known = Path(workdir) / "known_hosts"
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "madrona-" + run_id, "-f", str(priv)],
                        env=child_env(), check=True, timeout=15)
+        pubkey = priv.with_suffix(".pub").read_text().strip()
         try:
-            # One request only; never retry an ambiguous paid mutation.
-            started = dt.datetime.now(dt.timezone.utc)
-            deadline = time.monotonic() + 50 * 60
-            end_at = started + dt.timedelta(minutes=54)
-            receipt.update(state="rent_requested", pod_name=name, request_utc=started.isoformat())
-            save_receipt(receipt)
-            resp = api(f"/executors/{node}/rent", "POST",
-                       provision_payload(priv.with_suffix(".pub").read_text().strip(), run_id, offer),
-                       key, idem="madrona-" + run_id)
-            if resp.get("success") is not True:
-                raise RuntimeError("rental not confirmed; inspect account before retry")
-            pod_id = str(uuid.UUID(resp["pod_id"]))
-            receipt.update(pod_id=pod_id, state="rented", cleanup="ttl_only")
-            save_receipt(receipt)
+            for attempt in range(1, MAX_RENT_ATTEMPTS + 1):
+                # Before any paid request obtain a live dry-run quote, then
+                # bind this attempt to one exact validated node.
+                offer = select_live_offer(pubkey, run_id, attempt, excluded, key)
+                node = offer["id"]
+                if node in excluded:
+                    raise RuntimeError("refusing previously rejected node")
+                record_offer(receipt, offer)
+                started = dt.datetime.now(dt.timezone.utc)
+                deadline = time.monotonic() + 50 * 60
+                end_at = started + dt.timedelta(minutes=54)
+                current = {"number": attempt, "node": node, "quote_usd_per_hour": offer["selected_price"],
+                           "tier": offer["selected_tier"], "request_utc": started.isoformat()}
+                receipt["attempts"].append(current)
+                receipt.update(state="rent_requested", cleanup="unknown_check_dashboard_do_not_retry",
+                               pod_name=name, request_utc=started.isoformat())
+                save_receipt(receipt)
+                try:
+                    resp = api(f"/executors/{node}/rent", "POST",
+                               provision_payload(pubkey, run_id, offer), key,
+                               idem=idem_key(run_id, f"rent-{attempt}"))
+                except LiumAPIError as err:
+                    current.update(err.diagnostic())
+                    save_receipt(receipt)
+                    print("Rent response:", json.dumps(err.diagnostic()), flush=True)
+                    # Only allowlisted documented rejected requests may advance,
+                    # and only after an authoritative list shows no own pod.
+                    if not err.definitely_rejected_rent():
+                        raise
+                    if any(p.get("pod_name") == name for p in list_pods(key)):
+                        raise RuntimeError("rent rejection conflicts with account listing; inspect dashboard")
+                    current["outcome"] = "definitively_rejected_no_pod"
+                    receipt.update(state="rent_rejected", cleanup="verified_absent")
+                    save_receipt(receipt)
+                    started = None
+                    excluded.add(node)
+                    if attempt == MAX_RENT_ATTEMPTS:
+                        raise RuntimeError("all bounded rent attempts definitively rejected; no rental") from None
+                    continue
+                if resp.get("success") is not True:
+                    raise RuntimeError("rental not confirmed; inspect account before retry")
+                pod_id = str(uuid.UUID(resp["pod_id"]))
+                current["outcome"] = "rented"
+                receipt.update(pod_id=pod_id, state="rented", cleanup="ttl_only")
+                save_receipt(receipt)
+                break
+            if pod_id is None:
+                raise RuntimeError("no confirmed rental; inspect receipt")
             # Absolute clock cap includes boot. If scheduling fails, finally deletes.
             api(f"/pods/{pod_id}/schedule-removal", "POST",
                 {"removal_scheduled_at": end_at.isoformat()}, key)

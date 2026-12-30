@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       confirmation:
-        description: 'Leave blank for free validation; exactly rent cheapest RTX4090 1h max $0.30 for one paid run.'
+        description: 'Leave blank for free validation; exactly rent cheapest RTX4090 1h max $0.30 for at most one successful bounded rental.'
         type: string
         required: false
         default: ''

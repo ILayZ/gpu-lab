@@ -39,6 +39,9 @@ class SafetyTests(unittest.TestCase):
         secure=node | {"id":OTHER_NODE,"tier":"secure","price_per_gpu_hour":.30,"spot_price_per_gpu_hour":.21,"spot_available_gpu_count":1}
         selected=job.validate_offer({"count":2,"nodes":[node,secure]})
         self.assertEqual((selected["id"],selected["selected_price"],selected["rent_as_spot"],selected["selected_tier"]),(OTHER_NODE,.21,True,"spot"))
+        secure["available_gpu_count"]=0
+        self.assertEqual(job.validate_offer({"count":1,"nodes":[secure]})["selected_price"],.21)
+        secure["available_gpu_count"]=1
         secure["spot_available_gpu_count"]=0
         self.assertEqual(job.validate_offer({"count":2,"nodes":[node,secure]})["id"],NODE)
         selected=job.validate_offer({"count":1,"nodes":[secure]})
@@ -94,13 +97,60 @@ class SafetyTests(unittest.TestCase):
                 job.main()
             api.assert_not_called()
 
+    def quote(self, node=NODE, price=.26, alternatives=()):
+        return {"success":True,"dry_run":True,"pod_id":None,"template_id":job.TEMPLATE,
+                "selected_executor":{"id":node},"price_per_hour":price,
+                "alternatives_considered":list(alternatives)}
+
+    def test_native_dryrun_intersection_and_bandwidth(self):
+        node=self.node()
+        foreign=node | {"id":OTHER_NODE,"tier":"secure","price_per_gpu_hour":.40,
+                        "spot_price_per_gpu_hour":.25,"spot_available_gpu_count":1}
+        unsupported="123e4567-e89b-12d3-a456-426614174111"
+        wrong=node | {"id":unsupported,"gpu_memory_gb":48,"price_per_gpu_hour":.20}
+        low=node | {"id":"123e4567-e89b-12d3-a456-426614174222","network_download_mbps":99}
+        feed={"count":4,"nodes":[node,foreign,wrong,low]}
+        self.assertEqual(len(job.candidate_offers(feed)),2)
+        with patch.object(job,"api",side_effect=[feed,self.quote(unsupported,.20,[{"id":NODE,"price_per_hour":.26}]),self.quote(OTHER_NODE,.25)]) as api:
+            selected=job.select_live_offer("fake","123",1,set(),"key")
+            self.assertEqual(selected["id"],OTHER_NODE)
+            self.assertEqual(selected["selected_price"],.25)
+            self.assertTrue(all(c.args[2].get("dry_run") is True for c in api.call_args_list[1:]))
+            self.assertTrue(all(c.args[2]["max_price_per_gpu_hour"]==.30 for c in api.call_args_list[1:]))
+        with self.assertRaises(RuntimeError):
+            job.dryrun_quotes(self.quote() | {"pod_id":NODE})
+        with self.assertRaises(RuntimeError):
+            job.dryrun_quotes(self.quote() | {"dry_run":False})
+        self.assertEqual(job.dryrun_quotes(self.quote(price=.31)),{})
+
+    def test_sanitized_error_metadata_and_definite_denial_allowlist(self):
+        rid="123e4567-e89b-12d3-a456-426614174000"
+        raw=json.dumps({"error":{"code":"node_unavailable","message":"secret", "request_id":rid}}).encode()
+        code,req=job.safe_error_fields(raw)
+        self.assertEqual((code,req),("node_unavailable",rid))
+        err=job.LiumAPIError(409,"POST",code,req)
+        self.assertTrue(err.definitely_rejected_rent())
+        self.assertEqual(err.diagnostic(),{"http_status":409,"error_code":"node_unavailable","request_id":rid})
+        self.assertEqual(job.safe_error_fields(b'{"error":{"code":"secret","request_id":"secret"}}'),(None,None))
+        for contradictory in ({"success":True,"error":{"code":"node_unavailable"}},
+                              {"pod_id":rid,"error":{"code":"node_unavailable"}},
+                              {"error":{"code":"node_unavailable","success":True}},
+                              {"error":{"code":"node_unavailable","pod_id":rid}}):
+            code,_=job.safe_error_fields(json.dumps(contradictory).encode())
+            self.assertIsNone(code)
+            self.assertFalse(job.LiumAPIError(409,"POST",code).definitely_rejected_rent())
+        self.assertFalse(job.LiumAPIError(409,"POST","idempotency_outcome_unknown").definitely_rejected_rent())
+        self.assertFalse(job.LiumAPIError(500,"POST","node_unavailable").definitely_rejected_rent())
+        self.assertFalse(job.LiumAPIError(409,"POST").definitely_rejected_rent())
+        self.assertNotEqual(job.idem_key("123","rent-1"),job.idem_key("123","rent-2"))
+
     def _lifecycle(self, rent_response, schedule_response=None):
         env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
                "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
                "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
         template = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch",
                         docker_image_tag=job.TAG)
-        calls = [{"count":1,"nodes":[self.node()]}, [template], [], rent_response]
+        calls = [[template], [], {"count":1,"nodes":[self.node()]}, self.quote(), self.quote(), rent_response]
         if schedule_response is not None:
             pod = "123e4567-e89b-12d3-a456-426614174000"
             row = dict(id=pod, pod_name="madrona-bench-123", executor_id=NODE, gpu_count="1", status="STARTING")
@@ -119,7 +169,7 @@ class SafetyTests(unittest.TestCase):
         pod = "123e4567-e89b-12d3-a456-426614174000"
         calls, receipt = self._lifecycle({"success": True, "pod_id": pod},
                                          RuntimeError("schedule failed"))
-        self.assertEqual(len(calls), 8)
+        self.assertEqual(len(calls), 10)
         self.assertEqual(calls[-3].args[:2], (f"/pods/{pod}?expected_name=madrona-bench-123", "DELETE"))
         self.assertIn("verified_absent", receipt)
         self.assertIn("billed_seconds", receipt)
@@ -137,7 +187,7 @@ class SafetyTests(unittest.TestCase):
         template = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch",
                         docker_image_tag=job.TAG)
         foreign = self.node() | {"id":OTHER_NODE,"country_code":"AE","city":"Abu Dhabi","tier":"secure","price_per_gpu_hour":.40,"spot_price_per_gpu_hour":.25,"spot_available_gpu_count":1}
-        replies = [{"count":2,"nodes":[self.node(),foreign]}, [template], [],
+        replies = [[template], [], {"count":2,"nodes":[self.node(),foreign]}, self.quote(), self.quote(OTHER_NODE,.25),
                    {"success":True,"pod_id":pod}, {}, row, {}, [],
                    {"pod_id":pod,"removed":True}]
         def fake_run(cmd, **kwargs):
@@ -218,10 +268,73 @@ class SafetyTests(unittest.TestCase):
 
     def test_ambiguous_rent_never_retried_or_deleted_by_name(self):
         calls, receipt = self._lifecycle(RuntimeError("lost response"))
-        self.assertEqual(len(calls), 10)
-        self.assertEqual(calls[3].args[:2], (f"/executors/{NODE}/rent", "POST"))
-        self.assertTrue(all(c.args==("/pods",) for c in calls[4:]))
+        self.assertEqual(len(calls), 12)
+        self.assertEqual(calls[5].args[:2], (f"/executors/{NODE}/rent", "POST"))
+        self.assertTrue(all(c.args==("/pods",) for c in calls[6:]))
         self.assertIn("unknown_check_dashboard_do_not_retry", receipt)
+
+    def test_definite_rejection_advances_once_to_fresh_node_then_success(self):
+        pod="123e4567-e89b-12d3-a456-426614174000"
+        env={"CONFIRM":job.CONFIRM,"GITHUB_REPOSITORY":"ILayZ/lumine2-fnaf","GITHUB_REF":"refs/heads/main",
+             "GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","LIUM_API_KEY":"fake"}
+        template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
+        first=job.validate_offer({"count":1,"nodes":[self.node()]})
+        second=job.validate_offer({"count":1,"nodes":[self.node() | {"id":OTHER_NODE}]})
+        def keygen(cmd,**kwargs): Path(cmd[-1]+".pub").write_text("ssh-ed25519 fake")
+        replies=[[template],[],job.LiumAPIError(409,"POST","node_unavailable"),[],
+                 {"success":True,"pod_id":pod},RuntimeError("schedule failed"),{},[],{"pod_id":pod,"removed":True}]
+        with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
+            with patch.object(job,"RESULTS",Path(d)),patch.object(job,"api",side_effect=replies) as api,patch.object(job,"select_live_offer",side_effect=[first,second]) as select,patch.object(job.subprocess,"run",side_effect=keygen),patch.object(job.time,"sleep"),patch.object(job.signal,"signal"):
+                with self.assertRaisesRegex(RuntimeError,"schedule failed"):
+                    job.main()
+                r=json.loads((Path(d)/"controller.json").read_text())
+                self.assertEqual(r["attempts"][0]["outcome"],"definitively_rejected_no_pod")
+                self.assertEqual(r["attempts"][1]["outcome"],"rented")
+                self.assertEqual(r["node"],OTHER_NODE)
+                self.assertEqual(r["cleanup"],"verified_absent")
+                rents=[c for c in api.call_args_list if c.args[0].endswith("/rent")]
+                self.assertEqual([c.args[0] for c in rents],[f"/executors/{NODE}/rent",f"/executors/{OTHER_NODE}/rent"])
+                self.assertNotEqual(rents[0].kwargs["idem"],rents[1].kwargs["idem"])
+                self.assertEqual(select.call_count,2)
+
+    def test_unknown_409_is_not_retried(self):
+        calls, receipt=self._lifecycle(job.LiumAPIError(409,"POST","idempotency_outcome_unknown"))
+        self.assertEqual(len([c for c in calls if c.args[0].endswith("/rent")]),1)
+        self.assertIn("idempotency_outcome_unknown",receipt)
+        self.assertIn("unknown_check_dashboard_do_not_retry",receipt)
+
+    def test_rejection_with_own_pod_blocks_retry(self):
+        env={"CONFIRM":job.CONFIRM,"GITHUB_REPOSITORY":"ILayZ/lumine2-fnaf","GITHUB_REF":"refs/heads/main",
+             "GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","LIUM_API_KEY":"fake"}
+        template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
+        selected=job.validate_offer({"count":1,"nodes":[self.node()]})
+        row=dict(id=OTHER_NODE,pod_name="madrona-bench-123",executor_id="wrong")
+        def keygen(cmd,**kwargs): Path(cmd[-1]+".pub").write_text("ssh-ed25519 fake")
+        replies=[[template],[],job.LiumAPIError(409,"POST","node_unavailable"),[row]] + [[row]]*6
+        with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
+            with patch.object(job,"RESULTS",Path(d)),patch.object(job,"api",side_effect=replies) as api,patch.object(job,"select_live_offer",return_value=selected) as select,patch.object(job.subprocess,"run",side_effect=keygen),patch.object(job.time,"sleep"),patch.object(job.signal,"signal"):
+                with self.assertRaisesRegex(RuntimeError,"conflicts with account listing"):
+                    job.main()
+                self.assertEqual(select.call_count,1)
+                self.assertEqual(len([c for c in api.call_args_list if c.args[0].endswith("/rent")]),1)
+
+    def test_three_definitive_rejections_stop(self):
+        env={"CONFIRM":job.CONFIRM,"GITHUB_REPOSITORY":"ILayZ/lumine2-fnaf","GITHUB_REF":"refs/heads/main",
+             "GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","LIUM_API_KEY":"fake"}
+        template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
+        offers=[job.validate_offer({"count":1,"nodes":[self.node() | {"id":n}]}) for n in (NODE,OTHER_NODE,"123e4567-e89b-12d3-a456-426614174123")]
+        def keygen(cmd,**kwargs): Path(cmd[-1]+".pub").write_text("ssh-ed25519 fake")
+        replies=[[template],[]]+[v for _ in range(3) for v in (job.LiumAPIError(409,"POST","node_unavailable"),[])]
+        with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
+            with patch.object(job,"RESULTS",Path(d)),patch.object(job,"api",side_effect=replies) as api,patch.object(job,"select_live_offer",side_effect=offers) as select,patch.object(job.subprocess,"run",side_effect=keygen),patch.object(job.time,"sleep"),patch.object(job.signal,"signal"):
+                with self.assertRaisesRegex(RuntimeError,"all bounded rent attempts"):
+                    job.main()
+                r=json.loads((Path(d)/"controller.json").read_text())
+                self.assertEqual(r["state"],"rent_rejected")
+                self.assertEqual(r["cleanup"],"verified_absent")
+                self.assertEqual(select.call_count,3)
+                self.assertEqual(len([c for c in api.call_args_list if c.args[0].endswith("/rent")]),3)
+                self.assertTrue(all(x["outcome"]=="definitively_rejected_no_pod" for x in r["attempts"]))
 
     def test_lium_utc_variants(self):
         expected = dt.datetime(2026, 12, 30, 14, 24, 47, tzinfo=dt.timezone.utc)
@@ -257,6 +370,7 @@ class SafetyTests(unittest.TestCase):
         pod="123e4567-e89b-12d3-a456-426614174000"
         row=dict(id=pod,pod_name="madrona-bench-123",gpu_count="1",executor_id=NODE,created_at=now.isoformat())
         self.assertEqual(job.match_new_pod([row],"madrona-bench-123",now,NODE),pod)
+        self.assertEqual(job.match_new_pod([row | {"template":{"id":OTHER_NODE,"source_template_id":job.TEMPLATE}}],"madrona-bench-123",now,NODE),pod)
         self.assertIsNone(job.match_new_pod([row],"unrelated",now,NODE))
         for rows in ([row,row],[row|{"executor_id":"wrong"}],[row|{"created_at":(now-dt.timedelta(days=1)).isoformat()}],[row|{"gpu_count":"2"}]):
             with self.assertRaises(RuntimeError):
