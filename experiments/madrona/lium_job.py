@@ -29,8 +29,8 @@ MAX_PRICE = .30
 MAX_RENT_ATTEMPTS = 3
 DEFINITE_REJECTIONS = {"node_unavailable", "node_rent_in_progress", "node_paused_by_provider", "provider_banned", "price_changed"}
 KNOWN_ERROR_CODES = DEFINITE_REJECTIONS | {"node_below_bandwidth_floor", "idempotency_in_progress", "idempotency_outcome_unknown", "idempotency_key_invalid", "idempotency_key_reused", "no_executor_matches_spec", "node_not_found", "conflict", "gpu_count_invalid", "gpu_split_not_allowed", "template_invalid", "own_rent_in_progress", "image_needs_newer_driver", "client_error", "validation_error", "account_unfunded", "insufficient_balance", "upstream_unavailable", "internal_error"}
-TEMPLATE = "337fa40e-c9fd-4743-9698-6973d88e0dfc"
-TAG = "2.12.0-py3.12-cuda12.6-devel-ubuntu24.04-dind-lium1"
+TEMPLATE = "cbc0ffdc-aa35-441a-abaa-170a87c51a64"
+TAG = "2.11.0-py3.12-cuda12.8-devel-ubuntu24.04-dind-lium1"
 CONFIRM = "rent cheapest RTX4090 1h max $0.30"
 QUOTE_CONFIRM = "quote only RTX4090 max $0.30"
 HERE = Path(__file__).resolve().parent
@@ -238,7 +238,7 @@ def at_least(value, minimum):
 def cuda_supported(value):
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?", value):
         return False
-    return tuple(map(int, value.split(".")[:2])) >= (12, 6)
+    return tuple(map(int, value.split(".")[:2])) >= (12, 8)
 
 
 def valid_price(price):
@@ -1149,7 +1149,7 @@ def main():
                 raise RuntimeError("SSH inaccessible")
             package = io.BytesIO()
             with tarfile.open(fileobj=package, mode="w:gz") as tar:
-                for filename in ("run.sh", "bench.py"):
+                for filename in ("run.sh", "bench.py", "nvrtc_probe.py"):
                     tar.add(HERE / filename, arcname=filename)
             subprocess.run(ssh + [f"mkdir -p {REMOTE} && tar -xzf - -C {REMOTE}"], input=package.getvalue(),
                            env=child_env(), check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

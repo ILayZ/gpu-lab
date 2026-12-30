@@ -2,6 +2,7 @@ import datetime as dt
 import io
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import tarfile
@@ -13,6 +14,7 @@ from unittest.mock import patch
 
 import bench
 import lium_job as job
+import nvrtc_probe
 
 NODE = 'b76fbf9d-d729-4b0f-8e51-6f09b33414d6'
 OTHER_NODE = '60f40ce2-0dcf-4438-9788-6f65cedc3178'
@@ -68,7 +70,7 @@ class SafetyTests(unittest.TestCase):
         self.assertEqual(job.validate_offer({"count":2,"nodes":[node,foreign]})["id"],OTHER_NODE)
         for k, v in (("id", "invalid"), ("price_per_gpu_hour", .31), ("available_now", False),
                      ("gpu_memory_gb", 48), ("min_rentable_gpu_count", 2),
-                     ("disk_free_gb", 79), ("ram_gb",23), ("cuda_driver","12.5"), ("tier","unknown"),
+                     ("disk_free_gb", 79), ("ram_gb",23), ("cuda_driver","12.7"), ("tier","unknown"),
                      ("gpu_model","RTX 4090 48GB"), ("available_gpu_count",0), ("price_per_gpu_hour",float("nan"))):
             with self.subTest(k=k), self.assertRaises(RuntimeError):
                 job.validate_offer({"count":1,"nodes":[node | {k:v}]})
@@ -289,7 +291,7 @@ class SafetyTests(unittest.TestCase):
                 Path(cmd[-1] + ".pub").write_text("ssh-ed25519 fake")
             elif "mkdir -p" in cmd[-1]:
                 with tarfile.open(fileobj=io.BytesIO(kwargs["input"]),mode="r:gz") as t:
-                    self.assertEqual(t.getnames(), ["run.sh", "bench.py"])
+                    self.assertEqual(t.getnames(), ["run.sh", "bench.py", "nvrtc_probe.py"])
             elif "tar -czf" in cmd[-1]:
                 with tarfile.open(fileobj=kwargs["stdout"],mode="w:gz") as t:
                     item=tarfile.TarInfo("results/configure.log")
@@ -972,6 +974,20 @@ class SafetyTests(unittest.TestCase):
                                                  "gpu_count":1,"pod_name":name}):
             record=job.billing_record("fake",pod)
             self.assertEqual((record["executor_id"],record["gpu_count"],record["pod_name"]),(NODE,1,name))
+
+    def test_nvrtc_probe_reads_actual_cmake_definitions(self):
+        args=["c++",'-DMADRONA_NVRTC_OPTIONS="-I/a b", "-std=c++20", ',
+              '-DGPU_HIDESEEK_COMPILE_FLAGS=',"source.cpp"]
+        entry={"file":"/repo/src/mgr.cpp","command":shlex.join(args)}
+        self.assertEqual(nvrtc_probe.macro_values([entry],"/src/mgr.cpp","MADRONA_NVRTC_OPTIONS"),["-I/a b","-std=c++20"])
+        self.assertEqual(nvrtc_probe.macro_values([entry],"/src/mgr.cpp","GPU_HIDESEEK_COMPILE_FLAGS",True),[])
+        with self.assertRaises(RuntimeError):
+            nvrtc_probe.macro_values([entry],"/src/mgr.cpp","MISSING")
+        self.assertEqual(nvrtc_probe.FAST,["-G"])
+        self.assertIn("-dlto",nvrtc_probe.LTO)
+        self.assertFalse(job.cuda_supported("12.6"))
+        self.assertFalse(job.cuda_supported("12.7"))
+        self.assertTrue(job.cuda_supported("12.8"))
 
     def test_lium_utc_variants(self):
         expected = dt.datetime(2026, 12, 30, 14, 24, 47, tzinfo=dt.timezone.utc)
