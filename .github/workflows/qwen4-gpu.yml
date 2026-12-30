@@ -20,7 +20,7 @@ on:
       minutes:
         type: choice
         options: ['30', '60']
-        default: '30'
+        default: '60'
 permissions:
   contents: read
 jobs:
@@ -47,6 +47,8 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -I experiments/qwen4/bench.py --cpu-preflight
+      - name: Real pinned server, toy model, no GPU
+        run: python3 -I experiments/qwen4/bench.py --server-rehearsal
   cuda-template:
     if: github.event_name == 'pull_request' || inputs.confirmation == ''
     runs-on: ubuntu-24.04
