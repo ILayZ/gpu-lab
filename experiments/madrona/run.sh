@@ -26,22 +26,28 @@ if [[ "$(id -u)" == 0 ]]; then SUDO=(); else SUDO=(sudo); fi
 "${SUDO[@]}" apt-get update -qq
 "${SUDO[@]}" apt-get install -y --no-install-recommends git build-essential ninja-build python3-dev libvulkan-dev > results/apt.log 2>&1
 # The Lium devel tag contains nvcc but not all linker development libraries.
-# Pin the toolkit version observed in run 52766160396 and install the matching
-# official NVIDIA development packages in both free compile and paid paths.
+# CUDA 12.6 NVRTC debug compilation failed in run 52796707348 (upstream #39).
+# Pin the supported 12.8.1 toolkit and all compiler/linker/header components.
 if [[ "$MODE" != cpu-smoke ]]; then
-    CUDA_ROOT=/usr/local/cuda-12.6
+    CUDA_ROOT=/usr/local/cuda-12.8
     CUDA_LIB="$CUDA_ROOT/targets/x86_64-linux/lib"
-    "$CUDA_ROOT/bin/nvcc" --version > results/nvcc.txt
-    grep -q 'V12\.6\.85' results/nvcc.txt
     "${SUDO[@]}" apt-get install -y --no-install-recommends \
-        libnvjitlink-12-6=12.6.85-1 libnvjitlink-dev-12-6=12.6.85-1 \
-        cuda-nvrtc-12-6=12.6.85-1 cuda-nvrtc-dev-12-6=12.6.85-1 \
-        cuda-driver-dev-12-6=12.6.77-1 cuda-cudart-dev-12-6=12.6.77-1 cuda-cccl-12-6=12.6.77-1 \
+        cuda-nvcc-12-8=12.8.93-1 libnvjitlink-12-8=12.8.93-1 libnvjitlink-dev-12-8=12.8.93-1 \
+        cuda-nvrtc-12-8=12.8.93-1 cuda-nvrtc-dev-12-8=12.8.93-1 \
+        cuda-driver-dev-12-8=12.8.90-1 cuda-cudart-dev-12-8=12.8.90-1 cuda-cccl-12-8=12.8.90-1 \
         > results/apt-cuda.log 2>&1
+    export CUDA_HOME="$CUDA_ROOT"
+    export PATH="$CUDA_ROOT/bin:$PATH"
+    export LD_LIBRARY_PATH="$CUDA_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    "$CUDA_ROOT/bin/nvcc" --version > results/nvcc.txt
+    grep -q 'V12\.8\.93' results/nvcc.txt
+    python -c 'import torch; assert torch.version.cuda == "12.8", torch.version.cuda'
     test -f "$CUDA_LIB/libnvJitLink.so"
     test -f "$CUDA_LIB/libnvrtc.so"
     test -f "$CUDA_ROOT/include/nvJitLink.h"
-    dpkg-query -W 'libnvjitlink*12-6' 'cuda-nvrtc*12-6' 'cuda-driver-dev-12-6' 'cuda-cudart-dev-12-6' 'cuda-cccl-12-6' > results/cuda-packages.txt
+    dpkg-query -W 'cuda-nvcc-12-8' 'libnvjitlink*12-8' 'cuda-nvrtc*12-8' 'cuda-driver-dev-12-8' 'cuda-cudart-dev-12-8' 'cuda-cccl-12-8' > results/cuda-packages.txt
+    stage nvrtc-witness
+    timeout 60 python nvrtc_probe.py --cuda-root "$CUDA_ROOT" > results/nvrtc-witness.log 2>&1
 fi
 python -m pip install cmake==3.31.6 tomli==2.2.1 pyproject-metadata==0.9.1 packaging==24.2 scikit-build-core==0.11.6 > results/cmake-install.log 2>&1
 PIN=21f674951c68888045c824b5b981e158975f9e90
@@ -62,8 +68,12 @@ else
 fi
 stage configure
 cmake -S upstream -B upstream/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DMADRONA_REQUIRE_PYTHON=ON "-DPython_EXECUTABLE=$(command -v python)" "${CUDA_FLAGS[@]}" > results/configure.log 2>&1
+  -DMADRONA_REQUIRE_PYTHON=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON "-DPython_EXECUTABLE=$(command -v python)" "${CUDA_FLAGS[@]}" > results/configure.log 2>&1
 # Restrict parallelism to avoid OOM on the 31 GB node.
+if [[ "$MODE" != cpu-smoke ]]; then
+    stage nvrtc-source-compile
+    timeout 240 python nvrtc_probe.py --cuda-root "$CUDA_ROOT" --commands upstream/build/compile_commands.json > results/nvrtc-sources.log 2>&1
+fi
 stage build
 cmake --build upstream/build --target madrona_escape_room --parallel 4 > results/build.log 2>&1
 # Upstream's pinned editable backend only redirects Python imports to the
@@ -80,7 +90,7 @@ if [[ "$MODE" != cpu-smoke ]]; then
     # driver stub or claim that compiling on CPU validates GPU execution.
     if [[ "$MODE" == cuda-build ]]; then
         if grep 'not found' results/cuda-ldd.txt | grep -vE '^[[:space:]]*libcuda\.so\.1[[:space:]]*=> not found$'; then exit 1; fi
-        printf 'CUDA 12.6 extension compiled and linked; GPU execution not tested\n' > results/cuda-build.ok
+        printf 'CUDA 12.8 NVRTC witness, real source TUs and extension compile/link passed; GPU execution not tested\n' > results/cuda-build.ok
         exit 0
     fi
     if grep -q 'not found' results/cuda-ldd.txt; then exit 1; fi
@@ -92,15 +102,15 @@ if [[ "$MODE" == cpu-smoke ]]; then
 fi
 # Independent processes release simulator GPU memory after each size.
 # CPU and GPU share seed/action schedule and matched sizes.
-stage cpu-bench
-for n in 1 64 256; do
-    timeout 120 python bench.py --backend cpu --worlds "$n" --output "results/cpu-$n.json" > "results/cpu-$n.log" 2>&1 || { echo "CPU $n failed" >> results/failures.txt; }
-done
 # Mandatory CUDA smoke, never fall back to CPU. Reuse kernels only within this exact build.
 export MADRONA_MWGPU_KERNEL_CACHE="$HERE/mw-kernel-cache"
 export MADRONA_BVH_KERNEL_CACHE="$HERE/bvh-kernel-cache"
 stage gpu-smoke
 timeout 300 python bench.py --backend gpu --worlds 1 --steps 10 --repeats 1 --output results/gpu-smoke.json > results/gpu-smoke.log 2>&1
+stage cpu-bench
+for n in 1 64 256; do
+    timeout 120 python bench.py --backend cpu --worlds "$n" --output "results/cpu-$n.json" > "results/cpu-$n.log" 2>&1 || { echo "CPU $n failed" >> results/failures.txt; }
+done
 stage gpu-bench
 for n in 1 64 256 1024 4096 8192; do
     if ! timeout 120 python bench.py --backend gpu --worlds "$n" --output "results/gpu-$n.json" > "results/gpu-$n.log" 2>&1; then

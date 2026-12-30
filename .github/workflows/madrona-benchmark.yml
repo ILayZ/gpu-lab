@@ -30,7 +30,7 @@ jobs:
           cd experiments/madrona
           python -m unittest -v test_job
           bash -n run.sh
-          python -m py_compile bench.py lium_job.py
+          python -m py_compile bench.py lium_job.py nvrtc_probe.py
       - name: CPU-only upstream build and smoke (no Lium credentials)
         run: |
           python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
@@ -54,9 +54,9 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
           df -h /
-      - name: CUDA compile/link in the Lium template image without GPU or credentials
+      - name: NVRTC real source compile and CUDA link in pinned Lium template without GPU
         env:
-          IMAGE: daturaai/pytorch@sha256:d534b5df08080af4320f69b8e97132b54c7adb6cc7320c3cc7424a1c505c3a6b
+          IMAGE: daturaai/pytorch@sha256:a9df49132bd7bc9b39a4df4a77c3f33f02deac626927f3ffd7a92de186523e3a
         run: |
           mkdir -p experiments/madrona/results-cuda
           docker pull "$IMAGE"
@@ -64,7 +64,7 @@ jobs:
           docker run --rm --entrypoint /bin/bash \
             -v "$PWD/experiments/madrona:/src:ro" \
             -v "$PWD/experiments/madrona/results-cuda:/receipts" \
-            "$IMAGE" -c 'set -e; mkdir /tmp/madrona; cp /src/run.sh /src/bench.py /tmp/madrona/; trap "cp -a /tmp/madrona/results/. /receipts/ || true; chmod -R a+rX /receipts" EXIT; bash /tmp/madrona/run.sh cuda-build'
+            "$IMAGE" -c 'set -e; mkdir /tmp/madrona; cp /src/run.sh /src/bench.py /src/nvrtc_probe.py /tmp/madrona/; trap "cp -a /tmp/madrona/results/. /receipts/ || true; chmod -R a+rX /receipts" EXIT; bash /tmp/madrona/run.sh cuda-build'
           test -f experiments/madrona/results-cuda/cuda-build.ok
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
