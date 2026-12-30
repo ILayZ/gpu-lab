@@ -37,6 +37,9 @@ HERE = Path(__file__).resolve().parent
 RESULTS = HERE / "results"
 REMOTE = "/tmp/madrona-bench"
 MAX_ARTIFACT = 40 * 1024 * 1024
+SNAPSHOT_SECONDS = 45
+# Written by the controller; a pod must never replace them.
+OWN_FILES = {"controller.json", "controller.tmp", "quote-only.json", "quote-only.tmp", "remote.log"}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -324,6 +327,13 @@ def remember_unexpected_dry_run(receipt, path, values, from_response=False):
     save_receipt(receipt, path)
 
 
+def remember_lost_dry_run(receipt, path):
+    """No readable answer: an empty listing right after it proves little."""
+    if receipt is not None:
+        receipt["dry_run_outcome_unknown"] = True
+        save_receipt(receipt, path)
+
+
 def refuse_dry_run_pod(key, name, receipt=None, path=None):
     """Stop before any further POST if a dry run left a pod in the account."""
     own = [r["id"] for r in list_pods(key) if r["pod_name"] == name]
@@ -355,11 +365,16 @@ def select_live_offer(pubkey, run_id, attempt, excluded, key, receipt=None, rece
             if err.unexpected_response:
                 remember_unexpected_dry_run(receipt, receipt_path, err.unexpected_ids, from_response=True)
                 raise
+            if err.status >= 500 or err.status == 408:
+                remember_lost_dry_run(receipt, receipt_path)
             print("Dry run response:", json.dumps(err.diagnostic()), flush=True)
             if err.status == 409 and err.code == "no_executor_matches_spec":
                 print("Dry run: no provider match", flush=True)
                 refuse_dry_run_pod(key, pod_name(run_id), receipt, receipt_path)
                 continue
+            raise
+        except (OSError, ValueError, RuntimeError):
+            remember_lost_dry_run(receipt, receipt_path)
             raise
         if isinstance(response, dict) and response.get("pod_id") is not None:
             remember_unexpected_dry_run(receipt, receipt_path, [response["pod_id"]], from_response=True)
@@ -423,6 +438,99 @@ def safe_extract(raw, dest):
             if out.exists():
                 raise ValueError("duplicate result entry")
             out.write_bytes(t.extractfile(member).read())
+
+
+def replace_results(raw, dest):
+    """Validate a whole snapshot first, then replace files from older ones."""
+    with tempfile.TemporaryDirectory(prefix=".snapshot-", dir=dest) as staging:
+        staging = Path(staging)
+        safe_extract(raw, staging)
+        files = sorted(staging.iterdir())
+        if any(f.name in OWN_FILES for f in files):
+            raise ValueError("pod result uses a controller file name")
+        for f in files:
+            f.replace(dest / f.name)
+    return len(files)
+
+
+class Telemetry:
+    """Copy results from the pod during the run and once more before deletion.
+
+    complete: the last copy was made after the remote run had ended.
+    partial: some copy was saved, but the run or the last copy was cut short.
+    unavailable: nothing could be copied.
+    A failed copy never raises: deletion must not depend on it.
+    """
+
+    def __init__(self, ssh, receipt):
+        self.ssh = ssh
+        self.receipt = receipt
+        self.closed = False
+        self.info = receipt["telemetry"] = {"status": "unavailable", "snapshots": 0, "failed_copies": 0}
+
+    def copy(self, timeout):
+        """Return True only for a consistent archive."""
+        try:
+            with tempfile.TemporaryFile() as transfer:
+                rc = subprocess.run(self.ssh + [f"tar -czf - -C {REMOTE} results"], env=child_env(),
+                                    stdout=transfer, stderr=subprocess.DEVNULL, timeout=timeout,
+                                    preexec_fn=limit_file).returncode
+                # GNU tar returns 1 if a log grew while read; the archive is valid.
+                if rc not in (0, 1):
+                    raise RuntimeError("remote tar failed")
+                transfer.seek(0)
+                raw = transfer.read(MAX_ARTIFACT + 1)
+            files = replace_results(raw, RESULTS)
+        except Exception as err:
+            self.info["failed_copies"] += 1
+            self.info["last_error"] = type(err).__name__
+            self.save()
+            return False
+        self.info.update(status="partial", snapshots=self.info["snapshots"] + 1, files=files,
+                         last_copy_utc=dt.datetime.now(dt.timezone.utc).isoformat())
+        self.save()
+        return rc == 0
+
+    def finish(self, run_ended, timeout=45, attempts=2):
+        """Last copy before deletion, bounded in time and made only once."""
+        if self.closed:
+            return
+        for attempt in range(attempts):
+            if self.copy(timeout):
+                if run_ended:
+                    self.info["status"] = "complete"
+                break
+            if attempt + 1 < attempts:
+                time.sleep(5)
+        self.closed = True
+        self.save()
+
+    def save(self):
+        try:
+            save_receipt(self.receipt)
+        except OSError as err:
+            print("Telemetry receipt:", type(err).__name__, flush=True)
+
+
+def run_remote(command, log, limit, telemetry):
+    """Run the benchmark over SSH and copy its results at intervals."""
+    end = time.monotonic() + limit
+    proc = subprocess.Popen(command, env=child_env(), stdout=log, stderr=subprocess.STDOUT,
+                            preexec_fn=limit_file)
+    try:
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                return 124
+            try:
+                return proc.wait(timeout=min(SNAPSHOT_SECONDS, left))
+            except subprocess.TimeoutExpired:
+                if end - time.monotonic() > 0:
+                    telemetry.copy(timeout=20)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
 
 
 def child_env():
@@ -501,20 +609,23 @@ def recover_pod(key, name, started, node):
     return None
 
 
-def delete_and_verify(key, pod, name):
+def delete_and_verify(key, pod, name, require_accepted=False):
     """Delete only the own-rent UUID; Lium checks expected_name atomically.
 
     Do not require GET before DELETE: an incorrect GPU/node is precisely a
     reason to terminate our rental, and read failures must not block removal.
     UUID is obtained from our rent response or strict lost-response recovery.
+    require_accepted: a pod not listed yet is absent only after an accepted DELETE.
     """
     if not re.fullmatch(r"madrona-bench-[0-9]+", name):
         return "identity_mismatch_check_dashboard"
     pod = str(uuid.UUID(pod))
+    accepted = not require_accepted
     for attempt in range(6):
         if attempt in (0, 2, 4):
             try:
                 api(f"/pods/{pod}?expected_name={urllib.parse.quote(name, safe='')}", "DELETE", key=key)
+                accepted = True
                 print("Cleanup DELETE accepted; checking account listing", flush=True)
             except Exception as err:
                 detail = str(err)
@@ -523,13 +634,13 @@ def delete_and_verify(key, pod, name):
                 if detail == "Lium API HTTP 409 (DELETE)":
                     return "identity_mismatch_check_dashboard"
         try:
-            if not any(r.get("id") == pod or r.get("pod_name") == name for r in list_pods(key)):
+            if accepted and not any(r.get("id") == pod or r.get("pod_name") == name for r in list_pods(key)):
                 return "verified_absent"
         except Exception as err:
             print("Cleanup listing:", type(err).__name__, flush=True)
         time.sleep(5)
     try:
-        if not any(r.get("id") == pod or r.get("pod_name") == name for r in list_pods(key)):
+        if accepted and not any(r.get("id") == pod or r.get("pod_name") == name for r in list_pods(key)):
             return "verified_absent"
     except Exception:
         pass
@@ -627,7 +738,8 @@ def cleanup_after_dry_run(key, name, receipt, path=None):
     except (ValueError, TypeError, AttributeError):
         return "identity_mismatch_check_dashboard"
     absent = False
-    for _ in range(3):
+    # After a lost response a new pod may appear late: poll longer.
+    for _ in range(6 if receipt.get("dry_run_outcome_unknown") else 3):
         try:
             rows = list_pods(key)
             own = [str(uuid.UUID(r["id"])) for r in rows if r["pod_name"] == name]
@@ -637,27 +749,31 @@ def cleanup_after_dry_run(key, name, receipt, path=None):
         except Exception as err:
             print("Dry-run listing:", type(err).__name__, flush=True)
             own, absent = [], False
-        if own:
+        if own or known:
             known.update(own)
             receipt["unexpected_dry_run_pods"] = sorted(known)
             save_receipt(receipt, path)
             results = [delete_and_verify(key, pod, name) for pod in own]
-            if "identity_mismatch_check_dashboard" in results:
+            # An observed UUID may be missing from a lagging or failed listing.
+            # Delete it anyway; Lium still checks expected_name (409).
+            unlisted = [delete_and_verify(key, pod, name, require_accepted=True)
+                        for pod in sorted(known - set(own))]
+            if "identity_mismatch_check_dashboard" in results + unlisted:
                 return "identity_mismatch_check_dashboard"
             # Every known UUID must be absent, not merely the last same-name pod.
             try:
                 rows = list_pods(key)
                 if any(r["id"] in known and r["pod_name"] != name for r in rows):
                     return "identity_mismatch_check_dashboard"
-                if known.issubset(set(own)) and not any(r["pod_name"] == name or r["id"] in known for r in rows):
+                if all(x == "verified_absent" for x in unlisted) and not any(r["pod_name"] == name or r["id"] in known for r in rows):
                     return "verified_absent"
             except Exception:
                 pass
             return "unknown_check_dashboard_do_not_retry"
         time.sleep(5)
-    # An observed response UUID that never appeared in the listing cannot
-    # be assumed removed; leave the account watchdog a durable unknown.
-    return "verified_absent" if absent and not known and not receipt.get("unexpected_dry_run_response") else "unknown_check_dashboard_do_not_retry"
+    # A malformed pod ID in a response cannot be deleted or assumed removed;
+    # leave the account watchdog a durable unknown.
+    return "verified_absent" if absent and not receipt.get("unexpected_dry_run_response") else "unknown_check_dashboard_do_not_retry"
 
 
 def cleanup_only():
@@ -735,7 +851,8 @@ def finish_quote_cleanup(key, name, receipt, path):
         receipt["paid_rental"] = None
     elif absent:
         receipt["state"] = "quote_confirmed_no_pod" if receipt.get("quote_validated") else "quote_failed_no_named_rent"
-        receipt["paid_rental"] = False
+        # A lost response cannot prove that nothing was rented and billed.
+        receipt["paid_rental"] = None if receipt.get("dry_run_outcome_unknown") else False
     else:
         receipt["state"] = "quote_account_check_failed"
         receipt["paid_rental"] = None
@@ -817,6 +934,8 @@ def main():
     pod_id = None
     started = None
     node = None
+    telemetry = None
+    interrupted_run = False
     excluded = set()
     with tempfile.TemporaryDirectory(prefix="madrona-ssh-") as workdir:
         priv = Path(workdir) / "key"
@@ -927,31 +1046,33 @@ def main():
             left = int(deadline - time.monotonic()) - 90
             if left < 60:
                 raise RuntimeError("not enough time for benchmark")
+            telemetry = Telemetry(ssh, receipt)
             with (RESULTS / "remote.log").open("wb") as log:
-                try:
-                    proc = subprocess.run(ssh + [f"timeout {left} bash {REMOTE}/run.sh gpu"],
-                                          env=child_env(), stdout=log, stderr=subprocess.STDOUT,
-                                          timeout=left+15, preexec_fn=limit_file)
-                    rc = proc.returncode
-                except subprocess.TimeoutExpired:
-                    rc = 124
+                rc = run_remote(ssh + [f"timeout {left} bash {REMOTE}/run.sh gpu"], log, left + 15, telemetry)
             receipt["remote_exit_code"] = rc
-            with tempfile.TemporaryFile() as transfer:
-                subprocess.run(ssh + [f"tar -czf - -C {REMOTE} results"], env=child_env(),
-                               stdout=transfer, stderr=subprocess.DEVNULL, timeout=45,
-                               check=True, preexec_fn=limit_file)
-                transfer.seek(0)
-                safe_extract(transfer.read(MAX_ARTIFACT+1), RESULTS)
+            telemetry.finish(run_ended=rc not in (124, 255))
             receipt["state"] = "partial_or_failure"
             if rc:
                 raise RuntimeError("benchmark incomplete; inspect artifacts")
+            if telemetry.info["status"] != "complete":
+                raise RuntimeError("results not fully copied; inspect artifacts")
             validate_matched_results(RESULTS)
             receipt["state"] = "finished"
+        except KeyboardInterrupt:
+            interrupted_run = True
+            raise
         finally:
             # Protect bounded cleanup from a second SIGTERM/SIGINT. A dedicated
             # always() step and external watchdog cover abrupt runner loss.
             signal.signal(signal.SIGINT, signal.SIG_IGN)
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            if telemetry is not None:
+                # GitHub kills a cancelled step after about 10 s, so leave time
+                # for DELETE. Earlier copies are already saved.
+                if interrupted_run:
+                    telemetry.finish(run_ended=False, timeout=5, attempts=1)
+                else:
+                    telemetry.finish(run_ended=False)
             # Reconcile a lost paid response using the preflight-unique name, exact
             # node, UUID and creation window. Never repeat the rent.
             if pod_id is None and started is not None:

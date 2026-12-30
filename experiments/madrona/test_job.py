@@ -3,8 +3,10 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 import uuid
 from unittest.mock import patch
@@ -14,6 +16,42 @@ import lium_job as job
 
 NODE = 'b76fbf9d-d729-4b0f-8e51-6f09b33414d6'
 OTHER_NODE = '60f40ce2-0dcf-4438-9788-6f65cedc3178'
+
+
+def results_archive(files):
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w:gz") as t:
+        for name, content in files.items():
+            item = tarfile.TarInfo("results/" + name)
+            item.size = len(content)
+            t.addfile(item, io.BytesIO(content))
+    return raw.getvalue()
+
+
+class FakeRun:
+    """Remote benchmark: each step is a wait() result or exception."""
+    def __init__(self, *steps):
+        self.steps, self.killed = list(steps), False
+
+    def __call__(self, cmd, **kwargs):
+        return self
+
+    def wait(self, timeout=None):
+        if self.killed:
+            return -9
+        step = self.steps.pop(0)
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+    def poll(self):
+        return -9 if self.killed else None if self.steps else 0
+
+    def kill(self):
+        self.killed = True
+
+
+TICK = subprocess.TimeoutExpired("ssh", 45)
 
 
 class SafetyTests(unittest.TestCase):
@@ -242,9 +280,9 @@ class SafetyTests(unittest.TestCase):
                     content=b"mock build failure"
                     item.size=len(content)
                     t.addfile(item,io.BytesIO(content))
-            return type("Result", (), {"returncode": 1 if "run.sh gpu" in cmd[-1] else 0})()
+            return type("Result", (), {"returncode": 0})()
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,env,clear=True):
-            with patch.object(job,"RESULTS",Path(d)), patch.object(job,"api",side_effect=replies) as api, patch.object(job.subprocess,"run",side_effect=fake_run), patch.object(job.time,"sleep"), patch.object(job.signal,"signal"):
+            with patch.object(job.subprocess,"Popen",FakeRun(1)), patch.object(job,"RESULTS",Path(d)), patch.object(job,"api",side_effect=replies) as api, patch.object(job.subprocess,"run",side_effect=fake_run), patch.object(job.time,"sleep"), patch.object(job.signal,"signal"):
                 with self.assertRaisesRegex(RuntimeError,"benchmark incomplete"):
                     job.main()
                 receipt=json.loads((Path(d)/"controller.json").read_text())
@@ -261,6 +299,8 @@ class SafetyTests(unittest.TestCase):
                 self.assertTrue(rents[0].args[2]["rent_as_spot"])
                 self.assertEqual(receipt["cleanup"],"verified_absent")
                 self.assertEqual(receipt["remote_exit_code"],1)
+                self.assertEqual(receipt["telemetry"]["status"],"complete")
+                self.assertEqual((Path(d)/"configure.log").read_bytes(),b"mock build failure")
                 deletes=[c for c in api.call_args_list if c.args[1:2]==("DELETE",)]
                 self.assertEqual(len(deletes),1)
                 self.assertEqual(deletes[0].args[0],f"/pods/{pod}?expected_name={name}")
@@ -546,7 +586,7 @@ class SafetyTests(unittest.TestCase):
         scenarios=(
             ("response-renamed",self.quote() | {"pod_id":pod},[[renamed]],"identity_mismatch_check_dashboard",True),
             ("observed-renamed",self.quote(),[[owned],[renamed]],"identity_mismatch_check_dashboard",True),
-            ("response-omitted",self.quote() | {"pod_id":pod},[[],[],[]],"unknown_check_dashboard_do_not_retry",True),
+            ("response-omitted",self.quote() | {"pod_id":pod},[[],{},[],[]],"verified_absent",True),
             ("malformed-id",self.quote() | {"pod_id":"malformed-sensitive-id"},[[],[],[]],"unknown_check_dashboard_do_not_retry",False),
             ("error-response",job.LiumAPIError(409,"POST",unexpected_response=True,unexpected_ids=[pod]),[[renamed]],"identity_mismatch_check_dashboard",True),
         )
@@ -583,7 +623,9 @@ class SafetyTests(unittest.TestCase):
                     else:
                         self.assertTrue(receipt["unexpected_dry_run_response"])
                         self.assertNotIn("malformed-sensitive-id",json.dumps(receipt))
-                    self.assertFalse(any(c.args[0].endswith("/rent") or c.args[1:2]==("DELETE",) for c in api.call_args_list))
+                    self.assertFalse(any(c.args[0].endswith("/rent") for c in api.call_args_list))
+                    deletes=[c.args[0] for c in api.call_args_list if c.args[1:2]==("DELETE",)]
+                    self.assertEqual(deletes,[f"/pods/{pod}?expected_name={name}"] if label=="response-omitted" else [])
 
     def test_error_response_pod_identity_is_canonical_and_not_raw(self):
         pod="123e4567-e89b-12d3-a456-426614174000"
@@ -620,6 +662,173 @@ class SafetyTests(unittest.TestCase):
             receipt["cleanup"]=result
             self.assertEqual(job.cleanup_after_dry_run("fake",name,receipt),result)
             delete.assert_called_once()
+
+    def test_known_uuid_is_deleted_even_if_listing_lags_or_fails(self):
+        name, guarded = "madrona-bench-123", f"/pods/{NODE}?expected_name=madrona-bench-123"
+        refused = job.LiumAPIError(409, "DELETE")
+        cases = (
+            ("lagging list", [[], [], []], [{}], "verified_absent"),
+            ("failed list", [TimeoutError(), [], []], [{}], "verified_absent"),
+            ("list never works", [TimeoutError()] * 9, [{}] * 3, "unknown_check_dashboard_do_not_retry"),
+            # Empty listing without an accepted DELETE proves nothing.
+            ("delete never accepted", [[]] * 9, [TimeoutError()] * 3, "unknown_check_dashboard_do_not_retry"),
+            ("name guard refuses", [[]], [refused], "identity_mismatch_check_dashboard"))
+        for label, lists, deletes, expected in cases:
+            receipt = {"unexpected_dry_run_pods": [NODE]}
+            with self.subTest(label), tempfile.TemporaryDirectory() as d, patch.object(job, "RESULTS", Path(d)), \
+                    patch.object(job, "list_pods", side_effect=lists), patch.object(job.time, "sleep"), \
+                    patch.object(job, "api", side_effect=deletes) as api:
+                self.assertEqual(job.cleanup_after_dry_run("fake", name, receipt), expected)
+                self.assertTrue(api.call_args_list)
+                self.assertTrue(all(c.args == (guarded, "DELETE") for c in api.call_args_list))
+
+    def test_lost_dry_run_response_never_claims_zero_cost(self):
+        env = {"CONFIRM": job.QUOTE_CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
+               "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
+               "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
+        template = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch", docker_image_tag=job.TAG)
+        def keygen(cmd, **kwargs):
+            Path(cmd[-1] + ".pub").write_text("ssh-ed25519 fake")
+        for error, paid in ((TimeoutError(), None), (job.LiumAPIError(502, "POST"), None),
+                            (job.LiumAPIError(422, "POST"), False)):
+            def api(path, method="GET", *args, **kwargs):
+                if path == "/executors/rent-by-spec":
+                    raise error
+                return {"/templates": [template], "/pods": [],
+                        "/public/v1/nodes": {"count": 1, "nodes": [self.node()]}}[path]
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as d, \
+                    patch.dict(os.environ, env, clear=True), patch.object(job, "RESULTS", Path(d)), \
+                    patch.object(job, "api", side_effect=api), patch.object(job.time, "sleep"), \
+                    patch.object(job.subprocess, "run", side_effect=keygen), patch.object(job.signal, "signal"):
+                with self.assertRaises(type(error)):
+                    job.quote_only()
+                receipt = json.loads((Path(d) / "quote-only.json").read_text())
+                self.assertIs(receipt["paid_rental"], paid)
+                self.assertEqual(receipt["cleanup"], "verified_absent")
+
+    def _paid_run(self, remote, copies):
+        """main() on a stateful account; copies are archives, exit codes or errors."""
+        pod, name = "123e4567-e89b-12d3-a456-426614174000", "madrona-bench-123"
+        env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
+               "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
+               "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
+        template = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch", docker_image_tag=job.TAG)
+        row = dict(id=pod, pod_name=name, executor_id=NODE, gpu_count="1", status="RUNNING",
+                   rental_tier="spot", price=.26, ssh_connect_cmd="ssh -p 40100 root@85.247.15.144",
+                   removal_scheduled_at=dt.datetime.now(dt.timezone.utc).isoformat())
+        pods, events, copies = {}, [], list(copies)
+
+        def api(path, method="GET", body=None, key=None, idem=None):
+            if path == "/templates":
+                return [template]
+            if path == "/public/v1/nodes":
+                return {"count": 1, "nodes": [self.node()]}
+            if path == "/executors/rent-by-spec":
+                return self.quote()
+            if path.endswith("/rent"):
+                pods[pod] = row
+                return {"success": True, "pod_id": pod}
+            if path == "/pods":
+                return list(pods.values())
+            if method == "DELETE":
+                events.append("delete")
+                pods.clear()
+                return {}
+            if path.endswith("/record"):
+                return {"pod_id": pod, "removed": True}
+            return {} if path.endswith("/schedule-removal") else row
+
+        def run(cmd, **kwargs):
+            if cmd[0] == "ssh-keygen":
+                Path(cmd[-1] + ".pub").write_text("ssh-ed25519 fake")
+            code = 0
+            if "tar -czf" in cmd[-1]:
+                events.append(("copy", kwargs["timeout"]))
+                step = copies.pop(0)
+                if isinstance(step, BaseException):
+                    raise step
+                if isinstance(step, int):
+                    code = step
+                else:
+                    kwargs["stdout"].write(step)
+            return subprocess.CompletedProcess(cmd, code)
+
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, env, clear=True), \
+                patch.object(job, "RESULTS", Path(d)), patch.object(job, "api", side_effect=api), \
+                patch.object(job.subprocess, "run", side_effect=run), patch.object(job.subprocess, "Popen", remote), \
+                patch.object(job.time, "sleep"), patch.object(job.signal, "signal"), \
+                patch.object(job, "validate_matched_results"):
+            error = None
+            try:
+                job.main()
+            except BaseException as err:
+                error = err
+            files = {f.name: f.read_bytes() for f in Path(d).iterdir() if f.is_file()}
+        self.assertEqual(pods, {})
+        self.assertEqual(events[-1], "delete")
+        return error, events, files, json.loads(files["controller.json"])
+
+    def test_results_are_copied_during_the_run_and_before_deletion(self):
+        old, new = (results_archive({"gpu-1.json": x}) for x in (b"old", b"new"))
+        error, events, files, receipt = self._paid_run(FakeRun(TICK, 0), [old, new])
+        self.assertIsNone(error)
+        self.assertEqual(events, [("copy", 20), ("copy", 45), "delete"])
+        self.assertEqual(files["gpu-1.json"], b"new")
+        self.assertEqual((receipt["telemetry"]["status"], receipt["telemetry"]["snapshots"]), ("complete", 2))
+
+    def test_lost_connection_keeps_earlier_copy_and_still_deletes(self):
+        old = results_archive({"gpu-1.json": b"old"})
+        lost = subprocess.TimeoutExpired("ssh", 45)
+        error, events, files, receipt = self._paid_run(FakeRun(TICK, 255), [old, 255, lost])
+        self.assertIsInstance(error, RuntimeError)
+        self.assertEqual(events, [("copy", 20), ("copy", 45), ("copy", 45), "delete"])
+        self.assertEqual(files["gpu-1.json"], b"old")
+        self.assertEqual((receipt["telemetry"]["status"], receipt["telemetry"]["failed_copies"]), ("partial", 2))
+
+    def test_success_without_a_final_copy_is_not_reported_finished(self):
+        error, _, _, receipt = self._paid_run(FakeRun(0), [255, 255])
+        self.assertIsInstance(error, RuntimeError)
+        self.assertEqual(receipt["telemetry"]["status"], "unavailable")
+        self.assertEqual(receipt["cleanup"], "verified_absent")
+
+    def test_cancel_makes_one_short_copy_then_deletes(self):
+        last = results_archive({"configure.log": b"half"})
+        for copy, status in ((last, "partial"), (subprocess.TimeoutExpired("ssh", 5), "unavailable")):
+            with self.subTest(status=status):
+                remote = FakeRun(KeyboardInterrupt(), 0)
+                error, events, files, receipt = self._paid_run(remote, [copy])
+                self.assertIsInstance(error, KeyboardInterrupt)
+                self.assertTrue(remote.killed)
+                # GitHub allows about 10 s in total after a cancel.
+                self.assertEqual(events, [("copy", 5), "delete"])
+                self.assertEqual(receipt["telemetry"]["status"], status)
+                self.assertEqual("configure.log" in files, status == "partial")
+
+    def test_snapshot_never_replaces_controller_files_or_good_results(self):
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d)
+            (dest / "controller.json").write_text("receipt")
+            (dest / "gpu-1.json").write_text("good")
+            for name in sorted(job.OWN_FILES):
+                with self.subTest(name), self.assertRaises(ValueError):
+                    job.replace_results(results_archive({"gpu-1.json": b"bad", name: b"fake"}), dest)
+            with self.assertRaises((EOFError, OSError, tarfile.TarError)):
+                job.replace_results(results_archive({"gpu-1.json": os.urandom(4000)})[:2000], dest)
+            self.assertEqual({f.name: f.read_text() for f in dest.iterdir()},
+                             {"controller.json": "receipt", "gpu-1.json": "good"})
+
+    def test_run_remote_with_real_processes(self):
+        class Copies:
+            count = 0
+            def copy(self, timeout):
+                self.count += 1
+        with tempfile.TemporaryFile() as log, patch.object(job, "SNAPSHOT_SECONDS", .05):
+            copies = Copies()
+            self.assertEqual(job.run_remote(["sh", "-c", "sleep .3; exit 7"], log, 10, copies), 7)
+            self.assertGreater(copies.count, 0)
+            started = time.monotonic()
+            self.assertEqual(job.run_remote(["sleep", "30"], log, .2, copies), 124)
+            self.assertLess(time.monotonic() - started, 5)
 
     def test_lium_utc_variants(self):
         expected = dt.datetime(2026, 12, 30, 14, 24, 47, tzinfo=dt.timezone.utc)
