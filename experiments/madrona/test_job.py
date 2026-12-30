@@ -336,6 +336,99 @@ class SafetyTests(unittest.TestCase):
                 self.assertEqual(len([c for c in api.call_args_list if c.args[0].endswith("/rent")]),3)
                 self.assertTrue(all(x["outcome"]=="definitively_rejected_no_pod" for x in r["attempts"]))
 
+    def _dry_run(self, outcome, list_error=False):
+        """Run main() then --cleanup-only against a small stateful Lium account."""
+        name = "madrona-bench-123"
+        pods, calls, statuses = {}, [], []
+        env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
+               "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
+               "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
+        template = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch", docker_image_tag=job.TAG)
+
+        def api(path, method="GET", body=None, key=None, idem=None):
+            calls.append((method, path))
+            if path == "/templates":
+                return [template]
+            if path == "/public/v1/nodes":
+                return {"count": 1, "nodes": [self.node()]}
+            if path == "/executors/rent-by-spec":
+                self.assertIs(body["dry_run"], True)
+                if outcome == "refused":
+                    raise job.LiumAPIError(422, "POST")
+                pod = "123e4567-e89b-12d3-a456-426614174000"
+                pods[pod] = dict(id=pod, pod_name=name)
+                if outcome == "lost":
+                    raise TimeoutError()
+                return {"success": True, "dry_run": False, "pod_id": pod}
+            if path == "/pods":
+                if list_error and ("POST", "/executors/rent-by-spec") in calls:
+                    raise job.LiumAPIError(500, "GET")
+                return list(pods.values())
+            if method == "DELETE":
+                pod, query = path.removeprefix("/pods/").split("?")
+                self.assertEqual(query, "expected_name=" + name)
+                pods.pop(pod)
+                return {}
+            self.fail("unexpected call " + path)
+
+        def keygen(cmd, **kwargs):
+            Path(cmd[-1] + ".pub").write_text("ssh-ed25519 fake")
+
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, env, clear=True), \
+                patch.object(job, "RESULTS", Path(d)), patch.object(job, "api", side_effect=api), \
+                patch.object(job.subprocess, "run", side_effect=keygen), \
+                patch.object(job.time, "sleep"), patch.object(job.signal, "signal"):
+            with self.assertRaises((RuntimeError, TimeoutError)):
+                job.main()
+            receipt = json.loads((Path(d) / "controller.json").read_text())
+            try:
+                job.cleanup_only()
+                statuses.append("ok")
+            except SystemExit:
+                statuses.append("failed")
+        self.assertFalse(any(path.endswith("/rent") for _, path in calls))
+        deletes = [c for c in calls if c[0] == "DELETE"]
+        return pods, receipt, deletes, statuses[0]
+
+    def test_dry_run_that_rented_is_deleted(self):
+        for outcome in ("rented", "lost"):
+            with self.subTest(outcome=outcome):
+                pods, receipt, deletes, status = self._dry_run(outcome)
+                self.assertEqual(pods, {})
+                self.assertEqual(len(deletes), 1)
+                self.assertEqual(receipt["cleanup"], "verified_absent")
+                self.assertEqual(len(receipt["unexpected_dry_run_pods"]), 1)
+                self.assertEqual(status, "ok")
+
+    def test_refused_dry_run_deletes_nothing(self):
+        _, receipt, deletes, status = self._dry_run("refused")
+        self.assertEqual(deletes, [])
+        self.assertEqual(receipt["cleanup"], "verified_absent")
+        self.assertNotIn("unexpected_dry_run_pods", receipt)
+        self.assertEqual(status, "ok")
+
+    def test_dry_run_with_unreadable_account_is_not_reported_clean(self):
+        _, receipt, _, status = self._dry_run("lost", list_error=True)
+        self.assertEqual(receipt["cleanup"], "unknown_check_dashboard_do_not_retry")
+        self.assertEqual(status, "failed")
+
+    def test_cleanup_only_deletes_dry_run_pod_after_controller_was_killed(self):
+        pod, name = "123e4567-e89b-12d3-a456-426614174000", "madrona-bench-123"
+        env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
+               "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
+               "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
+        rows = [dict(id=pod, pod_name=name), dict(id=OTHER_NODE, pod_name="someone-else")]
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, env, clear=True), \
+                patch.object(job, "RESULTS", Path(d)), patch.object(job.signal, "signal"), \
+                patch.object(job, "list_pods", return_value=rows), \
+                patch.object(job, "delete_and_verify", return_value="verified_absent") as delete:
+            path = Path(d) / "controller.json"
+            path.write_text(json.dumps({"state": "dry_run_requested", "pod_name": name,
+                                        "cleanup": "unknown_check_dashboard_do_not_retry"}))
+            job.cleanup_only()
+            delete.assert_called_once_with("fake", pod, name)
+            self.assertEqual(json.loads(path.read_text())["cleanup"], "verified_absent")
+
     def test_lium_utc_variants(self):
         expected = dt.datetime(2026, 12, 30, 14, 24, 47, tzinfo=dt.timezone.utc)
         self.assertEqual(job.utc("2026-12-30T14:24:47"), expected)
