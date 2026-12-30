@@ -8,6 +8,11 @@
     "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf": [27989660224, "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"],
     "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf": [4897230240, "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"]
   },
+  "rehearsal": {
+    "url": "https://huggingface.co/ggml-org/models/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories15M-q4_0.gguf",
+    "bytes": 19077344,
+    "sha256": "66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739"
+  },
   "binaries": {
     "llama-b13816-bin-ubuntu-cuda-12.8-x64.tar.gz": "d499193baf2929bb70ac18aafb56306510c60ca1e0a609b2654a989f5fead78a",
     "llama-b13816-bin-ubuntu-x64.tar.gz": "62055a9a9e32a113010d2de49c3aaf21cc50be28ce66e39d6f45ecf0955ccfb3"
