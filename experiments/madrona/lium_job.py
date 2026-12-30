@@ -665,7 +665,16 @@ def validate_rented_identity(status, pod, node, name, selected_tier, receipt):
     state = state if isinstance(state, str) and state in SAFE_STATES else None
     tier_raw = status.get("rental_tier")
     tier = tier_raw.lower().strip() if isinstance(tier_raw, str) else None
+    # Qwen requires exact tier at the runnable boundary. Only an absent/null
+    # or whitespace-only string can represent unpopulated boot metadata.
+    if WORKLOAD == "qwen4":
+        tier = tier_raw.lower() if isinstance(tier_raw, str) else None
     tier = tier if tier in ("secure", "spot", "flex") else None
+    tier_field = ("missing" if tier_raw is None else
+                  "blank" if isinstance(tier_raw, str) and not tier_raw.strip() else
+                  "recognized" if tier is not None else
+                  "invalid_string" if isinstance(tier_raw, str) else "invalid_type")
+    tier_pending = WORKLOAD == "qwen4" and tier_field in ("missing", "blank") and state in BOOT_STATES
     count_raw = status.get("gpu_count")
     count = billed_gpu_count(count_raw)
     count_pending = count_raw is None or isinstance(count_raw, str) and not count_raw.strip()
@@ -679,10 +688,12 @@ def validate_rented_identity(status, pod, node, name, selected_tier, receipt):
         reason = "executor_uuid_mismatch_or_missing"
     elif status.get("pod_name") != name:
         reason = "pod_name_mismatch"
-    elif (tier_raw not in (None, "") or (WORKLOAD == "qwen4" and state == "RUNNING")) and tier != selected_tier:
+    elif WORKLOAD == "qwen4" and not tier_pending and tier != selected_tier:
+        reason = "rental_tier_mismatch"
+    elif WORKLOAD != "qwen4" and tier_raw not in (None, "") and tier != selected_tier:
         reason = "rental_tier_mismatch"
     elif count == 1:
-        reason = "identity_confirmed"
+        reason = "rental_tier_pending" if tier_pending else "identity_confirmed"
     elif count_pending and state in BOOT_STATES:
         reason = "gpu_count_pending"
     else:
@@ -693,9 +704,10 @@ def validate_rented_identity(status, pod, node, name, selected_tier, receipt):
         "observed_nested_executor_id": nested, "observed_billed_gpu_count": count,
         "gpu_count_pending": count_pending, "pod_name_matches": status.get("pod_name") == name,
         "expected_tier": selected_tier, "observed_tier": tier, "observed_status": state,
+        "tier_field": tier_field, "rental_tier_pending": tier_pending,
     }
     save_receipt(receipt)
-    if reason not in ("identity_confirmed", "gpu_count_pending"):
+    if reason not in ("identity_confirmed", "gpu_count_pending", "rental_tier_pending"):
         raise RuntimeError(f"wrong rented node: {reason}")
     return reason == "identity_confirmed"
 
