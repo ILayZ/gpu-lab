@@ -52,3 +52,4 @@ fi
 # Identical CPU/GPU diagnostic inputs and precision; 4 pairs x 3 repeats.
 # No live deployment by this script: it runs only on the already selected host.
 timeout 1200 python "$HERE/bench.py" --device "$MODE" --weights "$ROOT/weights" --output "$RESULTS/aloma-report.json" --pairs 4 --size 224 --repeats 3 --keypoints 512 > "$RESULTS/aloma-report.log" 2>&1
+python "$HERE/validate.py" "$MODE" "$RESULTS/aloma-report.json"

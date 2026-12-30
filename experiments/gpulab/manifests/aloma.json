@@ -19,7 +19,8 @@
     "run.sh",
     "bench.py",
     "weights.json",
-    "requirements.txt"
+    "requirements.txt",
+    "validate.py"
   ],
   "reports": [
     "aloma-report.json"

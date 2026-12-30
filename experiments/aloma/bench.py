@@ -94,14 +94,16 @@ def point_errors(pair,a,b):
     gt,ok=project(pair.H,a)
     h,w=pair.visible.shape
     valid=ok&np.isfinite(b).all(1)
-    valid&=(a[:,0]>=0)&(a[:,0]<w)&(a[:,1]>=0)&(a[:,1]<h)
-    valid&=(gt[:,0]>=0)&(gt[:,0]<=w-1)&(gt[:,1]>=0)&(gt[:,1]<=h-1)
+    # OpenCV integer pixel-center domain is [0,w-1] x [0,h-1].
+    for points in (a,gt,b):
+        valid&=(points[:,0]>=0)&(points[:,0]<=w-1)&(points[:,1]>=0)&(points[:,1]<=h-1)
     vis=np.zeros(len(a),bool)
     idx=np.flatnonzero(valid)
     if len(idx):
         xy=np.rint(gt[idx]).astype(int)
-        vis[idx]=pair.visible[xy[:,1],xy[:,0]]
-    valid&=vis&(b[:,0]>=0)&(b[:,0]<w)&(b[:,1]>=0)&(b[:,1]<h)
+        predicted=np.rint(b[idx]).astype(int)
+        vis[idx]=pair.visible[xy[:,1],xy[:,0]]&pair.visible[predicted[:,1],predicted[:,0]]
+    valid&=vis
     e=np.full(len(a),np.inf)
     e[valid]=np.linalg.norm(gt[valid]-b[valid],axis=1)*480/max(h,w)
     return e,valid
@@ -278,7 +280,7 @@ def main():
     p.add_argument("--repeats",type=int,choices=(1,3),default=1)
     p.add_argument("--keypoints",type=int,choices=(256,512,1024),default=512)
     args=p.parse_args()
-    import torch
+    import torch, torchvision
     torch.manual_seed(20261230);torch.set_num_threads(4);torch.set_num_interop_threads(1)
     cv2.setNumThreads(4);cv2.setRNGSeed(20261230)
     if (args.device=="cuda")!=torch.cuda.is_available():
@@ -286,6 +288,9 @@ def main():
     dataset=list(pairs(args.size,args.pairs))
     result={"schema":1,"scope":"synthetic-planar-diagnostic-not-paper-reproduction",
             "device":args.device,"platform":platform.platform(),"torch":torch.__version__,
+            "torchvision":torchvision.__version__,"upstream_sha":"ecc947d44ddc9d50387e887bbedc743d65ffac00",
+            "checkpoint_sha256":{k:v["sha256"] for k,v in json.loads((HERE/"weights.json").read_text()).items()},
+            "seed":20261230,"cpu_threads":4,"quality_repeat":0,
             "opencv":cv2.__version__,"numpy":np.__version__,"size":args.size,
             "keypoints":args.keypoints,"pairs":args.pairs,"repeats":args.repeats,
             "thresholds_canonical_px":THRESHOLDS,"methods":{},"common_affine":[]}
@@ -319,7 +324,7 @@ def main():
             "matching_only_ms":{"p50":pct(match_times,50),"p95":pct(match_times,95),"n":len(match_times)},
             "peak_cuda_allocated_bytes":torch.cuda.max_memory_allocated() if args.device=="cuda" and kind!="sift" else None,
             "peak_cuda_reserved_bytes":torch.cuda.max_memory_reserved() if args.device=="cuda" and kind!="sift" else None}
-        del model,aa,bb,m
+        del sync,model,aa,bb,m
         gc.collect()
         if args.device=="cuda":torch.cuda.empty_cache()
     for pair in dataset:
