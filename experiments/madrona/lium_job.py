@@ -201,19 +201,47 @@ def recover_pod(key, name, started):
 
 
 def delete_and_verify(key, pod, name):
-    # Provider precondition prevents removal if the confirmed pod was renamed.
-    try:
-        api(f"/pods/{pod}?expected_name={urllib.parse.quote(name, safe='')}", "DELETE", key=key)
-    except Exception:
-        pass
-    for _ in range(6):
+    """Retry only the exact identified UUID, keeping Lium's name guard.
+    Current OpenAPI DELETE /pods/{id} documents expected_name -> 409 if changed.
+    """
+    if not re.fullmatch(r"madrona-bench-[0-9]+", name):
+        return "identity_mismatch_check_dashboard"
+    pod = str(uuid.UUID(pod))
+    for attempt in range(6):
         try:
             rows = list_pods(key)
-            if not any(r.get("id") == pod or r.get("pod_name") == name for r in rows):
+            by_id = [r for r in rows if r.get("id") == pod]
+            by_name = [r for r in rows if r.get("pod_name") == name]
+            if not by_id and not by_name:
                 return "verified_absent"
-        except Exception:
-            pass
+            if len(by_id) != 1 or len(by_name) != 1 or by_id[0] != by_name[0]:
+                return "identity_mismatch_check_dashboard"
+            # Check live detail rather than assuming this is still the paid node.
+            status = api(f"/pods/{pod}", key=key)
+            if (status.get("pod_name") != name or status.get("executor_id") != NODE
+                    or not exactly_one_gpu(status.get("gpu_count"))):
+                return "identity_mismatch_check_dashboard"
+            if status.get("status") not in {"DELETING", "DELETED", "TERMINATED"} and attempt in (0, 2, 4):
+                api(f"/pods/{pod}?expected_name={urllib.parse.quote(name, safe='')}", "DELETE", key=key)
+                print("Cleanup DELETE accepted; checking account listing", flush=True)
+        except RuntimeError as err:
+            # API errors contain only generated status and method, never bodies.
+            detail = str(err)
+            if re.fullmatch(r"Lium API HTTP [0-9]+ \([A-Z]+\)", detail):
+                print("Cleanup:", detail, flush=True)
+                if detail == "Lium API HTTP 409 (DELETE)":
+                    return "identity_mismatch_check_dashboard"
+            else:
+                print("Cleanup: account read or delete failed", flush=True)
+        except Exception as err:
+            print("Cleanup:", type(err).__name__, flush=True)
         time.sleep(5)
+    # A final read catches completion just after the last poll.
+    try:
+        if not any(r.get("id") == pod or r.get("pod_name") == name for r in list_pods(key)):
+            return "verified_absent"
+    except Exception:
+        pass
     return "not_confirmed_check_dashboard"
 
 
@@ -362,8 +390,8 @@ def main():
                 raise RuntimeError("SSH inaccessible")
             package = io.BytesIO()
             with tarfile.open(fileobj=package, mode="w:gz") as tar:
-                for name in ("run.sh", "bench.py"):
-                    tar.add(HERE / name, arcname=name)
+                for filename in ("run.sh", "bench.py"):
+                    tar.add(HERE / filename, arcname=filename)
             subprocess.run(ssh + [f"mkdir -p {REMOTE} && tar -xzf - -C {REMOTE}"], input=package.getvalue(),
                            env=child_env(), check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             receipt["state"] = "running"

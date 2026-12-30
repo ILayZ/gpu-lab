@@ -5,8 +5,8 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$HERE"
 mkdir -p results
 MODE="${1:-gpu}"
-case "$MODE" in gpu|cpu-smoke) ;; *) exit 2;; esac
-export CUDA_VISIBLE_DEVICES=0
+case "$MODE" in gpu|cpu-smoke|cuda-build) ;; *) exit 2;; esac
+if [[ "$MODE" == cuda-build ]]; then export CUDA_VISIBLE_DEVICES=""; else export CUDA_VISIBLE_DEVICES=0; fi
 export PIP_DISABLE_PIP_VERSION_CHECK=1
 export DEBIAN_FRONTEND=noninteractive
 if [[ "$MODE" == gpu ]]; then
@@ -18,6 +18,24 @@ fi
 if [[ "$(id -u)" == 0 ]]; then SUDO=(); else SUDO=(sudo); fi
 "${SUDO[@]}" apt-get update -qq
 "${SUDO[@]}" apt-get install -y --no-install-recommends git build-essential ninja-build python3-dev libvulkan-dev > results/apt.log 2>&1
+# The Lium devel tag contains nvcc but not all linker development libraries.
+# Pin the toolkit version observed in run 52766160396 and install the matching
+# official NVIDIA development packages in both free compile and paid paths.
+if [[ "$MODE" != cpu-smoke ]]; then
+    CUDA_ROOT=/usr/local/cuda-12.6
+    CUDA_LIB="$CUDA_ROOT/targets/x86_64-linux/lib"
+    "$CUDA_ROOT/bin/nvcc" --version > results/nvcc.txt
+    grep -q 'V12\.6\.85' results/nvcc.txt
+    "${SUDO[@]}" apt-get install -y --no-install-recommends \
+        libnvjitlink-12-6=12.6.85-1 libnvjitlink-dev-12-6=12.6.85-1 \
+        cuda-nvrtc-12-6=12.6.85-1 cuda-nvrtc-dev-12-6=12.6.85-1 \
+        cuda-driver-dev-12-6=12.6.77-1 cuda-cudart-dev-12-6=12.6.77-1 cuda-cccl-12-6=12.6.77-1 \
+        > results/apt-cuda.log 2>&1
+    test -f "$CUDA_LIB/libnvJitLink.so"
+    test -f "$CUDA_LIB/libnvrtc.so"
+    test -f "$CUDA_ROOT/include/nvJitLink.h"
+    dpkg-query -W 'libnvjitlink*12-6' 'cuda-nvrtc*12-6' 'cuda-driver-dev-12-6' 'cuda-cudart-dev-12-6' 'cuda-cccl-12-6' > results/cuda-packages.txt
+fi
 python -m pip install cmake==3.31.6 tomli==2.2.1 pyproject-metadata==0.9.1 packaging==24.2 scikit-build-core==0.11.6 > results/cmake-install.log 2>&1
 PIN=21f674951c68888045c824b5b981e158975f9e90
 ENGINE=b46e6ab782cfd06956c35cb2ae42351a3fb5f38c
@@ -30,12 +48,34 @@ git -C upstream submodule update --init --recursive --depth 1 --jobs 4 >> result
 [[ "$(git -C upstream/external/madrona rev-parse HEAD)" == "$ENGINE" ]]
 git -C upstream submodule status --recursive > results/submodules.txt
 if grep -qE '^[-+U]' results/submodules.txt; then exit 1; fi
-if [[ "$MODE" == gpu ]]; then CUDA_FLAGS=(-DMADRONA_REQUIRE_CUDA=ON); else CUDA_FLAGS=(-DMADRONA_DISABLE_CUDA=ON); fi
+if [[ "$MODE" == cpu-smoke ]]; then
+    CUDA_FLAGS=(-DMADRONA_DISABLE_CUDA=ON)
+else
+    CUDA_FLAGS=(-DMADRONA_REQUIRE_CUDA=ON "-DCUDAToolkit_ROOT=$CUDA_ROOT" "-DCUDA_NVJITLINK_LIBRARY=$CUDA_LIB/libnvJitLink.so")
+fi
 cmake -S upstream -B upstream/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DMADRONA_REQUIRE_PYTHON=ON "-DPython_EXECUTABLE=$(command -v python)" "${CUDA_FLAGS[@]}" > results/configure.log 2>&1
 # Restrict parallelism to avoid OOM on the 31 GB node.
 cmake --build upstream/build --target madrona_escape_room --parallel 4 > results/build.log 2>&1
+# Upstream's pinned editable backend only redirects Python imports to the
+# already-built CMake extension; it does not rebuild or choose a CUDA mode.
 python -m pip install --no-build-isolation --no-deps -e upstream > results/install.log 2>&1
+if [[ "$MODE" != cpu-smoke ]]; then
+    EXT="upstream/build/madrona_escape_room$(python -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')"
+    test -f "$EXT"
+    readelf -d "$EXT" > results/cuda-link.txt
+    grep -q 'libnvJitLink.so.12' results/cuda-link.txt
+    grep -q 'libnvrtc.so.12' results/cuda-link.txt
+    ldd "$EXT" > results/cuda-ldd.txt
+    # The driver is deliberately absent on the free runner. Never load a
+    # driver stub or claim that compiling on CPU validates GPU execution.
+    if [[ "$MODE" == cuda-build ]]; then
+        if grep 'not found' results/cuda-ldd.txt | grep -vE '^[[:space:]]*libcuda\.so\.1[[:space:]]*=> not found$'; then exit 1; fi
+        printf 'CUDA 12.6 extension compiled and linked; GPU execution not tested\n' > results/cuda-build.ok
+        exit 0
+    fi
+    if grep -q 'not found' results/cuda-ldd.txt; then exit 1; fi
+fi
 python -c 'import madrona_escape_room, torch; print(torch.__version__)' > results/versions.txt
 if [[ "$MODE" == cpu-smoke ]]; then
     timeout 90 python bench.py --backend cpu --worlds 2 --steps 10 --repeats 1 --output results/cpu-2.json
