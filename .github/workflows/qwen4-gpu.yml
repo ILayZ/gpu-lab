@@ -1,0 +1,134 @@
+name: Qwen4 standalone contract smoke
+on:
+  pull_request:
+    paths:
+      - 'experiments/qwen4/**'
+      - 'experiments/madrona/lium_job.py'
+      - 'experiments/madrona/test_qwen_job.py'
+      - '.github/workflows/qwen4-gpu.yml'
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: 'Exact manual quote/rent confirmation (see experiments/qwen4/README.md)'
+        type: string
+        required: false
+        default: ''
+      tier:
+        type: choice
+        options: [secure, spot]
+        default: secure
+      minutes:
+        type: choice
+        options: ['30', '60']
+        default: '30'
+permissions:
+  contents: read
+jobs:
+  controller-tests:
+    if: github.event_name == 'pull_request' || inputs.confirmation == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          cd experiments/madrona
+          python3 -m unittest -v test_job test_aloma_job test_qwen_job
+          bash -n ../qwen4/run.sh
+          cd ../qwen4
+          python3 -m unittest -v test_bench
+  cpu-preflight:
+    if: github.event_name == 'pull_request' || inputs.confirmation == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -I experiments/qwen4/bench.py --cpu-preflight
+  cuda-template:
+    if: github.event_name == 'pull_request' || inputs.confirmation == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+      - name: Pinned CUDA binary and linker smoke, no physical GPU
+        env:
+          IMAGE: daturaai/pytorch@sha256:a9df49132bd7bc9b39a4df4a77c3f33f02deac626927f3ffd7a92de186523e3a
+        run: |
+          docker pull "$IMAGE"
+          docker run --rm --entrypoint /bin/bash -v "$PWD/experiments/qwen4:/src:ro" "$IMAGE" -c 'set -e; mkdir -p /tmp/qwen-preflight; cp /src/bench.py /src/pins.json /src/tasks.json /tmp/qwen-preflight/; python3 -I /tmp/qwen-preflight/bench.py --cuda-runtime-preflight'
+  quote-only:
+    if: github.event_name == 'workflow_dispatch' && inputs.confirmation == format('quote only Qwen4 RTX4090 {0} {1}m target max $0.20', inputs.tier, inputs.minutes) && github.repository == 'ILayZ/lumine2-fnaf' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    environment: lium-lumine2
+    env:
+      QWEN_TIER: ${{ inputs.tier }}
+      QWEN_MINUTES: ${{ inputs.minutes }}
+    concurrency:
+      group: madrona-grenoble-rental
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate before obtaining key
+        run: cd experiments/madrona && python3 -m unittest -v test_job test_aloma_job test_qwen_job
+      - name: Free native quote only
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+          CONFIRM: ${{ inputs.confirmation }}
+        run: python3 -I experiments/madrona/lium_job.py --qwen4 --quote-only
+      - name: Verify absence even after failure
+        if: always()
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+          CONFIRM: ${{ inputs.confirmation }}
+        run: python3 -I experiments/madrona/lium_job.py --qwen4 --cleanup-quote-only
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: qwen4-free-quote
+          path: experiments/qwen4/results/quote-only.json
+          if-no-files-found: ignore
+          retention-days: 7
+  single-gpu:
+    if: github.event_name == 'workflow_dispatch' && inputs.confirmation == format('rent Qwen4 RTX4090 {0} {1}m target 1h max $0.20', inputs.tier, inputs.minutes) && github.repository == 'ILayZ/lumine2-fnaf' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    environment: lium-lumine2
+    env:
+      QWEN_TIER: ${{ inputs.tier }}
+      QWEN_MINUTES: ${{ inputs.minutes }}
+    concurrency:
+      group: madrona-grenoble-rental
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate before obtaining key
+        run: cd experiments/madrona && python3 -m unittest -v test_job test_aloma_job test_qwen_job
+      - name: One named rent maximum; run and remove
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+          CONFIRM: ${{ inputs.confirmation }}
+        run: python3 -I experiments/madrona/lium_job.py --qwen4
+      - name: Verify exact own pod removed
+        if: always()
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+          CONFIRM: ${{ inputs.confirmation }}
+        run: python3 -I experiments/madrona/lium_job.py --qwen4 --cleanup-only
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: qwen4-gpu-results
+          path: experiments/qwen4/results/
+          if-no-files-found: ignore
+          retention-days: 7

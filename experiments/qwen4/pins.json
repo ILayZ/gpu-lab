@@ -1,0 +1,15 @@
+{
+  "model_repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+  "model_revision": "3491e7cd686ae33d406931faf76db98fc6cb9c06",
+  "llama_tag": "b13816",
+  "llama_commit": "2fead039fe2fd66454700420662ccb7132ef6f09",
+  "weights": {
+    "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf": [10948032, "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"],
+    "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf": [27989660224, "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"],
+    "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf": [4897230240, "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"]
+  },
+  "binaries": {
+    "llama-b13816-bin-ubuntu-cuda-12.8-x64.tar.gz": "d499193baf2929bb70ac18aafb56306510c60ca1e0a609b2654a989f5fead78a",
+    "llama-b13816-bin-ubuntu-x64.tar.gz": "62055a9a9e32a113010d2de49c3aaf21cc50be28ce66e39d6f45ecf0955ccfb3"
+  }
+}
