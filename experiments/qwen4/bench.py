@@ -261,7 +261,7 @@ def run(seconds):
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(); group=parser.add_mutually_exclusive_group(required=True)
-    group.add_argument('--run',type=int);group.add_argument('--cpu-preflight',action='store_true')
+    group.add_argument('--run',type=int);group.add_argument('--cpu-preflight',action='store_true');group.add_argument('--cuda-runtime-preflight',action='store_true')
     args=parser.parse_args()
     if args.cpu_preflight:
         exe,env,version=install_binary('cpu'); print(version)
@@ -270,4 +270,13 @@ if __name__=='__main__':
         with tarfile.open(WORK/cuda,'r:gz') as archive:
             require(any(Path(m.name).name=='llama-server' for m in archive.getmembers()),'missing CUDA server binary')
         first=next(iter(PINS['weights']));size,digest=PINS['weights'][first];fetch(hf_url(first),WORK/first,digest,120,size)
+    elif args.cuda_runtime_preflight:
+        exe,env,version=install_binary('cuda');print(version)
+        backends=list((WORK/'cuda').rglob('libggml-cuda.so'))
+        require(len(backends)==1,'missing unique CUDA backend')
+        for path in (exe,backends[0]):
+            links=subprocess.run(['ldd',str(path)],env=env,capture_output=True,text=True,check=True,timeout=30).stdout
+            missing=re.findall(r'^\s*(\S+)\s*=>\s*not found',links,re.M)
+            require(set(missing)<={'libcuda.so.1'},'unexpected missing CUDA template library')
+            print(path.name+': '+('driver library not present (CPU runner)' if missing else 'all dependencies resolved'))
     else: run(args.run)

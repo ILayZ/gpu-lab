@@ -783,15 +783,20 @@ def delete_and_verify(key, pod, name, acknowledged=None):
 
 def check_price(status, end_at):
     price = status.get("price")
-    if price is None and status.get("status") != "RUNNING":
-        return None
-    if type(price) not in (int, float) or not valid_price(price):
-        raise RuntimeError("unexpected billed hourly rate")
+    # Future price changes still matter when a booting pod omits current price.
     for value, when in (("pending_price", "price_change_effective_at"), ("intro_normal_price", "intro_ends_at")):
         rate = status.get(value)
-        if rate is not None and (type(rate) not in (int, float) or not valid_price(rate)):
+        if rate is None:
+            continue
+        if not finite_number(rate) or rate <= 0:
+            raise RuntimeError("invalid future billed hourly rate")
+        if not valid_price(rate):
             if not status.get(when) or utc(status[when]) <= end_at:
                 raise RuntimeError("price increase overlaps rental")
+    if price is None and status.get("status") in BOOT_STATES:
+        return None
+    if not valid_price(price):
+        raise RuntimeError("unexpected billed hourly rate")
     return price
 
 
@@ -1173,7 +1178,8 @@ def main():
             # Confirm the paid asset, and do not move or automatically retry.
             while True:
                 identity_confirmed = validate_rented_identity(status, pod_id, node, name, offer["selected_tier"], receipt)
-                price = check_price(status, end_at)
+                # Qwen target schedule is not the hard provider TTL; check the full hour.
+                price = check_price(status, started + dt.timedelta(hours=1) if WORKLOAD == "qwen4" else end_at)
                 if price is not None:
                     receipt["reported_hourly_price"] = price
                 if status.get("status") == "RUNNING" and identity_confirmed:

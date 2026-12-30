@@ -38,6 +38,16 @@ class QwenSelection(unittest.TestCase):
             self.assertEqual(job.delete_and_verify('fake','123e4567-e89b-12d3-a456-426614174000','aloma-bench-123'),'identity_mismatch_check_dashboard')
             api.assert_not_called()
 
+    def test_forward_price_guard_before_boot_ready_and_full_ttl(self):
+        now=dt.datetime.now(dt.timezone.utc); hard_end=now+dt.timedelta(hours=1)
+        row={'status':'PENDING','price':None,'pending_price':.30,'price_change_effective_at':(now+dt.timedelta(minutes=40)).isoformat()}
+        with self.assertRaisesRegex(RuntimeError,'price increase overlaps rental'):job.check_price(row,hard_end)
+        with self.assertRaisesRegex(RuntimeError,'price increase overlaps rental'):job.check_price({'status':'PENDING','price':None,'intro_normal_price':.30,'intro_ends_at':now.isoformat()},hard_end)
+        with self.assertRaisesRegex(RuntimeError,'invalid future billed hourly rate'):job.check_price(row|{'pending_price':float('nan')},hard_end)
+        self.assertIsNone(job.check_price(row|{'price_change_effective_at':(hard_end+dt.timedelta(seconds=1)).isoformat()},hard_end))
+        self.assertIsNone(job.check_price({'status':'PENDING','price':None,'pending_price':.20},hard_end))
+
+
     def test_paid_context_mock_full_lifecycle(self):
         pod="123e4567-e89b-12d3-a456-426614174000"
         name=job.pod_name("123")
@@ -62,6 +72,23 @@ class QwenSelection(unittest.TestCase):
                 rents=[c for c in api.call_args_list if c.args[0].endswith('/rent')];self.assertEqual(len(rents),1);self.assertEqual(rents[0].args[2]['expected_price_per_gpu_hour'],.19)
                 schedule=[c for c in api.call_args_list if c.args[0].endswith('/schedule-removal')];self.assertEqual(len(schedule),1)
                 self.assertAlmostEqual((job.utc(schedule[0].args[2]['removal_scheduled_at'])-job.utc(receipt['request_utc'])).total_seconds(),24*60)
+                self.assertTrue(any(c.args[:2]==(f'/pods/{pod}?expected_name={name}','DELETE') for c in api.call_args_list))
+
+
+    def test_pending_price_after_target_before_ttl_deletes_without_ssh(self):
+        pod="123e4567-e89b-12d3-a456-426614174000"; name=job.pod_name("123"); now=dt.datetime.now(dt.timezone.utc)
+        row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status="PENDING",rental_tier="secure",price=None,pending_price=.30,price_change_effective_at=(now+dt.timedelta(minutes=40)).isoformat(),removal_scheduled_at=now.isoformat())
+        template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
+        quote=test_job.SafetyTests().quote();quote['price_per_hour']=.20
+        replies=[[template],[],{"count":1,"nodes":[self.node]},quote,[],{"success":True,"pod_id":pod},row,{},row,{},[],{"pod_id":pod,"removed":True}]
+        env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/lumine2-fnaf','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/lumine2-fnaf/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
+        def keygen(cmd,**kwargs):
+            self.assertEqual(cmd[0],'ssh-keygen');Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
+        with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
+            with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=replies) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.subprocess,'Popen') as popen,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'):
+                with self.assertRaisesRegex(RuntimeError,'price increase overlaps rental'):job.main()
+                popen.assert_not_called();receipt=json.loads((Path(d)/'controller.json').read_text());self.assertEqual(receipt['cleanup'],'verified_absent')
+                self.assertEqual(len([c for c in api.call_args_list if c.args[0].endswith('/rent')]),1)
                 self.assertTrue(any(c.args[:2]==(f'/pods/{pod}?expected_name={name}','DELETE') for c in api.call_args_list))
 
 

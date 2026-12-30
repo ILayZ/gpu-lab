@@ -47,6 +47,21 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -I experiments/qwen4/bench.py --cpu-preflight
+  cuda-template:
+    if: github.event_name == 'pull_request' || inputs.confirmation == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+      - name: Pinned CUDA binary and linker smoke, no physical GPU
+        env:
+          IMAGE: daturaai/pytorch@sha256:a9df49132bd7bc9b39a4df4a77c3f33f02deac626927f3ffd7a92de186523e3a
+        run: |
+          docker pull "$IMAGE"
+          docker run --rm --entrypoint /bin/bash -v "$PWD/experiments/qwen4:/src:ro" "$IMAGE" -c 'set -e; mkdir -p /tmp/qwen-preflight; cp /src/bench.py /src/pins.json /src/tasks.json /tmp/qwen-preflight/; python3 -I /tmp/qwen-preflight/bench.py --cuda-runtime-preflight'
   quote-only:
     if: github.event_name == 'workflow_dispatch' && inputs.confirmation == format('quote only Qwen4 RTX4090 {0} {1}m target max $0.20', inputs.tier, inputs.minutes) && github.repository == 'ILayZ/lumine2-fnaf' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
     environment: lium-lumine2
