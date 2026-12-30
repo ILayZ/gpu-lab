@@ -14,6 +14,7 @@ import resource
 import shlex
 import signal
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -201,19 +202,37 @@ def recover_pod(key, name, started):
 
 
 def delete_and_verify(key, pod, name):
-    # Provider precondition prevents removal if the confirmed pod was renamed.
+    """Delete only the own-rent UUID; Lium checks expected_name atomically.
+
+    Do not require GET before DELETE: an incorrect GPU/node is precisely a
+    reason to terminate our rental, and read failures must not block removal.
+    UUID is obtained from our rent response or strict lost-response recovery.
+    """
+    if not re.fullmatch(r"madrona-bench-[0-9]+", name):
+        return "identity_mismatch_check_dashboard"
+    pod = str(uuid.UUID(pod))
+    for attempt in range(6):
+        if attempt in (0, 2, 4):
+            try:
+                api(f"/pods/{pod}?expected_name={urllib.parse.quote(name, safe='')}", "DELETE", key=key)
+                print("Cleanup DELETE accepted; checking account listing", flush=True)
+            except Exception as err:
+                detail = str(err)
+                known = re.fullmatch(r"Lium API HTTP [0-9]+ \([A-Z]+\)", detail)
+                print("Cleanup:", detail if known else type(err).__name__, flush=True)
+                if detail == "Lium API HTTP 409 (DELETE)":
+                    return "identity_mismatch_check_dashboard"
+        try:
+            if not any(r.get("id") == pod or r.get("pod_name") == name for r in list_pods(key)):
+                return "verified_absent"
+        except Exception as err:
+            print("Cleanup listing:", type(err).__name__, flush=True)
+        time.sleep(5)
     try:
-        api(f"/pods/{pod}?expected_name={urllib.parse.quote(name, safe='')}", "DELETE", key=key)
+        if not any(r.get("id") == pod or r.get("pod_name") == name for r in list_pods(key)):
+            return "verified_absent"
     except Exception:
         pass
-    for _ in range(6):
-        try:
-            rows = list_pods(key)
-            if not any(r.get("id") == pod or r.get("pod_name") == name for r in rows):
-                return "verified_absent"
-        except Exception:
-            pass
-        time.sleep(5)
     return "not_confirmed_check_dashboard"
 
 
@@ -281,7 +300,7 @@ def save_receipt(receipt):
     tmp.replace(RESULTS / "controller.json")
 
 
-def main():
+def checked_context():
     if (os.getenv("CONFIRM") != CONFIRM or os.getenv("GITHUB_REPOSITORY") != "ILayZ/lumine2-fnaf"
             or os.getenv("GITHUB_REF") != "refs/heads/main" or os.getenv("GITHUB_RUN_ATTEMPT") != "1"):
         raise SystemExit("explicit first-attempt main-only GPU dispatch required")
@@ -291,6 +310,48 @@ def main():
     key = os.environ.get("LIUM_API_KEY")
     if not key:
         raise SystemExit("protected Lium key unavailable")
+    return run_id, key
+
+
+def cleanup_only():
+    """Always-run Actions step; use trusted local receipt, never rent."""
+    run_id, key = checked_context()
+    path = RESULTS / "controller.json"
+    if not path.is_file():
+        print("No controller receipt; no recorded rent request")
+        return
+    receipt = json.loads(path.read_text())
+    if receipt.get("state") == "not_rented":
+        return
+    name = pod_name(run_id)
+    if (receipt.get("node") != NODE or receipt.get("template") != TEMPLATE
+            or receipt.get("template_tag") != TAG or receipt.get("pod_name") != name):
+        raise SystemExit("Receipt identity invalid; inspect dashboard")
+    if receipt.get("cleanup") == "identity_mismatch_check_dashboard":
+        raise SystemExit("Previous cleanup name guard refused; inspect dashboard")
+    if receipt.get("cleanup") == "verified_absent" and receipt.get("billing_record"):
+        print("Existing receipt confirms removal and billing")
+        return
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    pod = receipt.get("pod_id")
+    if pod is None:
+        pod = recover_pod(key, name, utc(receipt["request_utc"]))
+    if pod is None:
+        receipt["cleanup"] = "unknown_check_dashboard_do_not_retry"
+        save_receipt(receipt)
+        raise SystemExit("No confirmed UUID; inspect dashboard")
+    pod = str(uuid.UUID(pod))
+    receipt["pod_id"] = pod
+    receipt["cleanup"] = delete_and_verify(key, pod, name)
+    receipt["billing_record"] = billing_record(key, pod)
+    save_receipt(receipt)
+    if receipt["cleanup"] != "verified_absent":
+        raise SystemExit("Cleanup not confirmed; inspect dashboard")
+
+
+def main():
+    run_id, key = checked_context()
     RESULTS.mkdir(exist_ok=True)
     data = api("/public/v1/nodes")
     validate_offer(data)
@@ -362,8 +423,8 @@ def main():
                 raise RuntimeError("SSH inaccessible")
             package = io.BytesIO()
             with tarfile.open(fileobj=package, mode="w:gz") as tar:
-                for name in ("run.sh", "bench.py"):
-                    tar.add(HERE / name, arcname=name)
+                for filename in ("run.sh", "bench.py"):
+                    tar.add(HERE / filename, arcname=filename)
             subprocess.run(ssh + [f"mkdir -p {REMOTE} && tar -xzf - -C {REMOTE}"], input=package.getvalue(),
                            env=child_env(), check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             receipt["state"] = "running"
@@ -393,6 +454,10 @@ def main():
             validate_matched_results(RESULTS)
             receipt["state"] = "finished"
         finally:
+            # Protect bounded cleanup from a second SIGTERM/SIGINT. A dedicated
+            # always() step and external watchdog cover abrupt runner loss.
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
             # Reconcile a lost paid response using the preflight-unique name, exact
             # node, UUID and creation window. Never repeat the rent.
             if pod_id is None and started is not None:
@@ -417,4 +482,9 @@ def interrupted(*_):
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
-    main()
+    if sys.argv[1:] == ["--cleanup-only"]:
+        cleanup_only()
+    elif not sys.argv[1:]:
+        main()
+    else:
+        raise SystemExit("unexpected argument")
