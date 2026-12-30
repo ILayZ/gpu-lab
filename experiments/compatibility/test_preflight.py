@@ -185,6 +185,13 @@ class GateTests(unittest.TestCase):
         a["artifacts"]["gpu-smoke.json"]={"text":text,"sha256":p.sha256(text)}
         self.assert_reject("actual",a,"functional.report.backend")
 
+    def test_duplicate_functional_receipt_keys_rejected(self):
+        a=actual()
+        original=a["artifacts"]["gpu-smoke.json"]["text"]
+        text=original[:-1]+', "backend":"gpu"}'
+        a["artifacts"]["gpu-smoke.json"]={"text":text,"sha256":p.sha256(text)}
+        self.assert_reject("actual",a)
+
     def test_tampered_artifacts_rejected(self):
         a=actual();a["artifacts"]["gpu-smoke.json"]["text"]+=" "
         self.assert_reject("actual",a,"artifact.gpu-smoke.json.sha256")
