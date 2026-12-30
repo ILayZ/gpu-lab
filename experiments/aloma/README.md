@@ -19,3 +19,30 @@ GPU command on already authorized, pinned CUDA 12.8 image: `bash experiments/alo
 Estimate only: 1.4GB checkpoint transfer (~1–3 minutes on fast provider network), image pull/install/setup (~2–5min), inference tens of seconds, so typical total 5–10min at $0.30/h ≈ $0.025–0.05; hard max $0.30 one rental and daily $1 cap. Confirm exact quote, free CPU results and separate expense authorization before any paid run.
 
 **No new paid work is done by this PR.**
+
+### Standalone GPU route (separate review/owner approval required)
+
+This manual route uses the already GPU-proven hardened Madrona controller
+with one explicit, isolated ALoMa mode (not the unactivated C controller).
+Same protected environment, shared concurrency lock with Madrona, distinct
+`aloma-bench-<run_id>` name and path, owner/main/first-attempt exact workflow
+check. Run free quote-only first; inspect provider account/zero-charge and
+free exact CPU/CUDA-template CI. Only after owner approves one actual rent,
+dispatch the separate exact ALoMa rent confirmation. One named paid POST
+maximum even on documented definitive rejection; no retry or migration.
+Fresh public inventory+native dry-run, exact template, one 24GB 4090, capped
+rate including tolerance, scheduled 54min/absolute 1h provider TTL. Existing
+external watchdog must bind exact run/UUID/name and verify dashboard removal
+and final billing; seed/check daily $1 cap before dispatch.
+
+Controller captures bounded allowlisted log/report files periodically,
+then final retrieval before guarded DELETE; rejects unstable archive rather
+than overwrite prior valid snapshot; records local byte counts/SHA-256 of
+collected files in receipt. On failed/unreachable capture, preserves previous
+valid snapshot and explicit partial/unavailable status, then removes only
+its exact UUID and expected_name. Runner artifact uploads after deletion,
+as in proven standalone Madrona. **This is not C's independently durable
+pre-DELETE storage acknowledgement.** If the runner dies before upload,
+last local snapshot may be lost; provider TTL and external watchdog still
+apply. No claim that Phase C live cleanup or budget ledger deployment is
+complete. No automatic schedule, new key or paid dispatch is in this PR.
