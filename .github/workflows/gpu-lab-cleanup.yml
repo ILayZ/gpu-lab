@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - run: python3 -m unittest -v experiments.gpulab.test_cleanup
-  # Phase B does not enable scheduled or live cleanup. Phase C must wire
-  # the approved ownership key, SSH key, bounded provider adapter and
+      - run: python3 -m unittest -v experiments.gpulab.test_cleanup experiments.gpulab.test_controller
+  # Phase C rehearsal does not enable scheduled or live cleanup. Deployment must wire
+  # the approved ownership key, SSH key, real bounded provider transport and
   # durable artifact sink, then explicitly enable schedule + apply.

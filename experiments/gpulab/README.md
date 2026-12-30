@@ -68,3 +68,71 @@ bounded Lium GET/list/delete/record (no rent capability in cleaner).
 No key provisioning or live deletion until owner approval. Daily UTC
 budget accounting belongs to C, not a permission to rent. This change
 does not claim real scheduled cleanup or bill verification.
+
+## Phase C: common lease/controller rehearsal
+
+`model.py` contains Experiment/Offer and transactionally persisted Lease/Receipt
+state. `lium.py` adapts the verified provider wire shape through injected
+transport; `controller.py` owns the lifecycle and durable telemetry ordering.
+`manifests/madrona.json` pins the same validated image digest, GPU requirements,
+entrypoint, package files and required reports. `madrona.py` reuses the existing
+report validator. Current functioning Madrona workflow remains unchanged.
+A separate future manifest can describe another workload; D is not implemented.
+
+Run the exact mock integration:
+
+    python3 -m unittest -v experiments.gpulab.test_cleanup experiments.gpulab.test_controller
+
+The tests use invented command/report fixtures, no GPU/provider calls or
+credentials. Exercise template+digest guard, native dry-run only, exact paid
+request syntax, one rent maximum, persisted intent, strict identity and TTL,
+periodic/final telemetry, stable prior data, durable receipt+file read-back ack,
+guarded DELETE then authoritative absence and final bill, ambiguous quote/rent,
+missing bill, re-opened ledger and daily cap, no owner permission. B orphan
+sweep can recover a lost-response lease; reconciliation closes the ledger only
+after trusted cleanup proof, fresh authoritative absence and exact final bill.
+A native dry-run anomaly before an Offer is persisted has no trusted node
+binding, so automatic reconciliation deliberately refuses it. Keep the
+full reserve and require manual authoritative provider/billing review;
+never infer closure from an unbound name or empty list.
+
+### $1/day and state
+
+Integer microdollars round up (no float budget arithmetic). SQLite
+`BEGIN IMMEDIATE` serializes reservations and transitions; reserves the full
+one-hour provider TTL maximum before native dry-run, even for shorter
+workloads. Unknown or unfinished spend remains reserved across UTC
+midnight; verified final charge is conservatively counted on each touched
+UTC day. Definitive rejection releases the reserve only after absence
+confirmation if the provider request was attempted. No automatic rent retry.
+Actual charge higher than reserved is recorded and flagged, never rounded
+down or discarded. This limit is not authorization: each run separately
+requires exact owner approval.
+
+### Deployment is NOT enabled
+
+Current SQLite DB is a durable-on-one-host transactional reference, not a
+shared database across ephemeral Github runners. Before applying:
+- Owner approval and protected durable/shared single-writer budget ledger;
+  seed/reconcile existing GPU Lab spend (including already measured A)
+  and all outstanding leases; do not start an empty ledger if history unavailable.
+- Bind explicit owner approval, first-attempt trusted main workflow and exact
+  manifest/source SHA to the invocation, plus an independent verified
+  registry digest (tag alone is mutable); all actual archive files originate
+  from that exact checkout; attest provider image identity before execution.
+- Real no-redirect timed Lium transport with sanitized responses, authoritative
+  billing schema verified; provider guarantees atomic expected_name, own
+  namespace and scoped credentials; independent watchdog/TTL. No credentials
+  or live workflow changes are included here.
+- Provision independent marker and cleanup SSH key only after approval and
+  provider capability confirmation; adapter checks SSH identity and never
+  exposes private keys, frames, or secret-bearing logs. Workload adapter
+  actually calls periodic snapshot hook ~45s and honors hard deadline;
+  sink does positive independent read-back of exact receipt/files before
+  deletion and durable terminal receipt afterwards.
+- Enable separate scheduled/manual cleaner only when these gates are proved,
+  including no-receipt recovery and protected environment availability.
+  The mock workflow remains manually runnable and PR CI only.
+
+C proves code/data contracts through mocks; it does not claim live operational
+deployment or permit another paid rental. D remains a separate second workload.
