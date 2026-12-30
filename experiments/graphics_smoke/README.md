@@ -8,16 +8,17 @@ activate or modify any rental workflow. Requested in
 
 ## What it tests
 
-* Vulkan: enumerate one unambiguously matched NVIDIA discrete physical GPU
-  (in software CI: one CPU implementation), find a graphics-capable queue,
-  create a device and submit an empty operation, wait for the fence. This
-  is **not a Vulkan rendered frame or DirectX/Proton compatibility test**.
-* OpenGL/GLX: create one small X11 window on the dedicated display and a
-  direct NVIDIA context whose renderer identifies that Vulkan device in
-  hardware mode. Reject CPU/indirect or mismatching renderers. Paint a
-  synthetic original colored triangle; capture only that process's window
-  via XGetImage and verify expected center/corner pixels. No screen-wide
-  capture. No real game data, FNAF lookalike or third-party assets.
+* Headless Vulkan: enumerate one unambiguously matched NVIDIA discrete GPU
+  (in software CI: one CPU implementation), create a device and graphics
+  queue, allocate a 64x64 offscreen color attachment and host-visible staging
+  buffer, compile our original vertex/fragment shaders, render one triangle
+  via vkCmdDraw, wait for the fence, copy the image and verify actual
+  center/corner pixels. No X11, OpenGL, display or surface required.
+* Optional OpenGL/GLX: only on explicit --isolated-display, create one
+  small window on the dedicated display. A software renderer is separately
+  identified and cannot qualify as an NVIDIA OpenGL result; an unknown or
+  mismatched hardware renderer fails closed. Paint and verify the original
+  colored triangle in this process's window only; no desktop capture.
 * Input: XSendEvent targets **only the window owned by this process**;
   application receives that event, toggles the triangle color, renders and
   captures it again. No focus changes, global XTest/uinput or input to
@@ -36,34 +37,44 @@ The GitHub workflow runs only this experiment on a hosted ephemeral CPU
 runner. Its installed dependencies are permitted solely inside that CI
 runner, not on a rented host. Local equivalent if dependencies already
 available: C compiler and X11/OpenGL/Vulkan development files,
-Mesa software Vulkan/GLX, Xvfb and xauth. No external Python dependencies.
+Mesa software Vulkan/GLX, glslang-tools, Xvfb and xauth. No external Python dependencies.
 
 ```sh
 cd experiments/graphics_smoke
 python3 -m unittest -v test_smoke
+env -u DISPLAY -u XAUTHORITY python3 run.py --software-ci --out /tmp/graphics-headless
 xvfb-run -a python3 run.py --software-ci --isolated-display --out /tmp/graphics-cpu
 ```
 
-The CPU diagnostic should produce status complete and
-hardware_verified=false. Default hardware mode on that CPU display must
-fail closed. Each invocation requires a new output directory; artifacts
-before.ppm, after.ppm and report.json are local and bounded.
+The headless and X11 CPU diagnostic should produce status complete and
+hardware_verified=false. Default hardware mode on a CPU-only machine must
+fail closed. The separate window status is skipped by default; if explicitly
+requested but unavailable, the overall status is partial (exit 2), preserving
+the successful Vulkan result. Reports retain completed native stages (device,
+raw driver/API versions, queue, resources, pipeline, submission, pixels,
+display/renderer/capture) even if later stages fail or time out. The top-level
+hardware_verified refers only to the independently validated Vulkan draw,
+not OpenGL or game compatibility; window.hardware_verified is independent.
+Each invocation requires a new output directory; vulkan.ppm, optional
+before.ppm/after.ppm and report.json are local and bounded.
 
 ## Future read-only GPU rehearsal, NOT authorization
 
 Only after a **separate owner-approved quote and reviewed live runner**:
 choose a single Lium GPU with provider graphics support; prepare the
 dependencies in a pinned user-space image before rental. A provider may
-offer no working X11/GLX even when CUDA works. No secrets/Steam login or
-new storage on an untrusted host. Use an existing isolated, local X11
-display; the probe does not set one up, elevate privileges, change
+offer no working X11/GLX even when CUDA works. Headless Vulkan does not require
+X11 libraries or display. No secrets/Steam login or new storage on an
+untrusted host. For the optional window test only, use an existing isolated
+local X11 display; the probe does not set one up, elevate privileges, change
 permissions, load kernel modules, modify a host driver, expose any port,
-or create /dev devices. Confirm graphics support and display provision
-with provider before choosing the offer. If missing, stop and collect
-blocked report instead of attempting to circumvent the container.
+or create /dev devices. Confirm graphics support with provider before
+choosing the offer. If missing, stop rather than circumvent the container.
 
 ```sh
-python3 experiments/graphics_smoke/run.py --isolated-display --out /tmp/graphics-gpu
+python3 experiments/graphics_smoke/run.py --out /tmp/graphics-gpu
+# Optional, if a dedicated local display already exists:
+python3 experiments/graphics_smoke/run.py --isolated-display --out /tmp/graphics-gpu-window
 ```
 
 To adapt into GPU Lab later, reuse a reviewed single-rent controller with

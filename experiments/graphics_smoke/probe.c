@@ -4,7 +4,6 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
-#include <vulkan/vulkan.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,77 +32,6 @@ static int software_name(const char *s) {
            strstr(s, "softpipe") || strstr(s, "SwiftShader") ||
            strstr(s, "Software") || strstr(s, "software");
 }
-/* Proves Vulkan device + graphics queue creation and empty submission, not a
- * Vulkan rendered frame. The actual scene is rendered by OpenGL below. */
-static int vk_probe(int ci, VkPhysicalDeviceProperties *props) {
-    VkInstance instance = VK_NULL_HANDLE;
-    VkDevice device = VK_NULL_HANDLE;
-    VkFence fence = VK_NULL_HANDLE;
-    VkPhysicalDevice *physical = NULL, selected = VK_NULL_HANDLE;
-    VkQueueFamilyProperties *families = NULL;
-    uint32_t count = 0, family_count = 0, matched = 0, family = UINT32_MAX;
-    int success = 0;
-    VkApplicationInfo app = {.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        .pApplicationName="GPU Lab original graphics smoke", .apiVersion=VK_API_VERSION_1_0};
-    VkInstanceCreateInfo create = {.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-        .pApplicationInfo=&app};
-    if (vkCreateInstance(&create, NULL, &instance) != VK_SUCCESS) goto done;
-    if (vkEnumeratePhysicalDevices(instance, &count, NULL) != VK_SUCCESS ||
-        count == 0 || count > 64) goto done;
-    physical = calloc(count, sizeof(*physical));
-    if (!physical || vkEnumeratePhysicalDevices(instance, &count, physical) != VK_SUCCESS) goto done;
-    for (uint32_t i = 0; i < count; ++i) {
-        VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(physical[i], &p);
-        int software = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && software_name(p.deviceName);
-        int hardware = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
-            p.vendorID == 0x10de && !software_name(p.deviceName);
-        if ((ci && software) || (!ci && hardware)) {
-            ++matched;
-            selected = physical[i];
-            *props = p;
-        }
-    }
-    /* Reject ambiguous devices instead of silently reporting the wrong GPU. */
-    if (matched != 1) goto done;
-    vkGetPhysicalDeviceQueueFamilyProperties(selected, &family_count, NULL);
-    if (!family_count || family_count > 256) goto done;
-    families = calloc(family_count, sizeof(*families));
-    if (!families) goto done;
-    vkGetPhysicalDeviceQueueFamilyProperties(selected, &family_count, families);
-    for (uint32_t i = 0; i < family_count; ++i) {
-        if (families[i].queueCount && (families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
-            family = i;
-            break;
-        }
-    }
-    if (family == UINT32_MAX) goto done;
-    float priority = 1.0f;
-    VkDeviceQueueCreateInfo queue_create = {.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex=family, .queueCount=1, .pQueuePriorities=&priority};
-    VkDeviceCreateInfo device_create = {.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .queueCreateInfoCount=1, .pQueueCreateInfos=&queue_create};
-    if (vkCreateDevice(selected, &device_create, NULL, &device) != VK_SUCCESS) goto done;
-    VkQueue queue;
-    vkGetDeviceQueue(device, family, 0, &queue);
-    VkFenceCreateInfo fence_create = {.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    if (vkCreateFence(device, &fence_create, NULL, &fence) != VK_SUCCESS) goto done;
-    if (vkQueueSubmit(queue, 0, NULL, fence) != VK_SUCCESS) goto done;
-    if (vkWaitForFences(device, 1, &fence, VK_TRUE, 2000000000ULL) != VK_SUCCESS) goto done;
-    success = 1;
-done:
-    /* External CLI watchdog bounds all driver calls. */
-    if (device != VK_NULL_HANDLE) {
-        vkDeviceWaitIdle(device);
-        if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, NULL);
-        vkDestroyDevice(device, NULL);
-    }
-    if (instance != VK_NULL_HANDLE) vkDestroyInstance(instance, NULL);
-    free(families);
-    free(physical);
-    return success;
-}
-
 static unsigned char component(unsigned long pixel, unsigned long mask) {
     if (!mask) return 0;
     unsigned long shifted = mask;
@@ -183,21 +111,20 @@ static int local_key(Display *d, Window w, KeyCode key) {
     return 0;
 }
 int main(int argc, char **argv) {
-    int ci = argc == 2 && !strcmp(argv[1], "--software-ci");
-    if (argc != 1 && !ci) { fprintf(stderr, "unsupported arguments\n"); return 2; }
+    if (argc != 2) { fprintf(stderr, "expected Vulkan device name\n"); return 2; }
+    const char *vk_name = argv[1];
+    setvbuf(stdout, NULL, _IONBF, 0);
     int rc = 2;
     Display *d = NULL;
     XVisualInfo *visual = NULL;
     GLXContext context = NULL;
     Window window = 0;
     Colormap cmap = 0;
-    VkPhysicalDeviceProperties props = {0};
     double samples[SAMPLES];
-    const char *reason = "Vulkan graphics queue unavailable or device not verified";
-    if (!vk_probe(ci, &props)) goto done;
-    reason = "No accessible X11 display; no attempt to modify host/privileges";
+    const char *reason = "No accessible X11 display; no attempt to modify host/privileges";
     d = XOpenDisplay(NULL);
     if (!d) goto done;
+    printf("{\"event\":\"display\"}\n");
     int screen = DefaultScreen(d);
     int config[] = {GLX_RGBA, GLX_DOUBLEBUFFER, GLX_RED_SIZE, 8,
         GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, None};
@@ -223,14 +150,17 @@ int main(int argc, char **argv) {
     int direct = glXIsDirect(d, context);
     reason = "OpenGL renderer does not match required device/mode";
     if (!vendor || !renderer || !version) goto done;
-    if (ci) {
-        if (!software_name(renderer)) goto done;
-    } else {
-        if (!direct || !strstr(vendor, "NVIDIA") || software_name(renderer) ||
-            !strstr(renderer, props.deviceName)) goto done;
-    }
+    int software = software_name(renderer);
+    int matched_hw = direct && strstr(vendor, "NVIDIA") && !software && strstr(renderer, vk_name);
+    printf("{\"event\":\"renderer\",\"gl_vendor\":");
+    json_string(vendor); printf(",\"gl_renderer\":"); json_string(renderer);
+    printf(",\"gl_version\":"); json_string(version);
+    printf(",\"gl_direct\":%s,\"gl_hardware_verified\":%s,\"gl_software\":%s}\n",
+        direct?"true":"false", matched_hw?"true":"false", software?"true":"false");
+    if (!matched_hw && !software) goto done;
     reason = "baseline original triangle capture verification failed";
     if (!draw_capture(d, window, 0, "before.ppm")) goto done;
+    printf("{\"event\":\"baseline_capture\"}\n");
     KeyCode key = XKeysymToKeycode(d, XK_F8);
     reason = "synthetic input or subsequent own-window capture failed";
     if (!key) goto done;
@@ -245,15 +175,7 @@ int main(int argc, char **argv) {
     if (!local_key(d, window, key)) goto done;
     state = !state;
     if (!draw_capture(d, window, state, "after.ppm")) goto done;
-    printf("{\"mode\":\"%s\",\"hardware_verified\":%s,\"vulkan_graphics_queue_submitted\":true,"
-           "\"vulkan_device\":", ci ? "software_ci" : "hardware", ci ? "false" : "true");
-    json_string(props.deviceName);
-    printf(",\"vulkan_vendor_id\":%u,\"vulkan_device_type\":%u,\"gl_vendor\":",
-           props.vendorID, props.deviceType);
-    json_string(vendor);
-    printf(",\"gl_renderer\":"); json_string(renderer);
-    printf(",\"gl_version\":"); json_string(version);
-    printf(",\"gl_direct\":%s,\"input_to_capture_ms\":[", direct ? "true" : "false");
+    printf("{\"event\":\"capture_verified\",\"input_to_capture_ms\":[");
     for (int i=0;i<SAMPLES;++i) printf("%s%.6f", i ? "," : "", samples[i]);
     printf("]}\n");
     rc = 0;
@@ -263,6 +185,6 @@ done:
     if (cmap) XFreeColormap(d, cmap);
     if (visual) XFree(visual);
     if (d) XCloseDisplay(d);
-    if (rc) fprintf(stderr, "%s\n", reason);
+    if (rc) { printf("{\"event\":\"failure\",\"stage\":"); json_string(reason); printf("}\n"); fprintf(stderr, "%s\n", reason); }
     return rc;
 }

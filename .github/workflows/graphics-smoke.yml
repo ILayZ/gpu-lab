@@ -23,17 +23,21 @@ jobs:
       - name: Install software graphics on ephemeral CPU runner
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends libx11-dev libgl-dev libglx-dev libvulkan-dev mesa-vulkan-drivers libgl1-mesa-dri xvfb xauth
-      - name: Unit tests and fail closed without display
+          sudo apt-get install -y --no-install-recommends libx11-dev libgl-dev libglx-dev libvulkan-dev mesa-vulkan-drivers libgl1-mesa-dri xvfb xauth glslang-tools
+      - name: Unit tests and partial receipt preservation
         working-directory: experiments/graphics_smoke
         run: python3 -m unittest -v test_smoke
-      - name: Real software graphics and deliberately rejected hardware mode
+      - name: Real headless Vulkan, optional X11 and rejected hardware mode
         working-directory: experiments/graphics_smoke
         run: |
           set -euo pipefail
           mkdir -p results
+          env -u DISPLAY -u XAUTHORITY python3 run.py --software-ci --out results/headless
           xvfb-run -a -s '-screen 0 640x480x24' python3 run.py --isolated-display --software-ci --out results/software
-          if xvfb-run -a -s '-screen 0 640x480x24' python3 run.py --isolated-display --out results/rejected-hardware; then
+          if env -u DISPLAY -u XAUTHORITY python3 run.py --isolated-display --software-ci --out results/partial; then
+            echo 'Unexpected X11 success without display' >&2; exit 1
+          fi
+          if env -u DISPLAY -u XAUTHORITY python3 run.py --out results/rejected-hardware; then
             echo 'Unexpected hardware success on CPU-only runner' >&2
             exit 1
           fi
@@ -42,7 +46,14 @@ jobs:
           from pathlib import Path
           software = json.loads(Path("results/software/report.json").read_text())
           rejected = json.loads(Path("results/rejected-hardware/report.json").read_text())
+          headless = json.loads(Path("results/headless/report.json").read_text())
+          partial = json.loads(Path("results/partial/report.json").read_text())
+          assert headless["status"] == "complete" and not headless["hardware_verified"]
+          assert headless["vulkan"]["vulkan_triangle_verified"] and headless["window"]["status"] == "skipped"
           assert software["status"] == "complete" and software["hardware_verified"] is False
+          assert software["window"]["renderer_mode"] == "software" and not software["window"]["hardware_verified"]
+          assert partial["status"] == "partial" and partial["vulkan"]["vulkan_triangle_verified"]
+          assert partial["window"]["status"] == "blocked" and not partial["hardware_verified"]
           assert rejected["status"] == "blocked" and rejected["hardware_verified"] is False
           print("Actual CPU diagnostic complete; hardware mode rejected.")
           PY
