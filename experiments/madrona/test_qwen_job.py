@@ -1,4 +1,10 @@
+import datetime as dt
+import io
+import json
 import os
+from pathlib import Path
+import tarfile
+import tempfile
 import unittest
 from unittest.mock import patch
 import lium_job as job
@@ -31,5 +37,32 @@ class QwenSelection(unittest.TestCase):
             with patch.dict(os.environ,env|{'GITHUB_WORKFLOW_REF':'wrong'},clear=True),self.assertRaises(SystemExit):job.main()
             self.assertEqual(job.delete_and_verify('fake','123e4567-e89b-12d3-a456-426614174000','aloma-bench-123'),'identity_mismatch_check_dashboard')
             api.assert_not_called()
+
+    def test_paid_context_mock_full_lifecycle(self):
+        pod="123e4567-e89b-12d3-a456-426614174000"
+        name=job.pod_name("123")
+        row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status="RUNNING",rental_tier="secure",price=.20,
+                 ssh_connect_cmd="ssh -p 40100 root@85.247.15.144",removal_scheduled_at=dt.datetime.now(dt.timezone.utc).isoformat())
+        template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
+        quote=test_job.SafetyTests().quote();quote['price_per_hour']=.20
+        replies=[[template],[],{"count":1,"nodes":[self.node]},quote,[],{"success":True,"pod_id":pod},row,{},row,{},[],{"pod_id":pod,"removed":True}]
+        env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/lumine2-fnaf','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/lumine2-fnaf/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
+        def fake_run(cmd,**kwargs):
+            if cmd[0]=='ssh-keygen':Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
+            elif 'mkdir -p' in cmd[-1]:
+                with tarfile.open(fileobj=io.BytesIO(kwargs['input']),mode='r:gz') as t:self.assertEqual(t.getnames(),list(job.PACKAGE_FILES))
+            elif 'tar -czf' in cmd[-1]:kwargs['stdout'].write(test_job.results_archive({'qwen-report.json':b'{}'}))
+            return type('Result',(),{'returncode':0})()
+        def fake_popen(cmd,**kwargs):
+            self.assertRegex(cmd[-1],r'run.sh cuda [0-9]+$');return test_job.FakeRun(0)
+        with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
+            with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=replies) as api,patch.object(job.subprocess,'run',side_effect=fake_run),patch.object(job.subprocess,'Popen',side_effect=fake_popen),patch.object(job,'validate_qwen_results') as validate,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'):
+                job.main();validate.assert_called_once_with(Path(d))
+                receipt=json.loads((Path(d)/'controller.json').read_text());self.assertEqual(receipt['state'],'finished');self.assertEqual(receipt['cleanup'],'verified_absent');self.assertEqual(receipt['target_minutes'],30)
+                rents=[c for c in api.call_args_list if c.args[0].endswith('/rent')];self.assertEqual(len(rents),1);self.assertEqual(rents[0].args[2]['expected_price_per_gpu_hour'],.19)
+                schedule=[c for c in api.call_args_list if c.args[0].endswith('/schedule-removal')];self.assertEqual(len(schedule),1)
+                self.assertAlmostEqual((job.utc(schedule[0].args[2]['removal_scheduled_at'])-job.utc(receipt['request_utc'])).total_seconds(),24*60)
+                self.assertTrue(any(c.args[:2]==(f'/pods/{pod}?expected_name={name}','DELETE') for c in api.call_args_list))
+
 
 if __name__=='__main__':unittest.main()
