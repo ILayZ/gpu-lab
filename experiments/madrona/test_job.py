@@ -77,9 +77,10 @@ class SafetyTests(unittest.TestCase):
         node=self.node()
         secure=node | {"id":OTHER_NODE,"tier":"secure","price_per_gpu_hour":.30,"spot_price_per_gpu_hour":.21,"spot_available_gpu_count":1}
         selected=job.validate_offer({"count":2,"nodes":[node,secure]})
-        self.assertEqual((selected["id"],selected["selected_price"],selected["rent_as_spot"],selected["selected_tier"]),(OTHER_NODE,.21,True,"spot"))
+        self.assertEqual((selected["id"],selected["selected_price"],selected["rent_as_spot"],selected["selected_tier"]),(NODE,.26,False,"spot"))
         secure["available_gpu_count"]=0
-        self.assertEqual(job.validate_offer({"count":1,"nodes":[secure]})["selected_price"],.21)
+        with self.assertRaises(RuntimeError):
+            job.validate_offer({"count":1,"nodes":[secure]})
         secure["available_gpu_count"]=1
         secure["spot_available_gpu_count"]=0
         self.assertEqual(job.validate_offer({"count":2,"nodes":[node,secure]})["id"],NODE)
@@ -128,7 +129,7 @@ class SafetyTests(unittest.TestCase):
         self.assertFalse(p["enable_jupyter"])
         self.assertFalse(p["reserved"])
         self.assertEqual(p["expected_price_per_gpu_hour"], .26)
-        self.assertTrue(p["rent_as_spot"])
+        self.assertFalse(p["rent_as_spot"])
 
     def test_unconfirmed_main_no_api(self):
         with patch.dict(os.environ, {"CONFIRM": "", "GITHUB_REF": "refs/heads/main"}, clear=True):
@@ -143,19 +144,18 @@ class SafetyTests(unittest.TestCase):
 
     def test_native_dryrun_intersection_and_bandwidth(self):
         node=self.node()
-        foreign=node | {"id":OTHER_NODE,"tier":"secure","price_per_gpu_hour":.40,
-                        "spot_price_per_gpu_hour":.25,"spot_available_gpu_count":1}
+        foreign=node | {"id":OTHER_NODE,"tier":"spot","price_per_gpu_hour":.25}
         unsupported="123e4567-e89b-12d3-a456-426614174111"
         wrong=node | {"id":unsupported,"gpu_memory_gb":48,"price_per_gpu_hour":.20}
         low=node | {"id":"123e4567-e89b-12d3-a456-426614174222","network_download_mbps":99}
         feed={"count":4,"nodes":[node,foreign,wrong,low]}
         self.assertEqual(len(job.candidate_offers(feed)),2)
-        with patch.object(job,"api",side_effect=[feed,self.quote(unsupported,.20,[{"id":NODE,"price_per_hour":.26}]),[],self.quote(OTHER_NODE,.25),[]]) as api:
+        with patch.object(job,"api",side_effect=[feed,self.quote(unsupported,.20,[{"id":NODE,"price_per_hour":.26},{"id":OTHER_NODE,"price_per_hour":.25}]),[]]) as api:
             selected=job.select_live_offer("fake","123",1,set(),"key")
             self.assertEqual(selected["id"],OTHER_NODE)
             self.assertEqual(selected["selected_price"],.25)
             posts=[c for c in api.call_args_list if c.args[1:2]==("POST",)]
-            self.assertEqual(len(posts),2)
+            self.assertEqual(len(posts),1)
             self.assertTrue(all(c.args[2].get("dry_run") is True for c in posts))
             self.assertTrue(all("idem" not in c.kwargs for c in posts))
             self.assertTrue(all(c.args[2]["user_public_key"] == "fake" and c.args[2]["gpu_type"] == "RTX 4090" for c in posts))
@@ -168,12 +168,13 @@ class SafetyTests(unittest.TestCase):
         self.assertEqual(job.dryrun_quotes(self.quote() | {"template_id": OTHER_NODE}),{NODE:.26})
 
     def test_native_minimal_payload_and_static_validation_classification(self):
-        payload = job.dryrun_payload("fake", "123", False)
+        payload = job.dryrun_payload("fake", "123")
         self.assertEqual(payload, {"dry_run":True,"pod_name":"madrona-bench-123",
             "user_public_key":"fake","gpu_type":"RTX 4090","gpu_count":1,
             "min_vram_gb":24,"min_ram_gb":24,"min_disk_gb":80,
-            "min_download_mbps":100,"max_price_per_gpu_hour":.30,"termination_hours":1})
-        self.assertEqual(job.dryrun_payload("fake","123",True),payload | {"rent_as_spot":True})
+            "min_download_mbps":100,"max_price_per_gpu_hour":.30,"termination_hours":1,
+            "enable_backups":False,"move_on_failed_start":False})
+        self.assertNotIn("rent_as_spot",payload)
         data={"detail":[{"loc":["__root__"],"type":"value_error",
             "msg":"Value error, template_id or dockerfile_content secret-test",
             "input":"secret-test","ctx":{"error":"secret-test"}}]}
@@ -213,7 +214,7 @@ class SafetyTests(unittest.TestCase):
         for fail in (False, True):
             with self.subTest(fail=fail),tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
                 first=job.LiumAPIError(422,"POST","validation_error",None,[{"loc":["body","gpu_type"],"type":"literal_error"}]) if fail else self.quote()
-                replies=[[template],[],feed,first]+([] if fail else [[],self.quote(),[]])+[[],[],[]]
+                replies=[[template],[],feed,first]+([] if fail else [[]])+[[],[],[]]
                 with patch.object(job,"RESULTS",Path(d)),patch.object(job,"api",side_effect=replies) as api,patch.object(job.subprocess,"run",side_effect=keygen),patch.object(job.time,"sleep"),patch.object(job.signal,"signal"):
                     if fail:
                         with self.assertRaises(job.LiumAPIError):
@@ -225,7 +226,7 @@ class SafetyTests(unittest.TestCase):
                     self.assertTrue(receipt["account_own_name_absent"])
                     self.assertFalse(receipt["paid_rental"])
                     posts=[c for c in api.call_args_list if c.args[1:2]==("POST",)]
-                    self.assertEqual(len(posts),1 if fail else 2)
+                    self.assertEqual(len(posts),1)
                     self.assertTrue(all(c.args[0]=="/executors/rent-by-spec" and c.args[2]["dry_run"] is True and "idem" not in c.kwargs for c in posts))
                     if fail:
                         self.assertEqual(receipt["validation"],[{"loc":["body","gpu_type"],"type":"literal_error"}])
@@ -243,7 +244,7 @@ class SafetyTests(unittest.TestCase):
                "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
         template = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch",
                         docker_image_tag=job.TAG)
-        calls = [[template], [], {"count":1,"nodes":[self.node()]}, self.quote(), [], self.quote(), [], rent_response]
+        calls = [[template], [], {"count":1,"nodes":[self.node()]}, self.quote(), [], rent_response]
         if schedule_response is not None:
             pod = "123e4567-e89b-12d3-a456-426614174000"
             row = dict(id=pod, pod_name="madrona-bench-123", executor_id=NODE, gpu_count="1", status="STARTING")
@@ -262,7 +263,7 @@ class SafetyTests(unittest.TestCase):
         pod = "123e4567-e89b-12d3-a456-426614174000"
         calls, receipt = self._lifecycle({"success": True, "pod_id": pod},
                                          RuntimeError("schedule failed"))
-        self.assertEqual(len(calls), 12)
+        self.assertEqual(len(calls), 10)
         self.assertEqual(calls[-3].args[:2], (f"/pods/{pod}?expected_name=madrona-bench-123", "DELETE"))
         self.assertIn("verified_absent", receipt)
         self.assertIn("billed_seconds", receipt)
@@ -279,8 +280,8 @@ class SafetyTests(unittest.TestCase):
                "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
         template = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch",
                         docker_image_tag=job.TAG)
-        foreign = self.node() | {"id":OTHER_NODE,"country_code":"AE","city":"Abu Dhabi","tier":"secure","price_per_gpu_hour":.40,"spot_price_per_gpu_hour":.25,"spot_available_gpu_count":1}
-        replies = [[template], [], {"count":2,"nodes":[self.node(),foreign]}, self.quote(), [], self.quote(OTHER_NODE,.25), [],
+        foreign = self.node() | {"id":OTHER_NODE,"country_code":"AE","city":"Abu Dhabi","tier":"spot","price_per_gpu_hour":.25}
+        replies = [[template], [], {"count":2,"nodes":[self.node(),foreign]}, self.quote(OTHER_NODE,.25), [],
                    {"success":True,"pod_id":pod}, {}, row, {}, [],
                    {"pod_id":pod,"removed":True}]
         def fake_run(cmd, **kwargs):
@@ -311,7 +312,7 @@ class SafetyTests(unittest.TestCase):
                 rents=[c for c in api.call_args_list if c.args[0].endswith("/rent")]
                 self.assertEqual(len(rents),1)
                 self.assertEqual(rents[0].args[0],f"/executors/{OTHER_NODE}/rent")
-                self.assertTrue(rents[0].args[2]["rent_as_spot"])
+                self.assertFalse(rents[0].args[2]["rent_as_spot"])
                 self.assertEqual(receipt["cleanup"],"verified_absent")
                 self.assertEqual(receipt["remote_exit_code"],1)
                 self.assertEqual(receipt["telemetry"]["status"],"complete")
@@ -363,9 +364,9 @@ class SafetyTests(unittest.TestCase):
 
     def test_ambiguous_rent_never_retried_or_deleted_by_name(self):
         calls, receipt = self._lifecycle(RuntimeError("lost response"))
-        self.assertEqual(len(calls), 14)
-        self.assertEqual(calls[7].args[:2], (f"/executors/{NODE}/rent", "POST"))
-        self.assertTrue(all(c.args==("/pods",) for c in calls[8:]))
+        self.assertEqual(len(calls), 12)
+        self.assertEqual(calls[5].args[:2], (f"/executors/{NODE}/rent", "POST"))
+        self.assertTrue(all(c.args==("/pods",) for c in calls[6:]))
         self.assertIn("unknown_check_dashboard_do_not_retry", receipt)
 
     def test_definite_rejection_advances_once_to_fresh_node_then_success(self):

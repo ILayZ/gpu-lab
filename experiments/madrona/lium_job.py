@@ -118,6 +118,9 @@ def validation_reason(message):
         ("jupyter_key_constraint", ("jupyter",)),
         ("termination_constraint", ("termination_hours",)),
         ("reservation_constraint", ("reserved",)),
+        ("spot_backup_constraint", ("spot", "backup")),
+        ("spot_migration_constraint", ("spot", "move")),
+        ("spot_migration_constraint", ("spot", "migration")),
         ("spot_constraint", ("spot",)),
         ("gpu_type_constraint", ("gpu_type",)),
         ("price_constraint", ("price",)),
@@ -259,8 +262,7 @@ def candidate_offers(feed):
         seen.add(node_id)
         if not (n.get("gpu_model") == "RTX 4090" and n.get("gpu_memory_gb") == 24
                 and n.get("available_now") is True
-                and (at_least(n.get("available_gpu_count"), 1) or
-                     (n.get("tier") == "secure" and at_least(n.get("spot_available_gpu_count"), 1)))
+                and at_least(n.get("available_gpu_count"), 1)
                 and type(n.get("min_rentable_gpu_count")) is int
                 and n["min_rentable_gpu_count"] == 1
                 and at_least(n.get("disk_free_gb"), 80)
@@ -272,23 +274,17 @@ def candidate_offers(feed):
             continue
         tier = n.get("tier")
         listed = n.get("price_per_gpu_hour")
-        spot = n.get("spot_price_per_gpu_hour")
-        # OpenAPI: Spot node rents at listed rate, Secure node can use its
-        # separately available Spot offer only when explicitly requested.
-        offers = []
-        if tier in ("secure", "spot") and at_least(n.get("available_gpu_count"), 1) and valid_price(listed):
-            offers.append((listed, tier == "spot", tier))
-        if tier == "secure" and valid_price(spot) and at_least(n.get("spot_available_gpu_count"), 1):
-            offers.append((spot, True, "spot"))
-        for price, rent_as_spot, rented_tier in offers:
-            candidates.append({**n, "id": node_id, "selected_price": price,
-                               "rent_as_spot": rent_as_spot, "selected_tier": rented_tier})
+        # OpenAPI: actual Spot nodes rent at their listed rate regardless
+        # of rent_as_spot. Defer the distinct Secure-as-Spot offer mode.
+        if tier in ("secure", "spot") and valid_price(listed):
+            candidates.append({**n, "id": node_id, "selected_price": listed,
+                               "rent_as_spot": False, "selected_tier": tier})
     return sorted(candidates, key=offer_order)
 
 
 def offer_order(n):
     reliability = n.get("reliability_score")
-    return (n["selected_price"], n["rent_as_spot"],
+    return (n["selected_price"], n["selected_tier"] != "secure",
             -(reliability if finite_number(reliability) else -1),
             not bool(n.get("city") and n.get("country_code")), -n["disk_free_gb"],
             n["id"])
@@ -301,18 +297,16 @@ def validate_offer(feed):
     return candidates[0]
 
 
-def dryrun_payload(pubkey, run_id, spot):
+def dryrun_payload(pubkey, run_id):
     # Explicit true, never use this endpoint to provision a paid rental.
-    payload = {"dry_run": True, "pod_name": pod_name(run_id), "user_public_key": pubkey,
-               "gpu_type": "RTX 4090", "gpu_count": 1,
-               "min_vram_gb": 24, "min_ram_gb": 24, "min_disk_gb": 80,
-               "min_download_mbps": 100, "max_price_per_gpu_hour": MAX_PRICE,
-               "termination_hours": 1}
-    # Follow the documented minimal native quote request. The recommended
-    # quote template is not the fixed template used by the named paid rent.
-    if spot:
-        payload["rent_as_spot"] = True
-    return payload
+    # Actual Spot nodes use their listed prices in the default rental mode.
+    # Backups and migration default to true in OpenAPI; disable both.
+    return {"dry_run": True, "pod_name": pod_name(run_id), "user_public_key": pubkey,
+            "gpu_type": "RTX 4090", "gpu_count": 1,
+            "min_vram_gb": 24, "min_ram_gb": 24, "min_disk_gb": 80,
+            "min_download_mbps": 100, "max_price_per_gpu_hour": MAX_PRICE,
+            "termination_hours": 1, "enable_backups": False,
+            "move_on_failed_start": False}
 
 
 def dryrun_quotes(response):
@@ -379,48 +373,41 @@ def select_live_offer(pubkey, run_id, attempt, excluded, key, receipt=None, rece
     candidates = candidate_offers(api("/public/v1/nodes"))
     if not candidates:
         raise RuntimeError("no qualifying catalogue offer; no rent")
-    confirmed = []
-    for spot in (False, True):
-        # Do not ask the provider for a mode absent in the catalogue.
-        matching = [n for n in candidates if n["id"] not in excluded
-                    and (n["tier"] == "spot" or n["rent_as_spot"] == spot)]
-        if not matching:
-            continue
-        try:
-            # Official SDK deliberately omits Idempotency-Key on a dry run.
-            payload = dryrun_payload(pubkey, run_id, spot)
-            if payload.get("dry_run") is not True:
-                raise RuntimeError("native quote must be a dry run")
-            response = api("/executors/rent-by-spec", "POST", payload, key)
-        except LiumAPIError as err:
-            if err.unexpected_response:
-                remember_unexpected_dry_run(receipt, receipt_path, err.unexpected_ids, from_response=True)
-                raise
-            if err.status >= 500 or err.status == 408:
-                remember_lost_dry_run(receipt, receipt_path)
-            print("Dry run response:", json.dumps(err.diagnostic()), flush=True)
-            if err.status == 409 and err.code == "no_executor_matches_spec":
-                print("Dry run: no provider match", flush=True)
-                refuse_dry_run_pod(key, pod_name(run_id), receipt, receipt_path)
-                continue
+    matching = [n for n in candidates if n["id"] not in excluded]
+    if not matching:
+        raise RuntimeError("no fresh eligible catalogue offer; no rent")
+    try:
+        # Official SDK deliberately omits Idempotency-Key on a dry run.
+        # Default mode also quotes actual Spot nodes at their listed price.
+        payload = dryrun_payload(pubkey, run_id)
+        if payload.get("dry_run") is not True:
+            raise RuntimeError("native quote must be a dry run")
+        response = api("/executors/rent-by-spec", "POST", payload, key)
+    except LiumAPIError as err:
+        if err.unexpected_response:
+            remember_unexpected_dry_run(receipt, receipt_path, err.unexpected_ids, from_response=True)
             raise
-        except (OSError, ValueError, RuntimeError):
+        if err.status >= 500 or err.status == 408:
             remember_lost_dry_run(receipt, receipt_path)
-            raise
-        if isinstance(response, dict) and response.get("pod_id") is not None:
-            remember_unexpected_dry_run(receipt, receipt_path, [response["pod_id"]], from_response=True)
-            raise RuntimeError("native dry-run returned a pod; do not rent")
-        try:
-            quotes = dryrun_quotes(response)
-        except RuntimeError:
-            # A malformed reply does not prove that this was a dry run.
-            remember_lost_dry_run(receipt, receipt_path)
-            raise
-        refuse_dry_run_pod(key, pod_name(run_id), receipt, receipt_path)
-        for n in matching:
-            if n["id"] in quotes:
-                confirmed.append({**n, "catalogue_price": n["selected_price"],
-                                  "selected_price": quotes[n["id"]]})
+        print("Dry run response:", json.dumps(err.diagnostic()), flush=True)
+        if err.status == 409 and err.code == "no_executor_matches_spec":
+            refuse_dry_run_pod(key, pod_name(run_id), receipt, receipt_path)
+        raise
+    except (OSError, ValueError, RuntimeError):
+        remember_lost_dry_run(receipt, receipt_path)
+        raise
+    if isinstance(response, dict) and response.get("pod_id") is not None:
+        remember_unexpected_dry_run(receipt, receipt_path, [response["pod_id"]], from_response=True)
+        raise RuntimeError("native dry-run returned a pod; do not rent")
+    try:
+        quotes = dryrun_quotes(response)
+    except RuntimeError:
+        # A malformed reply does not prove that this was a dry run.
+        remember_lost_dry_run(receipt, receipt_path)
+        raise
+    refuse_dry_run_pod(key, pod_name(run_id), receipt, receipt_path)
+    confirmed = [{**n, "catalogue_price": n["selected_price"],
+                  "selected_price": quotes[n["id"]]} for n in matching if n["id"] in quotes]
     if not confirmed:
         raise RuntimeError("no provider-confirmed exact 4090 offer; no rent")
     return min(confirmed, key=offer_order)
