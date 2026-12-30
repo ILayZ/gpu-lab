@@ -1361,10 +1361,10 @@ def configure_qwen():
     PACKAGE_FILES, RUN_MODE = ("run.sh", "bench.py", "pins.json", "tasks.json"), "cuda"
     HERE = HERE.parent / "qwen4"
     RESULTS, REMOTE = HERE / "results", "/tmp/qwen4-bench"
-    MAX_PRICE, MIN_RAM, MIN_DISK, MIN_DOWN = .20, 55, 100, 300
+    MAX_PRICE, MIN_RAM, MIN_DISK, MIN_DOWN = .30, 55, 100, 300
     TARGET_MINUTES, TARGET_TIER, MAX_RENT_ATTEMPTS = int(minutes), tier, 1
-    CONFIRM = f"rent Qwen4 RTX4090 {tier} {minutes}m target 1h max $0.20"
-    QUOTE_CONFIRM = f"quote only Qwen4 RTX4090 {tier} {minutes}m target max $0.20"
+    CONFIRM = f"rent Qwen4 RTX4090 {tier} {minutes}m target 1h max $0.30"
+    QUOTE_CONFIRM = f"quote only Qwen4 RTX4090 {tier} {minutes}m target max $0.30"
 
 
 def interrupted(*_):
