@@ -1,6 +1,7 @@
 """Strict ALoMa diagnostic receipt validator, stdlib-only."""
 import json
 import math
+import statistics
 from pathlib import Path
 import sys
 
@@ -42,6 +43,7 @@ def validate(data,device):
             if device=="cuda" and kind!="sift":assert finite(m[v],1)
             else:assert m[v] is None
         total=0
+        frobs=[]; rotations=[]
         for row in rows:
             n,visible,inn,ac=(row[k] for k in ("matches","visible_matches","inliers_3px","affine_count"))
             assert all(count(x) for x in (n,visible,inn,ac)) and n>=visible>=inn>=ac
@@ -49,17 +51,23 @@ def validate(data,device):
             a=row["accuracy_thresholds"]
             assert len(a)==4 and all(finite(x,0,1) for x in a) and a==sorted(a)
             assert abs(sum(a)/4-row["mAA_discrete"])<1e-9
+            assert abs(a[1]-(inn/n if n else 0))<1e-9
             if visible:
                 assert finite(row["visible_transfer_p50_px"]) and finite(row["visible_transfer_p95_px"],row["visible_transfer_p50_px"])
             else:assert row["visible_transfer_p50_px"] is None and row["visible_transfer_p95_px"] is None
             assert len(row["affine_frob_x100"])==ac and all(finite(x) for x in row["affine_frob_x100"])
             assert len(row["affine_rotation_deg"])==ac and all(finite(x,0,180) for x in row["affine_rotation_deg"])
             if kind=="loma":assert ac==0
+            frobs.extend(row["affine_frob_x100"]);rotations.extend(row["affine_rotation_deg"])
             total+=ac
+        for aggregate,field in (("mAA_discrete_macro","mAA_discrete"),("coverage_macro","coverage"),("inlier_coverage_macro","inlier_coverage")):
+            assert abs(m[aggregate]-statistics.mean(x[field] for x in rows))<1e-9
         assert m["affine_count"]==total
         if kind=="aloma":assert total>0
         if total:
             assert finite(m["median_affine_frob_x100"]) and finite(m["median_rotation_deg"],0,180)
+            assert abs(m["median_affine_frob_x100"]-statistics.median(frobs))<1e-8
+            assert abs(m["median_rotation_deg"]-statistics.median(rotations))<1e-8
         else:assert m["median_affine_frob_x100"] is None and m["median_rotation_deg"] is None
         if kind in ("aloma","loma"):assert sum(x["matches"] for x in rows)>0
     common=r["common_affine"]
@@ -69,6 +77,8 @@ def validate(data,device):
         assert count(n)
         for kind in ("aloma","sift"):
             block=row[kind]
+            native=next(x for x in r["methods"][kind]["pairs"] if x["pair"]==row["pair"])
+            assert n<=native["affine_count"]
             assert block["n"]==n and len(block["frob_x100"])==n and len(block["rotation_deg"])==n
             assert all(finite(x) for x in block["frob_x100"]) and all(finite(x,0,180) for x in block["rotation_deg"])
     assert sum(x["common_anchors"] for x in common)>0

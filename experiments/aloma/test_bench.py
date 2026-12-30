@@ -114,6 +114,18 @@ class Integration(unittest.TestCase):
         r["methods"]["aloma"]["end_to_end_ms"]["n"]=1
         with self.assertRaises(AssertionError):validate(json.dumps(r),"cuda")
 
+    def test_contradictory_finite_report(self):
+        from experiments.aloma.validate import validate
+        r=fixture_report()
+        r["methods"]["aloma"]["mAA_discrete_macro"]=.4
+        with self.assertRaises(AssertionError):validate(json.dumps(r),"cuda")
+        r=fixture_report()
+        r["methods"]["aloma"]["pairs"][0]["inliers_3px"]=0
+        with self.assertRaises(AssertionError):validate(json.dumps(r),"cuda")
+        r=fixture_report()
+        r["methods"]["aloma"]["median_affine_frob_x100"]=.5
+        with self.assertRaises(AssertionError):validate(json.dumps(r),"cuda")
+
     def test_second_workload_through_common_controller(self):
         from experiments.gpulab.model import Ledger
         from experiments.gpulab.lium import Lium
