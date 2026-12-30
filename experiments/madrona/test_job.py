@@ -792,7 +792,7 @@ class SafetyTests(unittest.TestCase):
             self.assertEqual(job.cleanup_after_dry_run("fake", name, {}), "verified_absent")
         self.assertEqual(pods, {})
 
-    def _paid_run(self, remote, copies):
+    def _paid_run(self, remote, copies, first_status=None):
         """main() on a stateful account; copies are archives, exit codes or errors."""
         pod, name = "123e4567-e89b-12d3-a456-426614174000", "madrona-bench-123"
         env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
@@ -803,8 +803,10 @@ class SafetyTests(unittest.TestCase):
                    rental_tier="spot", price=.26, ssh_connect_cmd="ssh -p 40100 root@85.247.15.144",
                    removal_scheduled_at=dt.datetime.now(dt.timezone.utc).isoformat())
         pods, events, copies = {}, [], list(copies)
+        status_reads = 0
 
         def api(path, method="GET", body=None, key=None, idem=None):
+            nonlocal status_reads
             if path == "/templates":
                 return [template]
             if path == "/public/v1/nodes":
@@ -822,7 +824,10 @@ class SafetyTests(unittest.TestCase):
                 return {}
             if path.endswith("/record"):
                 return {"pod_id": pod, "removed": True}
-            return {} if path.endswith("/schedule-removal") else row
+            if path.endswith("/schedule-removal"):
+                return {}
+            status_reads += 1
+            return row | first_status if status_reads == 1 and first_status is not None else row
 
         def run(cmd, **kwargs):
             if cmd[0] == "ssh-keygen":
@@ -915,6 +920,58 @@ class SafetyTests(unittest.TestCase):
             started = time.monotonic()
             self.assertEqual(job.run_remote(["sleep", "30"], log, .2, copies), 124)
             self.assertLess(time.monotonic() - started, 5)
+
+    def test_paid_entrypoint_waits_for_billed_count_and_rejects_wrong_node(self):
+        archive=results_archive({"gpu-1.json": b"data"})
+        error, events, files, receipt=self._paid_run(FakeRun(0), [archive],
+                                                      first_status={"status":"PENDING","gpu_count":""})
+        self.assertIsNone(error)
+        self.assertEqual(receipt["identity_check"]["result"],"identity_confirmed")
+        self.assertEqual(events,[("copy",45),"delete"])
+        error, events, files, receipt=self._paid_run(FakeRun(0), [],
+                                                      first_status={"executor_id":OTHER_NODE})
+        self.assertIsInstance(error,RuntimeError)
+        self.assertEqual(receipt["identity_check"]["result"],"executor_uuid_mismatch_or_missing")
+        self.assertEqual(receipt["identity_check"]["observed_executor_id"],OTHER_NODE)
+        self.assertEqual(events,["delete"])
+
+    def test_actual_pod_schema_identity_and_receipt(self):
+        pod="123e4567-e89b-12d3-a456-426614174000"
+        name="madrona-bench-123"
+        row={"id":pod.upper(),"executor_id":NODE.upper(),"executor":{"id":NODE,"gpu_count":"8"},
+             "gpu_count":" 01 ","rental_tier":"SPOT","pod_name":name,"status":"RUNNING"}
+        cases=(
+            (row,"identity_confirmed",True),
+            (row | {"executor_id":None},"identity_confirmed",True),
+            (row | {"executor":{"id":OTHER_NODE}},"executor_uuid_invalid_or_conflicting",False),
+            (row | {"executor_id":"private invalid"},"executor_uuid_invalid_or_conflicting",False),
+            (row | {"executor_id":OTHER_NODE,"executor":{"id":OTHER_NODE}},"executor_uuid_mismatch_or_missing",False),
+            (row | {"id":OTHER_NODE},"pod_uuid_mismatch",False),
+            (row | {"pod_name":"private name"},"pod_name_mismatch",False),
+            (row | {"rental_tier":"secure"},"rental_tier_mismatch",False),
+            (row | {"gpu_count":"", "status":"PENDING"},"gpu_count_pending",None),
+            (row | {"gpu_count":"", "status":"RUNNING"},"gpu_count_mismatch_or_invalid",False),
+            (row | {"gpu_count":"2", "status":"PENDING"},"gpu_count_mismatch_or_invalid",False),
+            (row | {"gpu_count":True},"gpu_count_mismatch_or_invalid",False),
+            (row | {"gpu_count":1.0},"gpu_count_mismatch_or_invalid",False),
+        )
+        for status,reason,ok in cases:
+            with self.subTest(reason=reason),tempfile.TemporaryDirectory() as d,patch.object(job,"RESULTS",Path(d)):
+                receipt={}
+                if ok is False:
+                    with self.assertRaisesRegex(RuntimeError,reason):
+                        job.validate_rented_identity(status,pod,NODE,name,"spot",receipt)
+                else:
+                    self.assertEqual(job.validate_rented_identity(status,pod,NODE,name,"spot",receipt),bool(ok))
+                saved=json.loads((Path(d)/"controller.json").read_text())["identity_check"]
+                self.assertEqual(saved["result"],reason)
+                self.assertNotIn("private",json.dumps(saved))
+        self.assertTrue(job.exactly_one_gpu("01"))
+        self.assertFalse(job.exactly_one_gpu("1.0"))
+        with patch.object(job,"api",return_value={"pod_id":pod,"removed":True,"executor_id":NODE.upper(),
+                                                 "gpu_count":1,"pod_name":name}):
+            record=job.billing_record("fake",pod)
+            self.assertEqual((record["executor_id"],record["gpu_count"],record["pod_name"]),(NODE,1,name))
 
     def test_lium_utc_variants(self):
         expected = dt.datetime(2026, 12, 30, 14, 24, 47, tzinfo=dt.timezone.utc)

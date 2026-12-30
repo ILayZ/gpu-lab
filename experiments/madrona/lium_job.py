@@ -587,8 +587,92 @@ def utc(value):
     return parsed.astimezone(dt.timezone.utc)
 
 
+def canonical_uuid(value):
+    """Only canonical UUIDs, never publish an invalid provider string."""
+    try:
+        return str(uuid.UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def billed_gpu_count(value):
+    # Lium PodDetailResponse.gpu_count is a string; the SDK parses int().
+    # Accept only an integer or decimal digits, never bool/float/host count.
+    if type(value) is int and 0 <= value <= 1024:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,4}", value.strip()):
+        return int(value.strip())
+    return None
+
+
 def exactly_one_gpu(value):
-    return type(value) is int and value == 1 or type(value) is str and value == "1"
+    return billed_gpu_count(value) == 1
+
+
+def observed_executor(row):
+    """OpenAPI includes top-level executor_id and nested executor.id.
+    SDK reads the latter. Reject malformed or contradictory supplied IDs.
+    """
+    top_raw = row.get("executor_id")
+    nested = row.get("executor")
+    nested_raw = nested.get("id") if isinstance(nested, dict) else None
+    top_id, nested_id = canonical_uuid(top_raw), canonical_uuid(nested_raw)
+    invalid = ((top_raw is not None and top_id is None)
+               or (nested is not None and not isinstance(nested, dict))
+               or (nested_raw is not None and nested_id is None))
+    conflict = top_id is not None and nested_id is not None and top_id != nested_id
+    return top_id, nested_id, invalid or conflict
+
+
+BOOT_STATES = {"PENDING", "STARTING", "PROVISIONING", "CREATING", "DEPLOYING"}
+SAFE_STATES = BOOT_STATES | {"RUNNING", "CREATION_FAILED", "DELETING", "DELETED", "TERMINATED",
+                            "STOPPED", "FAILED", "REBOOTING", "REBOOT_FAILED", "BROKEN"}
+
+
+def validate_rented_identity(status, pod, node, name, selected_tier, receipt):
+    """Record sanitized evidence before every guard rejection or boot wait."""
+    if not isinstance(status, dict):
+        receipt["identity_check"] = {"result": "invalid_response"}
+        save_receipt(receipt)
+        raise RuntimeError("wrong rented node: invalid_response")
+    top, nested, invalid = observed_executor(status)
+    state = status.get("status")
+    state = state if isinstance(state, str) and state in SAFE_STATES else None
+    tier_raw = status.get("rental_tier")
+    tier = tier_raw.lower().strip() if isinstance(tier_raw, str) else None
+    tier = tier if tier in ("secure", "spot", "flex") else None
+    count_raw = status.get("gpu_count")
+    count = billed_gpu_count(count_raw)
+    count_pending = count_raw is None or isinstance(count_raw, str) and not count_raw.strip()
+    observed_pod = canonical_uuid(status.get("id"))
+    reason = None
+    if observed_pod != canonical_uuid(pod):
+        reason = "pod_uuid_mismatch"
+    elif invalid:
+        reason = "executor_uuid_invalid_or_conflicting"
+    elif (top or nested) != canonical_uuid(node):
+        reason = "executor_uuid_mismatch_or_missing"
+    elif status.get("pod_name") != name:
+        reason = "pod_name_mismatch"
+    elif tier_raw not in (None, "") and tier != selected_tier:
+        reason = "rental_tier_mismatch"
+    elif count == 1:
+        reason = "identity_confirmed"
+    elif count_pending and state in BOOT_STATES:
+        reason = "gpu_count_pending"
+    else:
+        reason = "gpu_count_mismatch_or_invalid"
+    receipt["identity_check"] = {
+        "result": reason, "expected_pod_uuid": pod, "expected_node_uuid": node,
+        "observed_pod_uuid": observed_pod, "observed_executor_id": top,
+        "observed_nested_executor_id": nested, "observed_billed_gpu_count": count,
+        "gpu_count_pending": count_pending, "pod_name_matches": status.get("pod_name") == name,
+        "expected_tier": selected_tier, "observed_tier": tier, "observed_status": state,
+    }
+    save_receipt(receipt)
+    if reason not in ("identity_confirmed", "gpu_count_pending"):
+        raise RuntimeError(f"wrong rented node: {reason}")
+    return reason == "identity_confirmed"
 
 
 def list_pods(key):
@@ -611,7 +695,8 @@ def match_new_pod(rows, name, started, node):
     # Lium copies a selected source template per pod; source_template_id is
     # the authoritative source identity when reported (rent-by-spec schema).
     template_source = template.get("source_template_id") or template.get("id")
-    if (row.get("executor_id") != node or not exactly_one_gpu(row.get("gpu_count"))
+    top, nested, invalid = observed_executor(row)
+    if (invalid or (top or nested) != canonical_uuid(node) or not exactly_one_gpu(row.get("gpu_count"))
             or not row.get("created_at") or not started - dt.timedelta(seconds=30) <= utc(row["created_at"]) <= dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=30)
             or (template_source is not None and template_source != TEMPLATE)):
         raise RuntimeError("pod identity cannot be reconciled")
@@ -691,7 +776,12 @@ def billing_record(key, pod):
         record = api(f"/pods/{pod}/record", key=key)
         if record.get("pod_id") != pod or record.get("removed") is not True:
             return None
-        return {k: record.get(k) for k in ("pod_id", "removed", "removed_at", "billed_seconds", "total")}
+        result = {k: record.get(k) for k in ("pod_id", "removed", "removed_at", "billed_seconds", "total")}
+        result["executor_id"] = canonical_uuid(record.get("executor_id"))
+        result["gpu_count"] = billed_gpu_count(record.get("gpu_count"))
+        name = record.get("pod_name")
+        result["pod_name"] = name if isinstance(name, str) and re.fullmatch(r"madrona-bench-[0-9]+", name) else None
+        return result
     except Exception:
         return None
 
@@ -1033,12 +1123,11 @@ def main():
             save_receipt(receipt)
             # Confirm the paid asset, and do not move or automatically retry.
             while True:
-                if status.get("executor_id") != node or not exactly_one_gpu(status.get("gpu_count")) or status.get("pod_name") != name or str(status.get("rental_tier") or offer["selected_tier"]).lower() != offer["selected_tier"]:
-                    raise RuntimeError("wrong rented node")
+                identity_confirmed = validate_rented_identity(status, pod_id, node, name, offer["selected_tier"], receipt)
                 price = check_price(status, end_at)
                 if price is not None:
                     receipt["reported_hourly_price"] = price
-                if status.get("status") == "RUNNING":
+                if status.get("status") == "RUNNING" and identity_confirmed:
                     break
                 if status.get("status") in {"CREATION_FAILED", "DELETING", "DELETED", "TERMINATED"} or time.monotonic() > deadline - 35*60:
                     raise RuntimeError("boot failed or exceeded 15 minutes")
