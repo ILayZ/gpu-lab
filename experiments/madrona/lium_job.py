@@ -1,0 +1,417 @@
+"""One exact Grenoble rental, with provider-side TTL and unconditional cleanup.
+No secret is forwarded to the isolated benchmark host.
+"""
+import datetime as dt
+import io
+import ipaddress
+import json
+import math
+import statistics
+import os
+from pathlib import Path
+import re
+import resource
+import shlex
+import signal
+import subprocess
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import urllib.parse
+import uuid
+
+API = "https://lium.io/api"
+NODE = "b76fbf9d-d729-4b0f-8e51-6f09b33414d6"
+TEMPLATE = "337fa40e-c9fd-4743-9698-6973d88e0dfc"
+TAG = "2.12.0-py3.12-cuda12.6-devel-ubuntu24.04-dind-lium1"
+CONFIRM = "rent Grenoble 4090 1h"
+HERE = Path(__file__).resolve().parent
+RESULTS = HERE / "results"
+REMOTE = "/tmp/madrona-bench"
+MAX_ARTIFACT = 40 * 1024 * 1024
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def api(path, method="GET", body=None, key=None, idem=None):
+    if not path.startswith("/") or path.startswith("//"):
+        raise ValueError("relative API path required")
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    if key:
+        headers["X-API-Key"] = key
+    if idem:
+        headers["Idempotency-Key"] = idem
+    req = urllib.request.Request(API + path, method=method, headers=headers,
+                                 data=json.dumps(body).encode() if body is not None else None)
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as resp:
+            raw = resp.read(8 * 1024 * 1024 + 1)
+            if len(raw) > 8 * 1024 * 1024:
+                raise RuntimeError("API response too large")
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        # Never publish response bodies or credentials.
+        raise RuntimeError(f"Lium API HTTP {e.code} ({method})") from None
+
+
+def validate_offer(feed):
+    if not isinstance(feed, dict) or not isinstance(feed.get("nodes"), list):
+        raise RuntimeError("unexpected public inventory envelope")
+    rows = feed["nodes"]
+    if feed.get("count") != len(rows) or not all(isinstance(n, dict) for n in rows):
+        raise RuntimeError("unexpected public inventory")
+    found = [n for n in rows if n.get("id") == NODE]
+    if len(found) != 1:
+        raise RuntimeError("Grenoble unavailable")
+    n = found[0]
+    if not (n.get("country_code") == "FR" and n.get("city") == "Saint-Martin-le-Vinoux"
+            and n.get("gpu_model") == "RTX 4090" and n.get("gpu_memory_gb") == 24
+            and n.get("tier") == "spot" and n.get("available_now") is True
+            and n.get("available_gpu_count", 0) >= 1
+            and n.get("min_rentable_gpu_count") == 1
+            and 0 < n.get("price_per_gpu_hour", 99) <= .26
+            and n.get("disk_free_gb", 0) >= 80
+            and n.get("ram_gb", 0) >= 24 and float(n.get("cuda_driver") or 0) >= 12.6):
+        raise RuntimeError("specific offer no longer fits; no rental")
+    return n
+
+
+def validate_template(rows):
+    selected = [x for x in rows if x.get("id") == TEMPLATE]
+    if len(selected) != 1 or selected[0].get("docker_image") != "daturaai/pytorch" or selected[0].get("docker_image_tag") != TAG:
+        raise RuntimeError("template changed; no rental")
+
+
+def parse_ssh(command):
+    """Recognize only SSH, port, optional host-key alias, and root@IPv4."""
+    words = shlex.split(command)
+    if not words or words.pop(0) != "ssh":
+        raise ValueError("unexpected connection command")
+    port, host = None, None
+    while words:
+        w = words.pop(0)
+        if w == "-p" and words and port is None:
+            port = int(words.pop(0))
+        elif w == "-o" and words and re.fullmatch(r"HostKeyAlias=lium-[a-zA-Z0-9-]+", words[0]):
+            words.pop(0)
+        elif w.startswith("root@") and host is None:
+            host = str(ipaddress.IPv4Address(w[5:]))
+            if not ipaddress.ip_address(host).is_global:
+                raise ValueError("not a public endpoint")
+        else:
+            raise ValueError("unexpected SSH argument")
+    if host is None or port is None or not 1 <= port <= 65535:
+        raise ValueError("missing SSH host/port")
+    return host, port
+
+
+def safe_extract(raw, dest):
+    if len(raw) > MAX_ARTIFACT:
+        raise ValueError("compressed result too large")
+    size = 0
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as t:
+        for member in t:
+            path = Path(member.name)
+            if member.isdir() and path == Path("results"):
+                continue
+            if (not member.isfile() or path.parent != Path("results")
+                    or not re.fullmatch(r"[a-zA-Z0-9_.-]+", path.name)):
+                raise ValueError("unexpected result entry")
+            size += member.size
+            if size > MAX_ARTIFACT:
+                raise ValueError("results too large")
+            out = dest / path.name
+            if out.exists():
+                raise ValueError("duplicate result entry")
+            out.write_bytes(t.extractfile(member).read())
+
+
+def child_env():
+    return {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL") if k in os.environ}
+
+
+def pod_name(run_id):
+    return "madrona-bench-" + run_id
+
+
+def provision_payload(pubkey, run_id):
+    return {"pod_name": pod_name(run_id), "user_public_key": pubkey,
+            "template_id": TEMPLATE, "gpu_count": 1, "termination_hours": 1,
+            "enable_jupyter": False, "enable_backups": False,
+            "initial_port_count": 0, "move_on_failed_start": False,
+            "rent_as_spot": True, "skip_add_agent_ssh_key": True,
+            "expected_price_per_gpu_hour": .26, "reserved": False}
+
+
+
+def utc(value):
+    parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise ValueError("timezone missing")
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def exactly_one_gpu(value):
+    return type(value) is int and value == 1 or type(value) is str and value == "1"
+
+
+def list_pods(key):
+    rows = api("/pods", key=key)
+    if not isinstance(rows, list) or not all(isinstance(r, dict) and isinstance(r.get("id"),str) and isinstance(r.get("pod_name"),str) for r in rows):
+        raise RuntimeError("unexpected account pod list")
+    return rows
+
+
+def match_new_pod(rows, name, started):
+    # Unique name preflight, exact node, time and UUID. Never delete using a name alone.
+    matches = [r for r in rows if r.get("pod_name") == name]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise RuntimeError("ambiguous pod name")
+    row = matches[0]
+    assert row.get("pod_name") == name
+    template = row.get("template") or {}
+    if (row.get("executor_id") != NODE or not exactly_one_gpu(row.get("gpu_count"))
+            or not row.get("created_at") or not started - dt.timedelta(seconds=30) <= utc(row["created_at"]) <= dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=30)
+            or (template.get("id") is not None and template["id"] != TEMPLATE)):
+        raise RuntimeError("pod identity cannot be reconciled")
+    return str(uuid.UUID(row["id"]))
+
+
+def recover_pod(key, name, started):
+    # The only paid POST was sent once; read-after-error cannot create a second pod.
+    for _ in range(6):
+        try:
+            pod = match_new_pod(list_pods(key), name, started)
+            if pod:
+                return pod
+        except (RuntimeError, ValueError, KeyError):
+            pass
+        time.sleep(5)
+    return None
+
+
+def delete_and_verify(key, pod, name):
+    # Provider precondition prevents removal if the confirmed pod was renamed.
+    try:
+        api(f"/pods/{pod}?expected_name={urllib.parse.quote(name, safe='')}", "DELETE", key=key)
+    except Exception:
+        pass
+    for _ in range(6):
+        try:
+            rows = list_pods(key)
+            if not any(r.get("id") == pod or r.get("pod_name") == name for r in rows):
+                return "verified_absent"
+        except Exception:
+            pass
+        time.sleep(5)
+    return "not_confirmed_check_dashboard"
+
+
+def check_price(status, end_at):
+    price = status.get("price")
+    if price is None and status.get("status") != "RUNNING":
+        return None
+    if type(price) not in (int, float) or not 0 < price <= .27:
+        raise RuntimeError("unexpected billed hourly rate")
+    for value, when in (("pending_price", "price_change_effective_at"), ("intro_normal_price", "intro_ends_at")):
+        rate = status.get(value)
+        if rate is not None and (type(rate) not in (int, float) or not 0 < rate <= .27):
+            if not status.get(when) or utc(status[when]) <= end_at:
+                raise RuntimeError("price increase overlaps rental")
+    return price
+
+
+def billing_record(key, pod):
+    try:
+        record = api(f"/pods/{pod}/record", key=key)
+        if record.get("pod_id") != pod or record.get("removed") is not True:
+            return None
+        return {k: record.get(k) for k in ("pod_id", "removed", "removed_at", "billed_seconds", "total")}
+    except Exception:
+        return None
+
+
+def validate_report(path, backend, worlds, steps=400, repeats=3):
+    r = json.loads(path.read_text())
+    for k, expected in {
+        "backend": backend, "worlds": worlds, "steps_per_repeat": steps, "repeats": repeats,
+        "agents_per_world": 2, "warmup_steps": 20, "seed": 17, "world_seed": 5,
+        "auto_reset": True, "render": False,
+        "upstream": "21f674951c68888045c824b5b981e158975f9e90",
+        "engine": "b46e6ab782cfd06956c35cb2ae42351a3fb5f38c",
+    }.items():
+        if r.get(k) != expected:
+            raise RuntimeError(f"invalid report field: {k}")
+    secs = r.get("seconds")
+    values = r.get("world_steps_per_s")
+    if not isinstance(secs, list) or not isinstance(values, list) or len(secs) != repeats or len(values) != repeats:
+        raise RuntimeError("invalid repeat data")
+    for t, rate in zip(secs, values):
+        if not (math.isfinite(t) and t > 0 and math.isfinite(rate) and math.isclose(rate, worlds * steps / t, rel_tol=1e-8)):
+            raise RuntimeError("invalid rate")
+    if not math.isclose(r["median_world_steps_per_s"], statistics.median(values), rel_tol=1e-8):
+        raise RuntimeError("invalid median")
+    if backend == "gpu" and "RTX 4090" not in str(r.get("gpu_name")):
+        raise RuntimeError("unexpected GPU")
+
+
+def validate_matched_results(dest):
+    validate_report(dest / "gpu-smoke.json", "gpu", 1, 10, 1)
+    for n in (1, 64, 256):
+        for backend in ("cpu", "gpu"):
+            validate_report(dest / f"{backend}-{n}.json", backend, n)
+
+
+def limit_file():
+    resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_ARTIFACT + 1, MAX_ARTIFACT + 1))
+
+def save_receipt(receipt):
+    tmp = RESULTS / "controller.tmp"
+    tmp.write_text(json.dumps(receipt, indent=2) + "\n")
+    tmp.replace(RESULTS / "controller.json")
+
+
+def main():
+    if (os.getenv("CONFIRM") != CONFIRM or os.getenv("GITHUB_REPOSITORY") != "ILayZ/lumine2-fnaf"
+            or os.getenv("GITHUB_REF") != "refs/heads/main" or os.getenv("GITHUB_RUN_ATTEMPT") != "1"):
+        raise SystemExit("explicit first-attempt main-only GPU dispatch required")
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    if not re.fullmatch(r"[0-9]+", run_id):
+        raise SystemExit("invalid run ID")
+    key = os.environ.get("LIUM_API_KEY")
+    if not key:
+        raise SystemExit("protected Lium key unavailable")
+    RESULTS.mkdir(exist_ok=True)
+    data = api("/public/v1/nodes")
+    validate_offer(data)
+    validate_template(api("/templates", key=key))
+    name = pod_name(run_id)
+    if any(p.get("pod_name") == name for p in list_pods(key)):
+        raise RuntimeError("experiment name already exists; refusing new rent")
+    receipt = {"node": NODE, "template": TEMPLATE, "template_tag": TAG,
+               "quote_usd_per_hour": .26, "max_requested_hours": 1,
+               "state": "not_rented", "cleanup": "not_needed"}
+    save_receipt(receipt)
+    pod_id = None
+    started = None
+    with tempfile.TemporaryDirectory(prefix="madrona-ssh-") as workdir:
+        priv = Path(workdir) / "key"
+        known = Path(workdir) / "known_hosts"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "madrona-" + run_id, "-f", str(priv)],
+                       env=child_env(), check=True, timeout=15)
+        try:
+            # One request only; never retry an ambiguous paid mutation.
+            started = dt.datetime.now(dt.timezone.utc)
+            deadline = time.monotonic() + 50 * 60
+            end_at = started + dt.timedelta(minutes=54)
+            receipt.update(state="rent_requested", pod_name=name, request_utc=started.isoformat())
+            save_receipt(receipt)
+            resp = api(f"/executors/{NODE}/rent", "POST",
+                       provision_payload(priv.with_suffix(".pub").read_text().strip(), run_id),
+                       key, idem="madrona-" + run_id)
+            if resp.get("success") is not True:
+                raise RuntimeError("rental not confirmed; inspect account before retry")
+            pod_id = str(uuid.UUID(resp["pod_id"]))
+            receipt.update(pod_id=pod_id, state="rented", cleanup="ttl_only")
+            save_receipt(receipt)
+            # Absolute clock cap includes boot. If scheduling fails, finally deletes.
+            api(f"/pods/{pod_id}/schedule-removal", "POST",
+                {"removal_scheduled_at": end_at.isoformat()}, key)
+            status = api(f"/pods/{pod_id}", key=key)
+            scheduled = status.get("removal_scheduled_at")
+            if not scheduled or utc(scheduled) > end_at + dt.timedelta(seconds=5):
+                raise RuntimeError("absolute termination not confirmed")
+            receipt["scheduled_end_utc"] = scheduled
+            save_receipt(receipt)
+            # Confirm the paid asset, and do not move or automatically retry.
+            while True:
+                if status.get("executor_id") != NODE or not exactly_one_gpu(status.get("gpu_count")) or status.get("pod_name") != name or str(status.get("rental_tier") or "spot").lower() != "spot":
+                    raise RuntimeError("wrong rented node")
+                price = check_price(status, end_at)
+                if price is not None:
+                    receipt["reported_hourly_price"] = price
+                if status.get("status") == "RUNNING":
+                    break
+                if status.get("status") in {"CREATION_FAILED", "DELETING", "DELETED", "TERMINATED"} or time.monotonic() > deadline - 35*60:
+                    raise RuntimeError("boot failed or exceeded 15 minutes")
+                time.sleep(10)
+                status = api(f"/pods/{pod_id}", key=key)
+            host, port = parse_ssh(status["ssh_connect_cmd"])
+            ssh = ["ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+                   "-o", f"UserKnownHostsFile={known}", "-o", "GlobalKnownHostsFile=/dev/null",
+                   "-o", "ClearAllForwardings=yes", "-o", "IdentitiesOnly=yes",
+                   "-o", "ForwardAgent=no", "-o", "ConnectTimeout=10",
+                   "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=2",
+                   "-p", str(port), "-i", str(priv), f"root@{host}"]
+            for _ in range(12):
+                if subprocess.run(ssh + ["true"], env=child_env(), stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=20).returncode == 0:
+                    break
+                time.sleep(5)
+            else:
+                raise RuntimeError("SSH inaccessible")
+            package = io.BytesIO()
+            with tarfile.open(fileobj=package, mode="w:gz") as tar:
+                for name in ("run.sh", "bench.py"):
+                    tar.add(HERE / name, arcname=name)
+            subprocess.run(ssh + [f"mkdir -p {REMOTE} && tar -xzf - -C {REMOTE}"], input=package.getvalue(),
+                           env=child_env(), check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            receipt["state"] = "running"
+            save_receipt(receipt)
+            # No remote stdout in Actions commands. Collect only bounded results afterwards.
+            left = int(deadline - time.monotonic()) - 90
+            if left < 60:
+                raise RuntimeError("not enough time for benchmark")
+            with (RESULTS / "remote.log").open("wb") as log:
+                try:
+                    proc = subprocess.run(ssh + [f"timeout {left} bash {REMOTE}/run.sh gpu"],
+                                          env=child_env(), stdout=log, stderr=subprocess.STDOUT,
+                                          timeout=left+15, preexec_fn=limit_file)
+                    rc = proc.returncode
+                except subprocess.TimeoutExpired:
+                    rc = 124
+            receipt["remote_exit_code"] = rc
+            with tempfile.TemporaryFile() as transfer:
+                subprocess.run(ssh + [f"tar -czf - -C {REMOTE} results"], env=child_env(),
+                               stdout=transfer, stderr=subprocess.DEVNULL, timeout=45,
+                               check=True, preexec_fn=limit_file)
+                transfer.seek(0)
+                safe_extract(transfer.read(MAX_ARTIFACT+1), RESULTS)
+            receipt["state"] = "partial_or_failure"
+            if rc:
+                raise RuntimeError("benchmark incomplete; inspect artifacts")
+            validate_matched_results(RESULTS)
+            receipt["state"] = "finished"
+        finally:
+            # Reconcile a lost paid response using the preflight-unique name, exact
+            # node, UUID and creation window. Never repeat the rent.
+            if pod_id is None and started is not None:
+                pod_id = recover_pod(key, name, started)
+                if pod_id:
+                    receipt.update(pod_id=pod_id, recovered_after_ambiguous_rent=True)
+            if pod_id:
+                receipt["cleanup"] = delete_and_verify(key, pod_id, name)
+                receipt["billing_record"] = billing_record(key, pod_id)
+            elif receipt["state"] == "rent_requested":
+                receipt["cleanup"] = "unknown_check_dashboard_do_not_retry"
+            save_receipt(receipt)
+    if receipt["cleanup"] != "verified_absent":
+        raise SystemExit("Cleanup not confirmed; check Lium dashboard")
+    print("Benchmark finished; pod absent from account listing. See artifacts.")
+
+
+def interrupted(*_):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
+    main()

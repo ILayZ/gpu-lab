@@ -1,0 +1,167 @@
+import datetime as dt
+import io
+import json
+import os
+from pathlib import Path
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import bench
+import lium_job as job
+
+
+class SafetyTests(unittest.TestCase):
+    def node(self):
+        return dict(id=job.NODE, country_code="FR", city="Saint-Martin-le-Vinoux",
+                    gpu_model="RTX 4090", gpu_memory_gb=24, tier="spot",
+                    available_now=True, available_gpu_count=1, min_rentable_gpu_count=1,
+                    price_per_gpu_hour=.26, disk_free_gb=246, ram_gb=31, cuda_driver="13.2")
+
+    def test_exact_offer(self):
+        self.assertEqual(job.validate_offer({"count":1,"nodes":[self.node()]})["id"], job.NODE)
+        for k, v in (("id", "other"), ("country_code", "ES"), ("city", "Paris"),
+                     ("price_per_gpu_hour", .27), ("available_now", False),
+                     ("gpu_memory_gb", 48), ("min_rentable_gpu_count", 2),
+                     ("disk_free_gb", 10), ("tier", "secure")):
+            with self.subTest(k=k), self.assertRaises(RuntimeError):
+                job.validate_offer({"count":1,"nodes":[self.node() | {k: v}]})
+
+    def test_template(self):
+        row = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch", docker_image_tag=job.TAG)
+        job.validate_template([row])
+        with self.assertRaises(RuntimeError):
+            job.validate_template([row | {"docker_image_tag": "latest"}])
+
+    def test_ssh_arguments(self):
+        self.assertEqual(job.parse_ssh("ssh -o HostKeyAlias=lium-abc -p 40100 root@85.247.15.144"),
+                         ("85.247.15.144", 40100))
+        for bad in ("ssh -p 22 root@127.0.0.1", "ssh -p 22 root@8.8.8.8 -o ProxyCommand=evil",
+                    "sh -p 22 root@8.8.8.8", "ssh -p 22 root@8.8.8.8 echo bad",
+                    "ssh -p 65536 root@8.8.8.8", "ssh -p 22 user@8.8.8.8"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                job.parse_ssh(bad)
+
+    def test_payload_bounded(self):
+        p = job.provision_payload("ssh-ed25519 example", "123")
+        self.assertEqual(p["gpu_count"], 1)
+        self.assertEqual(p["termination_hours"], 1)
+        self.assertFalse(p["move_on_failed_start"])
+        self.assertFalse(p["enable_backups"])
+        self.assertFalse(p["enable_jupyter"])
+        self.assertFalse(p["reserved"])
+        self.assertEqual(p["expected_price_per_gpu_hour"], .26)
+
+    def test_unconfirmed_main_no_api(self):
+        with patch.dict(os.environ, {"CONFIRM": "", "GITHUB_REF": "refs/heads/main"}, clear=True):
+            with patch.object(job, "api") as api, self.assertRaises(SystemExit):
+                job.main()
+            api.assert_not_called()
+
+    def _lifecycle(self, rent_response, schedule_response=None):
+        env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
+               "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
+               "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
+        template = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch",
+                        docker_image_tag=job.TAG)
+        calls = [{"count":1,"nodes":[self.node()]}, [template], [], rent_response]
+        if schedule_response is not None:
+            calls += [schedule_response, {}, [], {"pod_id": "123e4567-e89b-12d3-a456-426614174000", "removed": True, "billed_seconds": 10, "total": .001}]
+        else:
+            calls += [[]] * 6
+        def fake_keygen(cmd, **kwargs):
+            Path(cmd[-1] + ".pub").write_text("ssh-ed25519 fake")
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, env, clear=True):
+            with patch.object(job, "RESULTS", Path(d)), patch.object(job, "api", side_effect=calls) as api, patch.object(job.subprocess, "run", side_effect=fake_keygen), patch.object(job.time,"sleep"):
+                with self.assertRaises(RuntimeError):
+                    job.main()
+                return api.call_args_list, (Path(d) / "controller.json").read_text()
+
+    def test_confirmed_rent_cleanup_if_schedule_fails(self):
+        pod = "123e4567-e89b-12d3-a456-426614174000"
+        calls, receipt = self._lifecycle({"success": True, "pod_id": pod},
+                                         RuntimeError("schedule failed"))
+        self.assertEqual(len(calls), 8)
+        self.assertEqual(calls[-3].args[:2], (f"/pods/{pod}?expected_name=madrona-bench-123", "DELETE"))
+        self.assertIn("verified_absent", receipt)
+        self.assertIn("billed_seconds", receipt)
+
+    def test_ambiguous_rent_never_retried_or_deleted_by_name(self):
+        calls, receipt = self._lifecycle(RuntimeError("lost response"))
+        self.assertEqual(len(calls), 10)
+        self.assertEqual(calls[3].args[:2], (f"/executors/{job.NODE}/rent", "POST"))
+        self.assertTrue(all(c.args==("/pods",) for c in calls[4:]))
+        self.assertIn("unknown_check_dashboard_do_not_retry", receipt)
+
+    def test_documented_pod_fields(self):
+        for v in ("1", 1):
+            self.assertTrue(job.exactly_one_gpu(v))
+        for v in (True, "2", 2, 1.0, None):
+            self.assertFalse(job.exactly_one_gpu(v))
+        now = dt.datetime.now(dt.timezone.utc)
+        self.assertIsNone(job.check_price({"status":"STARTING","price":None},now))
+        self.assertEqual(job.check_price({"status":"RUNNING","price":.26},now),.26)
+        for obj in ({"status":"RUNNING","price":None},{"price":.28},
+                    {"price":.26,"pending_price":.35,"price_change_effective_at":now.isoformat()}):
+            with self.assertRaises(RuntimeError):
+                job.check_price(obj,now)
+
+    def test_reconcile_only_exact_new_pod(self):
+        now=dt.datetime.now(dt.timezone.utc)
+        pod="123e4567-e89b-12d3-a456-426614174000"
+        row=dict(id=pod,pod_name="madrona-bench-123",gpu_count="1",executor_id=job.NODE,created_at=now.isoformat())
+        self.assertEqual(job.match_new_pod([row],"madrona-bench-123",now),pod)
+        self.assertIsNone(job.match_new_pod([row],"unrelated",now))
+        for rows in ([row,row],[row|{"executor_id":"wrong"}],[row|{"created_at":(now-dt.timedelta(days=1)).isoformat()}],[row|{"gpu_count":"2"}]):
+            with self.assertRaises(RuntimeError):
+                job.match_new_pod(rows,"madrona-bench-123",now)
+
+    def test_report_rejects_bad_rate_and_missing_backend(self):
+        r=dict(backend="gpu",worlds=1,steps_per_repeat=10,repeats=1,agents_per_world=2,
+               warmup_steps=20,seed=17,world_seed=5,auto_reset=True,render=False,
+               upstream=bench.UPSTREAM,engine=bench.ENGINE,seconds=[2.0],
+               world_steps_per_s=[5.0],median_world_steps_per_s=5.0,gpu_name="NVIDIA RTX 4090")
+        with tempfile.TemporaryDirectory() as d:
+            f=Path(d)/"gpu-smoke.json"
+            f.write_text(json.dumps(r))
+            job.validate_report(f,"gpu",1,10,1)
+            for changed in ({"backend":"cpu"},{"world_steps_per_s":[6]},{"gpu_name":"RTX 3090"}):
+                f.write_text(json.dumps(r|changed))
+                with self.assertRaises(RuntimeError):
+                    job.validate_report(f,"gpu",1,10,1)
+            f.write_text(json.dumps(r))
+            with self.assertRaises(FileNotFoundError):
+                job.validate_matched_results(Path(d))
+
+    def test_archive(self):
+        def make(name, symlink=False):
+            b = io.BytesIO()
+            with tarfile.open(fileobj=b, mode="w:gz") as t:
+                info = tarfile.TarInfo(name)
+                if symlink:
+                    info.type = tarfile.SYMTYPE
+                    info.linkname = "/etc/passwd"
+                    t.addfile(info)
+                else:
+                    info.size = 2
+                    t.addfile(info, io.BytesIO(b"{}"))
+            return b.getvalue()
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d)
+            job.safe_extract(make("results/gpu-1.json"), dest)
+            self.assertEqual((dest / "gpu-1.json").read_bytes(), b"{}")
+            for bad, sym in (("results/../escape", False), ("/root/file", False),
+                             ("results/link", True), ("results/gpu-1.json", False)):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    job.safe_extract(make(bad, sym), dest)
+
+    def test_rate(self):
+        self.assertEqual(bench.rate(64, 400, 2), 12800)
+        for invalid in (0, -1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                bench.rate(64, 400, invalid)
+
+
+if __name__ == "__main__":
+    unittest.main()
