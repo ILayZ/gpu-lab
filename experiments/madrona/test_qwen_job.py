@@ -13,7 +13,7 @@ import test_job
 
 class QwenSelection(unittest.TestCase):
     def setUp(self):
-        names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER')
+        names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER')
         restore=patch.multiple(job,**{n:getattr(job,n) for n in names});restore.start();self.addCleanup(restore.stop)
         with patch.dict(os.environ,{'QWEN_TIER':'secure','QWEN_MINUTES':'30'},clear=True):job.configure_qwen()
         self.node=test_job.SafetyTests().node()|{'tier':'secure','price_per_gpu_hour':.30,'ram_gb':55,'disk_free_gb':100,'network_download_mbps':300}
@@ -24,9 +24,9 @@ class QwenSelection(unittest.TestCase):
         self.assertTrue(all((job.HERE/p).is_file() for p in job.PACKAGE_FILES))
         def offers(node): return job.candidate_offers({'count':1,'nodes':[node]})
         offer=offers(self.node)[0]
-        for field,value in [('tier','spot'),('price_per_gpu_hour',.301),('ram_gb',54),('disk_free_gb',99),('network_download_mbps',None),('network_download_mbps',299)]:
+        for field,value in [('tier','spot'),('price_per_gpu_hour',.301),('ram_gb',54.7),('disk_free_gb',99),('network_download_mbps',None),('network_download_mbps',299)]:
             self.assertEqual(offers(self.node|{field:value}),[])
-        payload=job.dryrun_payload('pub','123');self.assertTrue(payload['dry_run']);self.assertEqual(payload['min_ram_gb'],55);self.assertEqual(payload['min_disk_gb'],100);self.assertEqual(payload['min_download_mbps'],300);self.assertEqual(payload['max_price_per_gpu_hour'],.30)
+        payload=job.dryrun_payload('pub','123');self.assertTrue(payload['dry_run']);self.assertEqual(payload['min_ram_gb'],54);self.assertEqual(job.MIN_RAM,55);self.assertEqual(job.MIN_ALLOC_RAM,54);self.assertEqual(payload['min_disk_gb'],100);self.assertEqual(payload['min_download_mbps'],300);self.assertEqual(payload['max_price_per_gpu_hour'],.30)
         paid=job.provision_payload('pub','123',offer);self.assertEqual(paid['expected_price_per_gpu_hour'],.29);self.assertEqual(paid['termination_hours'],1);self.assertFalse(paid['move_on_failed_start'])
         self.assertFalse(job.valid_price(.301))
 
