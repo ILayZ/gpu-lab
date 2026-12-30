@@ -26,7 +26,7 @@ class SafetyTests(unittest.TestCase):
         node = self.node()
         self.assertEqual(job.validate_offer({"count":1,"nodes":[node]})["id"], NODE)
         foreign = node | {"id":OTHER_NODE,"country_code":"US","city":"New York","price_per_gpu_hour":.20}
-        self.assertEqual(job.validate_offer({"count":1,"nodes":[node,foreign]})["id"],OTHER_NODE)
+        self.assertEqual(job.validate_offer({"count":2,"nodes":[node,foreign]})["id"],OTHER_NODE)
         for k, v in (("id", "invalid"), ("price_per_gpu_hour", .31), ("available_now", False),
                      ("gpu_memory_gb", 48), ("min_rentable_gpu_count", 2),
                      ("disk_free_gb", 79), ("ram_gb",23), ("cuda_driver","12.5"), ("tier","unknown"),
