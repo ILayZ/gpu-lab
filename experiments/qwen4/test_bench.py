@@ -25,14 +25,31 @@ class ContractSmoke(unittest.TestCase):
             row=bench.complete(task,0)
         self.assertTrue(row['pass']); self.assertEqual(row['output_tokens'],32)
 
+    def test_gpu_offload_needs_weights_on_the_device(self):
+        # Line shapes captured from real b13816 logs. The CPU-only build prints
+        # the "offloaded" line too, so it alone must never count.
+        layers='0.01 I load_tensors: offloaded 7/7 layers to GPU\n'
+        cpu='0.01 I load_tensors:   CPU_Mapped model buffer size =     4.94 MiB\n'
+        gpu='0.01 I load_tensors:        CUDA0 model buffer size =    12.56 MiB\n'
+        self.assertEqual(bench.gpu_offload(layers+cpu+gpu),(7,12.56))
+        self.assertEqual(bench.gpu_offload((layers+cpu+gpu).replace('CUDA0','Vulkan0'),'Vulkan0'),(7,12.56))
+        for text in ('',layers,layers+cpu,gpu,layers+gpu.replace('12.56','0.00'),
+                     layers.replace('7/7','0/7')+gpu,layers+gpu.replace('model buffer','KV buffer')):
+            with self.subTest(text=text),self.assertRaisesRegex(RuntimeError,'offload not confirmed'):
+                bench.gpu_offload(text)
+
+    def test_server_logs_placement(self):
+        args=bench.server_args('llama-server','m.gguf')
+        self.assertEqual(args[args.index('--log-verbosity')+1],'4')
+
     def test_report_and_mutations(self):
         rows=[]
         for repeat in range(2):
             for task in bench.TASKS:
                 rows.append(dict(id=task['id'],repeat=repeat,response=json.dumps(task['expected']),**{'pass':True},correct=len(task['expected']),total=len(task['expected']),ttft_s=.1,elapsed_s=1,prompt_tokens=100,cache_tokens=0,output_tokens=20,decode_tps=40,prompt_tps=300))
-        r={'model_revision':bench.PINS['model_revision'],'llama_commit':bench.PINS['llama_commit'],'tasks_sha256':bench.sha(bench.HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'download_s':120,'load_s':50,'probe_bytes_per_s':1e8,'offloaded_layers':10,'rows':rows,'passed':8}
+        r={'model_revision':bench.PINS['model_revision'],'llama_commit':bench.PINS['llama_commit'],'tasks_sha256':bench.sha(bench.HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'download_s':120,'load_s':50,'probe_bytes_per_s':1e8,'offloaded_layers':10,'gpu_model_mib':20000.0,'rows':rows,'passed':8}
         bench.validate_report(json.dumps(r).encode())
-        for field,value in [('device','cpu'),('offloaded_layers',0),('passed',7),('download_s',0)]:
+        for field,value in [('device','cpu'),('offloaded_layers',0),('gpu_model_mib',0.0),('gpu_model_mib',None),('passed',7),('download_s',0)]:
             with self.assertRaises(RuntimeError): bench.validate_report(json.dumps(r|{field:value}).encode())
         r['rows'][0]['correct']=0
         with self.assertRaises(RuntimeError): bench.validate_report(json.dumps(r).encode())

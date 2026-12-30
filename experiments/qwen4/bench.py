@@ -128,6 +128,57 @@ def gpu_samples(stop):
 SERVER_PID=None
 
 
+def server_args(exe, model):
+    # The default verbosity (3) hides the placement lines gpu_offload() needs.
+    return [str(exe),'-m',str(model),'--host','127.0.0.1','--port','18080','--log-verbosity','4','--ctx-size','4096','--parallel','1','--n-gpu-layers','auto','--fit','on','--lazy-mode','auto','--spec-type','none','--reasoning','off','--chat-template-kwargs','{"enable_thinking":false,"reasoning_effort":"off"}']
+
+
+def gpu_offload(text, device='CUDA0'):
+    # "offloaded N/N layers to GPU" also appears in a build without any GPU,
+    # so weights actually held by the device are required as well.
+    layers=re.findall(r'offloaded\s+(\d+)(?:/\d+)?\s+layers\s+to GPU',text,re.I)
+    sizes=re.findall(rf'\b{device}\w*\s+model buffer size\s*=\s*([0-9.]+) MiB',text)
+    mib=sum(map(float,sizes))
+    require(layers and int(layers[-1])>0 and mib>0,'llama GPU offload not confirmed')
+    return int(layers[-1]),mib
+
+
+def wait_ready(proc, end):
+    while time.monotonic()<end:
+        require(proc.poll() is None,'llama exited during load')
+        try:
+            with call('/health',timeout=2) as resp:
+                if read_json(resp).get('status')=='ok': return
+        except (OSError,ValueError): pass
+        time.sleep(2)
+    raise RuntimeError('llama model did not become ready')
+
+
+def server_rehearsal():
+    """Free CPU run of the real pinned server with a toy model; no quality claim."""
+    exe,env,_=install_binary('cpu')
+    tiny=PINS['rehearsal']; model=WORK/'rehearsal.gguf'
+    fetch(tiny['url'],model,tiny['sha256'],120,tiny['bytes'])
+    # The toy model was trained with 128 tokens; the real prompts need more.
+    args=server_args(exe,model)+['--override-kv','llama.context_length=int:4096']
+    path=WORK/'rehearsal.log'
+    with path.open('wb') as log:
+        proc=subprocess.Popen(args,stdout=log,stderr=subprocess.STDOUT,env=env)
+        try:
+            wait_ready(proc,time.monotonic()+90)
+            rows=[complete(task,0) for task in TASKS]
+        finally:
+            proc.terminate()
+            try: proc.wait(timeout=10)
+            except subprocess.TimeoutExpired: proc.kill();proc.wait()
+    text=path.read_text(errors='replace')
+    require(re.search(r'offloaded\s+\d+/\d+\s+layers\s+to GPU',text) and re.search(r'CPU\w*\s+model buffer size\s*=',text),'placement lines missing from server log')
+    try: gpu_offload(text)
+    except RuntimeError: pass
+    else: raise RuntimeError('CPU server was accepted as GPU')
+    print(f'rehearsal: {len(rows)} streamed answers, placement logged, CPU rejected as GPU')
+
+
 def call(path, body=None, timeout=30):
     req=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={'Content-Type':'application/json'})
     # No proxy for localhost inference.
@@ -185,6 +236,7 @@ def validate_report(raw):
     require(type(r['passed']) is int and r['passed']==sum(row['pass'] for row in rows),'aggregate mismatch')
     for k in ('download_s','load_s','probe_bytes_per_s'):
         require(type(r[k]) in (int,float) and math.isfinite(r[k]) and r[k]>0,'invalid startup timing')
+    require(type(r['gpu_model_mib']) is float and math.isfinite(r['gpu_model_mib']) and r['gpu_model_mib']>0,'no model weights on GPU')
     require(type(r['offloaded_layers']) is int and r['offloaded_layers']>0,'GPU offload unverified')
     return r
 
@@ -226,31 +278,22 @@ def run(seconds):
         transfer['files'][name]={'bytes':size,'sha256':digest,'seconds':elapsed}; atomic_json(RESULTS/'transfer.json',transfer)
     download_s=time.monotonic()-dl
     require(deadline-time.monotonic()>=300,'not enough time for load and inference')
-    args=[str(exe),'-m',str(WORK/next(iter(PINS['weights']))),'--host','127.0.0.1','--port','18080','--ctx-size','4096','--parallel','1','--n-gpu-layers','auto','--fit','on','--lazy-mode','auto','--spec-type','none','--reasoning','off','--chat-template-kwargs','{"enable_thinking":false,"reasoning_effort":"off"}']
+    args=server_args(exe,WORK/next(iter(PINS['weights'])))
     load=time.monotonic(); stop=threading.Event()
     thread=threading.Thread(target=gpu_samples,args=(stop,),daemon=True); thread.start()
     with (RESULTS/'server.log').open('wb') as log:
         proc=subprocess.Popen(args,stdout=log,stderr=subprocess.STDOUT,env=env); SERVER_PID=proc.pid
         try:
-            load_end=min(load+180,deadline-120)
-            while time.monotonic()<load_end:
-                require(proc.poll() is None,'llama exited during load')
-                try:
-                    with call('/health',timeout=2) as resp:
-                        if read_json(resp).get('status')=='ok': break
-                except (OSError,ValueError): pass
-                time.sleep(2)
-            else: raise RuntimeError('llama model did not become ready')
+            wait_ready(proc,min(load+180,deadline-120))
             load_s=time.monotonic()-load
-            text=(RESULTS/'server.log').read_text(errors='replace')
-            matches=re.findall(r'offloaded\s+(\d+)(?:/\d+)?\s+layers\s+to GPU',text,re.I)
-            require(matches and int(matches[-1])>0,'llama GPU offload not confirmed')
+            layers,gpu_mib=gpu_offload((RESULTS/'server.log').read_text(errors='replace'))
             rows=[]
             for repeat in range(2):
                 for task in TASKS:
                     require(deadline-time.monotonic()>100,'benchmark deadline reached')
                     rows.append(complete(task,repeat))
-            report={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'download_s':download_s,'load_s':load_s,'probe_bytes_per_s':rate,'offloaded_layers':int(matches[-1]),'rows':rows,'passed':sum(x['pass'] for x in rows)}
+                    print(json.dumps(rows[-1]),flush=True)  # kept in remote.log if a later answer fails
+            report={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'download_s':download_s,'load_s':load_s,'probe_bytes_per_s':rate,'offloaded_layers':layers,'gpu_model_mib':gpu_mib,'rows':rows,'passed':sum(x['pass'] for x in rows)}
             validate_report(json.dumps(report).encode()); atomic_json(RESULTS/'qwen-report.json',report)
         finally:
             proc.terminate()
@@ -261,7 +304,7 @@ def run(seconds):
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(); group=parser.add_mutually_exclusive_group(required=True)
-    group.add_argument('--run',type=int);group.add_argument('--cpu-preflight',action='store_true');group.add_argument('--cuda-runtime-preflight',action='store_true')
+    group.add_argument('--run',type=int);group.add_argument('--cpu-preflight',action='store_true');group.add_argument('--cuda-runtime-preflight',action='store_true');group.add_argument('--server-rehearsal',action='store_true')
     args=parser.parse_args()
     if args.cpu_preflight:
         exe,env,version=install_binary('cpu'); print(version)
@@ -270,6 +313,7 @@ if __name__=='__main__':
         with tarfile.open(WORK/cuda,'r:gz') as archive:
             require(any(Path(m.name).name=='llama-server' for m in archive.getmembers()),'missing CUDA server binary')
         first=next(iter(PINS['weights']));size,digest=PINS['weights'][first];fetch(hf_url(first),WORK/first,digest,120,size)
+    elif args.server_rehearsal: server_rehearsal()
     elif args.cuda_runtime_preflight:
         exe,env,version=install_binary('cuda');print(version)
         backends=list((WORK/'cuda').rglob('libggml-cuda.so'))
