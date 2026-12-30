@@ -29,6 +29,7 @@ import uuid
 API = "https://lium.io/api"
 MAX_PRICE = .30
 MIN_RAM = 24
+MIN_ALLOC_RAM = 24  # provider's allocatable RAM floor; distinct from public headline RAM
 MIN_DISK = 80
 MIN_DOWN = 100
 TARGET_MINUTES = 60
@@ -320,7 +321,7 @@ def dryrun_payload(pubkey, run_id):
     # Backups and migration default to true in OpenAPI; disable both.
     return {"dry_run": True, "pod_name": pod_name(run_id), "user_public_key": pubkey,
             "gpu_type": "RTX 4090", "gpu_count": 1,
-            "min_vram_gb": 24, "min_ram_gb": MIN_RAM, "min_disk_gb": MIN_DISK,
+            "min_vram_gb": 24, "min_ram_gb": MIN_ALLOC_RAM, "min_disk_gb": MIN_DISK,
             "min_download_mbps": MIN_DOWN, "max_price_per_gpu_hour": MAX_PRICE,
             "termination_hours": 1, "enable_backups": False,
             "move_on_failed_start": False}
@@ -1351,7 +1352,7 @@ def validate_qwen_results(dest):
 
 def configure_qwen():
     global WORKLOAD, POD_PREFIX, PACKAGE_FILES, RUN_MODE, HERE, RESULTS, REMOTE, CONFIRM, QUOTE_CONFIRM, MAX_RENT_ATTEMPTS
-    global MAX_PRICE, MIN_RAM, MIN_DISK, MIN_DOWN, TARGET_MINUTES, TARGET_TIER
+    global MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN, TARGET_MINUTES, TARGET_TIER
     if WORKLOAD != "madrona":
         raise RuntimeError("workload already configured")
     tier, minutes = os.getenv("QWEN_TIER"), os.getenv("QWEN_MINUTES")
@@ -1361,7 +1362,7 @@ def configure_qwen():
     PACKAGE_FILES, RUN_MODE = ("run.sh", "bench.py", "pins.json", "tasks.json"), "cuda"
     HERE = HERE.parent / "qwen4"
     RESULTS, REMOTE = HERE / "results", "/tmp/qwen4-bench"
-    MAX_PRICE, MIN_RAM, MIN_DISK, MIN_DOWN = .30, 55, 100, 300
+    MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN = .30, 55, 54, 100, 300
     TARGET_MINUTES, TARGET_TIER, MAX_RENT_ATTEMPTS = int(minutes), tier, 1
     CONFIRM = f"rent Qwen4 RTX4090 {tier} {minutes}m target 1h max $0.30"
     QUOTE_CONFIRM = f"quote only Qwen4 RTX4090 {tier} {minutes}m target max $0.30"
