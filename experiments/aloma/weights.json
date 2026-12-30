@@ -1,0 +1,10 @@
+{
+  "loma_B.pt": {
+    "url": "https://github.com/davnords/storage/releases/download/loma/loma_B.pt",
+    "sha256": "3a38824391e22b33bb3e10377c7736243fd8a2fbf1561446e7e133e497c35758"
+  },
+  "affine_loma_B.pth": {
+    "url": "https://github.com/davnords/storage/releases/download/affcorresps/affine_loma_B.pth",
+    "sha256": "ebdc34a2eaeb9514d254b25e491724411d9afb1fb9f5a22e2e2bac7cef97a2c2"
+  }
+}

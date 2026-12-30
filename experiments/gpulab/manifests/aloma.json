@@ -1,0 +1,28 @@
+{
+  "name": "aloma-diagnostic",
+  "template_id": "cbc0ffdc-aa35-441a-abaa-170a87c51a64",
+  "image": "daturaai/pytorch",
+  "tag": "2.11.0-py3.12-cuda12.8-devel-ubuntu24.04-dind-lium1",
+  "digest": "sha256:a9df49132bd7bc9b39a4df4a77c3f33f02deac626927f3ffd7a92de186523e3a",
+  "gpu": "RTX 4090",
+  "vram_gb": 24,
+  "ram_gb": 24,
+  "disk_gb": 80,
+  "cuda_min": "12.8",
+  "max_hourly_micros": 300000,
+  "minutes": 60,
+  "entrypoint": "run.sh",
+  "args": [
+    "cuda"
+  ],
+  "files": [
+    "run.sh",
+    "bench.py",
+    "weights.json",
+    "requirements.txt",
+    "validate.py"
+  ],
+  "reports": [
+    "aloma-report.json"
+  ]
+}
