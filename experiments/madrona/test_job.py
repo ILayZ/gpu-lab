@@ -161,6 +161,10 @@ class SafetyTests(unittest.TestCase):
                 self.assertEqual(receipt["pod_name"],name)
                 self.assertEqual(receipt["node"],OTHER_NODE)
                 self.assertEqual(receipt["quote_usd_per_hour"],.25)
+                self.assertEqual(receipt["selected_model"],"RTX 4090")
+                self.assertEqual(receipt["selected_gpu_memory_gb"],24)
+                self.assertEqual(receipt["selected_country"],"AE")
+                self.assertEqual(receipt["selected_city"],"Abu Dhabi")
                 rents=[c for c in api.call_args_list if c.args[0].endswith("/rent")]
                 self.assertEqual(len(rents),1)
                 self.assertEqual(rents[0].args[0],f"/executors/{OTHER_NODE}/rent")

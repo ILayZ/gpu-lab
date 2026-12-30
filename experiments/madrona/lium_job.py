@@ -418,8 +418,12 @@ def main():
         raise RuntimeError("experiment name already exists; refusing new rent")
     receipt = {"node": node, "template": TEMPLATE, "template_tag": TAG,
                "quote_usd_per_hour": offer["selected_price"], "price_cap_usd_per_hour": MAX_PRICE,
-               "selected_tier": offer["selected_tier"], "selected_city": offer.get("city"),
-               "selected_country": offer.get("country_code"), "max_requested_hours": 1,
+               "selected_tier": offer["selected_tier"], "selected_model": offer["gpu_model"],
+               "selected_gpu_memory_gb": offer["gpu_memory_gb"], "selected_gpu_count": 1,
+               "selected_city": offer.get("city"), "selected_region": offer.get("region_name") or offer.get("region"),
+               "selected_country": offer.get("country_code"), "selected_ram_gb": offer["ram_gb"],
+               "selected_disk_free_gb": offer["disk_free_gb"], "selected_cuda_driver": offer["cuda_driver"],
+               "max_requested_hours": 1,
                "state": "not_rented", "cleanup": "not_needed"}
     save_receipt(receipt)
     pod_id = None
