@@ -151,8 +151,11 @@ def provision_payload(pubkey, run_id):
 
 def utc(value):
     parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    # Lium schedule-removal documents UTC timestamps. Its actual GET
+    # returned the same field without a UTC offset (run 52760232316).
+    # Attach UTC explicitly; never use the runner's local timezone.
     if parsed.tzinfo is None:
-        raise ValueError("timezone missing")
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
     return parsed.astimezone(dt.timezone.utc)
 
 
@@ -191,7 +194,7 @@ def recover_pod(key, name, started):
             pod = match_new_pod(list_pods(key), name, started)
             if pod:
                 return pod
-        except (RuntimeError, ValueError, KeyError):
+        except (RuntimeError, ValueError, KeyError, OSError):
             pass
         time.sleep(5)
     return None
@@ -328,7 +331,7 @@ def main():
             scheduled = status.get("removal_scheduled_at")
             if not scheduled or utc(scheduled) > end_at + dt.timedelta(seconds=5):
                 raise RuntimeError("absolute termination not confirmed")
-            receipt["scheduled_end_utc"] = scheduled
+            receipt["scheduled_end_utc"] = utc(scheduled).isoformat()
             save_receipt(receipt)
             # Confirm the paid asset, and do not move or automatically retry.
             while True:

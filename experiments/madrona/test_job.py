@@ -94,6 +94,21 @@ class SafetyTests(unittest.TestCase):
         self.assertTrue(all(c.args==("/pods",) for c in calls[4:]))
         self.assertIn("unknown_check_dashboard_do_not_retry", receipt)
 
+    def test_lium_utc_variants(self):
+        expected = dt.datetime(2026, 12, 30, 14, 24, 47, tzinfo=dt.timezone.utc)
+        self.assertEqual(job.utc("2026-12-30T14:24:47"), expected)
+        self.assertEqual(job.utc("2026-12-30T14:24:47Z"), expected)
+        self.assertEqual(job.utc("2026-12-30T15:24:47+01:00"), expected)
+        with self.assertRaises(ValueError):
+            job.utc("invalid")
+
+    def test_recover_transient_transport_failure(self):
+        now=dt.datetime.now(dt.timezone.utc)
+        pod="123e4567-e89b-12d3-a456-426614174000"
+        row=dict(id=pod,pod_name="madrona-bench-123",gpu_count="1",executor_id=job.NODE,created_at=now.replace(tzinfo=None).isoformat())
+        with patch.object(job,"list_pods",side_effect=[TimeoutError(), [row]]), patch.object(job.time,"sleep"):
+            self.assertEqual(job.recover_pod("fake","madrona-bench-123",now),pod)
+
     def test_documented_pod_fields(self):
         for v in ("1", 1):
             self.assertTrue(job.exactly_one_gpu(v))
