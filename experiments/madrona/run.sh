@@ -18,7 +18,7 @@ fi
 if [[ "$(id -u)" == 0 ]]; then SUDO=(); else SUDO=(sudo); fi
 "${SUDO[@]}" apt-get update -qq
 "${SUDO[@]}" apt-get install -y --no-install-recommends git build-essential ninja-build python3-dev libvulkan-dev > results/apt.log 2>&1
-python -m pip install --no-deps cmake==3.31.6 > results/cmake-install.log 2>&1
+python -m pip install cmake==3.31.6 tomli==2.2.1 pyproject-metadata==0.9.1 packaging==24.2 scikit-build-core==0.11.6 > results/cmake-install.log 2>&1
 PIN=21f674951c68888045c824b5b981e158975f9e90
 ENGINE=b46e6ab782cfd06956c35cb2ae42351a3fb5f38c
 git init -q upstream
@@ -46,8 +46,10 @@ fi
 for n in 1 64 256; do
     timeout 120 python bench.py --backend cpu --worlds "$n" --output "results/cpu-$n.json" > "results/cpu-$n.log" 2>&1 || { echo "CPU $n failed" >> results/failures.txt; }
 done
-# Mandatory CUDA smoke, never fall back to CPU.
-timeout 150 python bench.py --backend gpu --worlds 1 --steps 10 --repeats 1 --output results/gpu-smoke.json > results/gpu-smoke.log 2>&1
+# Mandatory CUDA smoke, never fall back to CPU. Reuse kernels only within this exact build.
+export MADRONA_MWGPU_KERNEL_CACHE="$HERE/mw-kernel-cache"
+export MADRONA_BVH_KERNEL_CACHE="$HERE/bvh-kernel-cache"
+timeout 300 python bench.py --backend gpu --worlds 1 --steps 10 --repeats 1 --output results/gpu-smoke.json > results/gpu-smoke.log 2>&1
 for n in 1 64 256 1024 4096 8192; do
     if ! timeout 120 python bench.py --backend gpu --worlds "$n" --output "results/gpu-$n.json" > "results/gpu-$n.log" 2>&1; then
         echo "GPU $n failed; stop increasing batch" >> results/failures.txt
@@ -56,8 +58,10 @@ for n in 1 64 256 1024 4096 8192; do
 done
 # Optional renderer. Fixed 64x64 from this pinned binding; no claim about full-res.
 if [[ -f results/gpu-256.json ]]; then
+    export MADRONA_MWGPU_KERNEL_CACHE="$HERE/render-mw-kernel-cache"
+    export MADRONA_BVH_KERNEL_CACHE="$HERE/render-bvh-kernel-cache"
     for n in 64 256 1024; do
-        if ! timeout 100 python bench.py --backend gpu --render --worlds "$n" --output "results/render-$n.json" > "results/render-$n.log" 2>&1; then
+        if ! timeout 240 python bench.py --backend gpu --render --worlds "$n" --output "results/render-$n.json" > "results/render-$n.log" 2>&1; then
             echo "Render $n failed; stop increasing batch" >> results/failures.txt
             break
         fi

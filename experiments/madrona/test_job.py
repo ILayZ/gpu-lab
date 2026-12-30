@@ -57,6 +57,37 @@ class SafetyTests(unittest.TestCase):
                 job.main()
             api.assert_not_called()
 
+    def _lifecycle(self, rent_response, schedule_response=None):
+        env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
+               "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
+               "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
+        template = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch",
+                        docker_image_tag=job.TAG)
+        calls = [[self.node()], [template], rent_response]
+        if schedule_response is not None:
+            calls += [schedule_response, {}]
+        def fake_keygen(cmd, **kwargs):
+            Path(cmd[-1] + ".pub").write_text("ssh-ed25519 fake")
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, env, clear=True):
+            with patch.object(job, "RESULTS", Path(d)), patch.object(job, "api", side_effect=calls) as api, patch.object(job.subprocess, "run", side_effect=fake_keygen):
+                with self.assertRaises(RuntimeError):
+                    job.main()
+                return api.call_args_list, (Path(d) / "controller.json").read_text()
+
+    def test_confirmed_rent_cleanup_if_schedule_fails(self):
+        pod = "123e4567-e89b-12d3-a456-426614174000"
+        calls, receipt = self._lifecycle({"success": True, "pod_id": pod},
+                                         RuntimeError("schedule failed"))
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(calls[-1].args[:2], (f"/pods/{pod}", "DELETE"))
+        self.assertIn("delete_request_accepted", receipt)
+
+    def test_ambiguous_rent_never_retried_or_deleted_by_name(self):
+        calls, receipt = self._lifecycle(RuntimeError("lost response"))
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[-1].args[:2], (f"/executors/{job.NODE}/rent", "POST"))
+        self.assertIn("unknown_check_dashboard_do_not_retry", receipt)
+
     def test_archive(self):
         def make(name, symlink=False):
             b = io.BytesIO()
