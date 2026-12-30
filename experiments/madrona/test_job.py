@@ -705,17 +705,20 @@ class SafetyTests(unittest.TestCase):
         def keygen(cmd, **kwargs):
             Path(cmd[-1] + ".pub").write_text("ssh-ed25519 fake")
         for error, paid in ((TimeoutError(), None), (job.LiumAPIError(502, "POST"), None),
+                            ({"success": True, "dry_run": False}, None), ([], None),
                             (job.LiumAPIError(422, "POST"), False)):
             def api(path, method="GET", *args, **kwargs):
                 if path == "/executors/rent-by-spec":
-                    raise error
+                    if isinstance(error, Exception):
+                        raise error
+                    return error
                 return {"/templates": [template], "/pods": [],
                         "/public/v1/nodes": {"count": 1, "nodes": [self.node()]}}[path]
             with self.subTest(error=error), tempfile.TemporaryDirectory() as d, \
                     patch.dict(os.environ, env, clear=True), patch.object(job, "RESULTS", Path(d)), \
                     patch.object(job, "api", side_effect=api), patch.object(job.time, "sleep"), \
                     patch.object(job.subprocess, "run", side_effect=keygen), patch.object(job.signal, "signal"):
-                with self.assertRaises(type(error)):
+                with self.assertRaises(type(error) if isinstance(error, Exception) else RuntimeError):
                     job.quote_only()
                 receipt = json.loads((Path(d) / "quote-only.json").read_text())
                 self.assertIs(receipt["paid_rental"], paid)

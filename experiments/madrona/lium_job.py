@@ -410,7 +410,12 @@ def select_live_offer(pubkey, run_id, attempt, excluded, key, receipt=None, rece
         if isinstance(response, dict) and response.get("pod_id") is not None:
             remember_unexpected_dry_run(receipt, receipt_path, [response["pod_id"]], from_response=True)
             raise RuntimeError("native dry-run returned a pod; do not rent")
-        quotes = dryrun_quotes(response)
+        try:
+            quotes = dryrun_quotes(response)
+        except RuntimeError:
+            # A malformed reply does not prove that this was a dry run.
+            remember_lost_dry_run(receipt, receipt_path)
+            raise
         refuse_dry_run_pod(key, pod_name(run_id), receipt, receipt_path)
         for n in matching:
             if n["id"] in quotes:
