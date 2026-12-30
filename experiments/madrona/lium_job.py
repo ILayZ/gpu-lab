@@ -4,6 +4,8 @@ No secret is forwarded to the isolated benchmark host.
 import datetime as dt
 from decimal import Decimal
 import io
+import hashlib
+import importlib.util
 import ipaddress
 import json
 import math
@@ -36,6 +38,11 @@ QUOTE_CONFIRM = "quote only RTX4090 max $0.30"
 HERE = Path(__file__).resolve().parent
 RESULTS = HERE / "results"
 REMOTE = "/tmp/madrona-bench"
+WORKLOAD = "madrona"
+POD_PREFIX = "madrona-bench-"
+PACKAGE_FILES = ("run.sh", "bench.py", "nvrtc_probe.py")
+RUN_MODE = "gpu"
+ALOMA_RESULTS = {"install.log", "versions.txt", "gpu.csv", "aloma-report.json", "aloma-report.log"}
 MAX_ARTIFACT = 40 * 1024 * 1024
 SNAPSHOT_SECONDS = 45
 # Replies that prove a dry-run request was refused and created nothing.
@@ -468,6 +475,8 @@ def replace_results(raw, dest):
         staging = Path(staging)
         safe_extract(raw, staging)
         files = sorted(staging.iterdir())
+        if WORKLOAD == "aloma" and any(f.name not in ALOMA_RESULTS for f in files):
+            raise ValueError("unexpected ALoMa telemetry file")
         if any(f.name in OWN_FILES for f in files):
             raise ValueError("pod result uses a controller file name")
         for f in files:
@@ -498,11 +507,12 @@ class Telemetry:
                                     stdout=transfer, stderr=subprocess.DEVNULL, timeout=timeout,
                                     preexec_fn=limit_file).returncode
                 # GNU tar returns 1 if a log grew while read; the archive is valid.
-                if rc not in (0, 1):
+                if rc not in (0, 1) or (WORKLOAD == "aloma" and rc != 0):
                     raise RuntimeError("remote tar failed")
                 transfer.seek(0)
                 raw = transfer.read(MAX_ARTIFACT + 1)
             files = replace_results(raw, RESULTS)
+            manifest = aloma_manifest(RESULTS) if WORKLOAD == "aloma" else None
         except Exception as err:
             self.info["failed_copies"] += 1
             self.info["last_error"] = type(err).__name__
@@ -510,6 +520,8 @@ class Telemetry:
             return False
         self.info.update(status="partial", snapshots=self.info["snapshots"] + 1, files=files,
                          last_copy_utc=dt.datetime.now(dt.timezone.utc).isoformat())
+        if manifest is not None:
+            self.info["manifest"] = manifest
         self.save()
         return rc == 0
 
@@ -560,7 +572,11 @@ def child_env():
 
 
 def pod_name(run_id):
-    return "madrona-bench-" + run_id
+    return POD_PREFIX + run_id
+
+
+def own_name(name):
+    return isinstance(name,str) and re.fullmatch(re.escape(POD_PREFIX)+r"[0-9]+",name) is not None
 
 
 def provision_payload(pubkey, run_id, offer):
@@ -725,7 +741,7 @@ def delete_and_verify(key, pod, name, acknowledged=None):
     acknowledged: optional set that collects UUIDs whose DELETE Lium accepted.
     With it, an empty listing counts as absence only after such a DELETE.
     """
-    if not re.fullmatch(r"madrona-bench-[0-9]+", name):
+    if not own_name(name):
         return "identity_mismatch_check_dashboard"
     pod = str(uuid.UUID(pod))
     accepted = acknowledged is None
@@ -780,7 +796,7 @@ def billing_record(key, pod):
         result["executor_id"] = canonical_uuid(record.get("executor_id"))
         result["gpu_count"] = billed_gpu_count(record.get("gpu_count"))
         name = record.get("pod_name")
-        result["pod_name"] = name if isinstance(name, str) and re.fullmatch(r"madrona-bench-[0-9]+", name) else None
+        result["pod_name"] = name if own_name(name) else None
         return result
     except Exception:
         return None
@@ -827,7 +843,13 @@ def save_receipt(receipt, path=None):
     tmp.replace(target)
 
 
-def checked_context(expected_confirmation=CONFIRM):
+def checked_context(expected_confirmation=None):
+    if expected_confirmation is None:
+        expected_confirmation = CONFIRM
+    if WORKLOAD == "aloma" and (os.getenv("GITHUB_WORKFLOW_REF") != "ILayZ/lumine2-fnaf/.github/workflows/aloma-gpu.yml@refs/heads/main"
+            or os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch"
+            or os.getenv("GITHUB_ACTOR") != "ILayZ" or os.getenv("GITHUB_TRIGGERING_ACTOR") != "ILayZ"):
+        raise SystemExit("explicit owner ALoMa standalone workflow required")
     if (os.getenv("CONFIRM") != expected_confirmation or os.getenv("GITHUB_REPOSITORY") != "ILayZ/lumine2-fnaf"
             or os.getenv("GITHUB_REF") != "refs/heads/main" or os.getenv("GITHUB_RUN_ATTEMPT") != "1"):
         raise SystemExit("explicit first-attempt main-only GPU dispatch required")
@@ -899,6 +921,8 @@ def cleanup_only():
         print("No controller receipt; no recorded rent request")
         return
     receipt = json.loads(path.read_text())
+    if WORKLOAD == "aloma" and receipt.get("workload") != "aloma":
+        raise SystemExit("ALoMa receipt workload mismatch")
     if receipt.get("state") == "not_rented" or (receipt.get("state") == "rent_rejected" and receipt.get("cleanup") == "verified_absent"):
         return
     name = pod_name(run_id)
@@ -981,6 +1005,7 @@ def quote_only():
     RESULTS.mkdir(exist_ok=True)
     name = pod_name(run_id)
     receipt = {"state": "not_rented", "pod_name": name, "named_rent_requests": 0,
+               "workload": WORKLOAD,
                "paid_rental": None, "quote_validated": False,
                "cleanup": "not_needed", "price_cap_usd_per_hour": MAX_PRICE}
     path = RESULTS / "quote-only.json"
@@ -1020,7 +1045,7 @@ def cleanup_quote_only():
         print("No quote receipt; no recorded dry run")
         return
     receipt = json.loads(path.read_text())
-    if receipt.get("pod_name") != name or receipt.get("named_rent_requests") != 0:
+    if receipt.get("pod_name") != name or receipt.get("named_rent_requests") != 0 or (WORKLOAD=="aloma" and receipt.get("workload")!="aloma"):
         raise SystemExit("Quote receipt identity invalid; inspect dashboard")
     if receipt.get("state") == "not_rented":
         return
@@ -1042,6 +1067,7 @@ def main():
     if any(p.get("pod_name") == name for p in list_pods(key)):
         raise RuntimeError("experiment name already exists; refusing new rent")
     receipt = {"template": TEMPLATE, "template_tag": TAG, "price_cap_usd_per_hour": MAX_PRICE,
+               "workload": WORKLOAD,
                "max_requested_hours": 1, "state": "not_rented", "cleanup": "not_needed",
                "attempts": []}
     save_receipt(receipt)
@@ -1112,6 +1138,13 @@ def main():
                 break
             if pod_id is None:
                 raise RuntimeError("no confirmed rental; inspect receipt")
+            # ALoMa never schedule an unverified response UUID. Lium schedule
+            # endpoint has no expected_name guard; verify exact owner first.
+            if WORKLOAD == "aloma":
+                pre_schedule = api(f"/pods/{pod_id}", key=key)
+                if (not isinstance(pre_schedule,dict) or canonical_uuid(pre_schedule.get("id")) != pod_id
+                        or pre_schedule.get("pod_name") != name):
+                    raise RuntimeError("ALoMa pre-schedule identity mismatch")
             # Absolute clock cap includes boot. If scheduling fails, finally deletes.
             api(f"/pods/{pod_id}/schedule-removal", "POST",
                 {"removal_scheduled_at": end_at.isoformat()}, key)
@@ -1149,7 +1182,7 @@ def main():
                 raise RuntimeError("SSH inaccessible")
             package = io.BytesIO()
             with tarfile.open(fileobj=package, mode="w:gz") as tar:
-                for filename in ("run.sh", "bench.py", "nvrtc_probe.py"):
+                for filename in PACKAGE_FILES:
                     tar.add(HERE / filename, arcname=filename)
             subprocess.run(ssh + [f"mkdir -p {REMOTE} && tar -xzf - -C {REMOTE}"], input=package.getvalue(),
                            env=child_env(), check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1161,7 +1194,7 @@ def main():
                 raise RuntimeError("not enough time for benchmark")
             telemetry = Telemetry(ssh, receipt)
             with (RESULTS / "remote.log").open("wb") as log:
-                rc = run_remote(ssh + [f"timeout {left} bash {REMOTE}/run.sh gpu"], log, left + 15, telemetry)
+                rc = run_remote(ssh + [f"timeout {left} bash {REMOTE}/run.sh {RUN_MODE}"], log, left + 15, telemetry)
             receipt["remote_exit_code"] = rc
             telemetry.finish(run_ended=rc not in (124, 255))
             receipt["state"] = "partial_or_failure"
@@ -1169,7 +1202,10 @@ def main():
                 raise RuntimeError("benchmark incomplete; inspect artifacts")
             if telemetry.info["status"] != "complete":
                 raise RuntimeError("results not fully copied; inspect artifacts")
-            validate_matched_results(RESULTS)
+            if WORKLOAD == "aloma":
+                validate_aloma_results(RESULTS)
+            else:
+                validate_matched_results(RESULTS)
             receipt["state"] = "finished"
         except KeyboardInterrupt:
             interrupted_run = True
@@ -1193,6 +1229,17 @@ def main():
                 if pod_id:
                     receipt.update(pod_id=pod_id, recovered_after_ambiguous_rent=True)
             if pod_id:
+                if WORKLOAD == "aloma":
+                    finalized = refresh_aloma_manifest(receipt, RESULTS)
+                    if not finalized and receipt.get("state") == "finished":
+                        receipt["state"] = "partial_or_failure"
+                    try:
+                        save_receipt(receipt)
+                    except OSError as err:
+                        receipt["final_manifest_receipt_write_error"] = type(err).__name__
+                        if receipt.get("state") == "finished":
+                            receipt["state"] = "partial_or_failure"
+                        print("ALoMa final telemetry receipt:",type(err).__name__,flush=True)
                 receipt["cleanup"] = delete_and_verify(key, pod_id, name)
                 receipt["billing_record"] = billing_record(key, pod_id)
             elif receipt["state"] == "dry_run_requested":
@@ -1202,7 +1249,67 @@ def main():
             save_receipt(receipt)
     if receipt["cleanup"] != "verified_absent":
         raise SystemExit("Cleanup not confirmed; check Lium dashboard")
+    if WORKLOAD == "aloma" and receipt.get("state") != "finished":
+        raise SystemExit("ALoMa final telemetry/result not confirmed; pod absent")
     print("Benchmark finished; pod absent from account listing. See artifacts.")
+
+
+def aloma_manifest(dest):
+    """Hash only bounded known aggregate/log files kept on this runner."""
+    result = {}
+    for name in sorted(ALOMA_RESULTS | {"remote.log"}):
+        path = dest / name
+        if not path.is_file() or path.is_symlink():
+            continue
+        with path.open("rb") as f:
+            raw=f.read(MAX_ARTIFACT+1)
+        if len(raw)>MAX_ARTIFACT:
+            raise ValueError("ALoMa telemetry exceeds size limit")
+        result[name] = {"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest()}
+    return result
+
+
+def refresh_aloma_manifest(receipt,dest):
+    """Final local manifest after remote.log closes, even if capture failed."""
+    info=receipt.setdefault("telemetry",{"status":"unavailable","snapshots":0,"failed_copies":0,
+                                         "last_error":"no_verified_ssh_capture"})
+    try:
+        info["manifest"]=aloma_manifest(dest)
+        if receipt.get("state")=="finished" and "aloma-report.json" not in info["manifest"]:
+            raise ValueError("final report missing from manifest")
+        return True
+    except Exception as err:
+        info.pop("manifest",None)
+        info["manifest_error"]=type(err).__name__
+        if info["status"]=="complete":
+            info["status"]="partial"
+        return False
+    # This never raises, and cannot block exact pod removal.
+
+
+def validate_aloma_results(dest):
+    # Fixed local repository file, never remote-provided executable.
+    spec = importlib.util.spec_from_file_location("aloma_receipt_validator",HERE/"validate.py")
+    validator = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(validator)
+    validator.validate((dest/"aloma-report.json").read_bytes(),"cuda")
+
+
+def configure_aloma():
+    """Only explicit standalone CLI, never competing with default Madrona."""
+    global WORKLOAD, POD_PREFIX, PACKAGE_FILES, RUN_MODE, HERE, RESULTS, REMOTE, CONFIRM, QUOTE_CONFIRM, MAX_RENT_ATTEMPTS
+    if WORKLOAD != "madrona":
+        raise RuntimeError("workload already configured")
+    WORKLOAD = "aloma"
+    POD_PREFIX = "aloma-bench-"
+    PACKAGE_FILES = ("run.sh","bench.py","validate.py","requirements.txt","weights.json")
+    RUN_MODE = "cuda"
+    HERE = HERE.parent / "aloma"
+    RESULTS = HERE / "results"
+    REMOTE = "/tmp/aloma-bench"
+    CONFIRM = "rent ALoMa RTX4090 1h max $0.30"
+    QUOTE_CONFIRM = "quote only ALoMa RTX4090 max $0.30"
+    MAX_RENT_ATTEMPTS = 1
 
 
 def interrupted(*_):
@@ -1212,13 +1319,17 @@ def interrupted(*_):
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
-    if sys.argv[1:] == ["--cleanup-only"]:
+    args = sys.argv[1:]
+    if args[:1] == ["--aloma"]:
+        configure_aloma()
+        args = args[1:]
+    if args == ["--cleanup-only"]:
         cleanup_only()
-    elif sys.argv[1:] == ["--quote-only"]:
+    elif args == ["--quote-only"]:
         quote_only()
-    elif sys.argv[1:] == ["--cleanup-quote-only"]:
+    elif args == ["--cleanup-quote-only"]:
         cleanup_quote_only()
-    elif not sys.argv[1:]:
+    elif not args:
         main()
     else:
         raise SystemExit("unexpected argument")
