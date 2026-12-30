@@ -25,10 +25,9 @@ LIMIT = 1024 * 1024
 MISSING = object()
 
 
-def load_json(path: Path):
-    with path.open("rb") as f:
-        raw = f.read(LIMIT + 1)
-    if len(raw) > LIMIT:
+def decode_json(raw):
+    size = len(raw.encode("utf-8")) if isinstance(raw, str) else len(raw)
+    if size > LIMIT:
         raise ValueError("JSON too large")
     def unique(pairs):
         obj = {}
@@ -40,6 +39,11 @@ def load_json(path: Path):
     def nonfinite(_):
         raise ValueError("nonfinite JSON")
     return json.loads(raw, object_pairs_hook=unique, parse_constant=nonfinite)
+
+
+def load_json(path: Path):
+    with path.open("rb") as f:
+        return decode_json(f.read(LIMIT + 1))
 
 
 def get(obj, *path):
@@ -396,7 +400,7 @@ def actual_checks(check, hw, rel, ev):
                   abs((timepoint(v)-timepoint(get(ev,"observed_at"))).total_seconds())<=300)
     smoke=raw_artifact(check,ev,"gpu-smoke.json")
     try:
-        sample=json.loads(smoke)
+        sample=decode_json(smoke)
     except (ValueError,TypeError):
         sample={}
     for field,expected in (("backend","gpu"),("worlds",1),("steps_per_repeat",10),("repeats",1),
@@ -600,7 +604,7 @@ def collect(matrix, profile, disk_path):
     py="import json,torch; print(json.dumps({'torch':torch.__version__,'torch_cuda':torch.version.cuda,'available':bool(torch.cuda.is_available())}))"
     response=command([sys.executable,"-c",py],errors,"torch")
     try:
-        t=json.loads(response)
+        t=decode_json(response)
         raw["runtime"]["torch"]=t["torch"]
         raw["runtime"]["torch_cuda"]=t["torch_cuda"]
         if t["available"] is True:
