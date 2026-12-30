@@ -95,6 +95,12 @@ jobs:
           LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
           CONFIRM: ${{ inputs.confirmation }}
         run: python3 -I experiments/madrona/lium_job.py
+      - name: Confirm removal even if controller step failed
+        if: always()
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+          CONFIRM: ${{ inputs.confirmation }}
+        run: python3 -I experiments/madrona/lium_job.py --cleanup-only
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

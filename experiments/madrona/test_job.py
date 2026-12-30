@@ -69,13 +69,13 @@ class SafetyTests(unittest.TestCase):
         if schedule_response is not None:
             pod = "123e4567-e89b-12d3-a456-426614174000"
             row = dict(id=pod, pod_name="madrona-bench-123", executor_id=job.NODE, gpu_count="1", status="STARTING")
-            calls += [schedule_response, [row], row, {}, [], {"pod_id": pod, "removed": True, "billed_seconds": 10, "total": .001}]
+            calls += [schedule_response, {}, [], {"pod_id": pod, "removed": True, "billed_seconds": 10, "total": .001}]
         else:
             calls += [[]] * 6
         def fake_keygen(cmd, **kwargs):
             Path(cmd[-1] + ".pub").write_text("ssh-ed25519 fake")
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, env, clear=True):
-            with patch.object(job, "RESULTS", Path(d)), patch.object(job, "api", side_effect=calls) as api, patch.object(job.subprocess, "run", side_effect=fake_keygen), patch.object(job.time,"sleep"):
+            with patch.object(job, "RESULTS", Path(d)), patch.object(job, "api", side_effect=calls) as api, patch.object(job.subprocess, "run", side_effect=fake_keygen), patch.object(job.time,"sleep"), patch.object(job.signal,"signal"):
                 with self.assertRaises(RuntimeError):
                     job.main()
                 return api.call_args_list, (Path(d) / "controller.json").read_text()
@@ -84,7 +84,7 @@ class SafetyTests(unittest.TestCase):
         pod = "123e4567-e89b-12d3-a456-426614174000"
         calls, receipt = self._lifecycle({"success": True, "pod_id": pod},
                                          RuntimeError("schedule failed"))
-        self.assertEqual(len(calls), 10)
+        self.assertEqual(len(calls), 8)
         self.assertEqual(calls[-3].args[:2], (f"/pods/{pod}?expected_name=madrona-bench-123", "DELETE"))
         self.assertIn("verified_absent", receipt)
         self.assertIn("billed_seconds", receipt)
@@ -102,7 +102,7 @@ class SafetyTests(unittest.TestCase):
         template = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch",
                         docker_image_tag=job.TAG)
         replies = [{"count":1,"nodes":[self.node()]}, [template], [],
-                   {"success":True,"pod_id":pod}, {}, row, [row], row, {}, [],
+                   {"success":True,"pod_id":pod}, {}, row, {}, [],
                    {"pod_id":pod,"removed":True}]
         def fake_run(cmd, **kwargs):
             if cmd[0] == "ssh-keygen":
@@ -118,7 +118,7 @@ class SafetyTests(unittest.TestCase):
                     t.addfile(item,io.BytesIO(content))
             return type("Result", (), {"returncode": 1 if "run.sh gpu" in cmd[-1] else 0})()
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,env,clear=True):
-            with patch.object(job,"RESULTS",Path(d)), patch.object(job,"api",side_effect=replies) as api, patch.object(job.subprocess,"run",side_effect=fake_run), patch.object(job.time,"sleep"):
+            with patch.object(job,"RESULTS",Path(d)), patch.object(job,"api",side_effect=replies) as api, patch.object(job.subprocess,"run",side_effect=fake_run), patch.object(job.time,"sleep"), patch.object(job.signal,"signal"):
                 with self.assertRaisesRegex(RuntimeError,"benchmark incomplete"):
                     job.main()
                 receipt=json.loads((Path(d)/"controller.json").read_text())
@@ -129,24 +129,46 @@ class SafetyTests(unittest.TestCase):
                 self.assertEqual(len(deletes),1)
                 self.assertEqual(deletes[0].args[0],f"/pods/{pod}?expected_name={name}")
 
-    def test_cleanup_rejects_mismatched_names_and_nodes(self):
+    def test_cleanup_provider_name_guard_and_no_predelete_read(self):
         pod = "123e4567-e89b-12d3-a456-426614174000"
         name = "madrona-bench-123"
-        row = dict(id=pod, pod_name=name, executor_id=job.NODE, gpu_count=1)
-        for listed, detail in ([row | {"pod_name":"other"}], row), ([row], row | {"executor_id":"wrong"}):
-            with patch.object(job,"list_pods",return_value=listed), patch.object(job,"api",return_value=detail) as api:
-                self.assertEqual(job.delete_and_verify("fake",pod,name),"identity_mismatch_check_dashboard")
-                self.assertFalse(any(c.args[1:2]==("DELETE",) for c in api.call_args_list))
+        with patch.object(job,"list_pods") as listing, patch.object(job,"api",side_effect=RuntimeError("Lium API HTTP 409 (DELETE)")) as api:
+            self.assertEqual(job.delete_and_verify("fake",pod,name),"identity_mismatch_check_dashboard")
+            listing.assert_not_called()
+            self.assertEqual(api.call_args.args,(f"/pods/{pod}?expected_name={name}","DELETE"))
+            self.assertEqual(job.delete_and_verify("fake",pod,"bench.py"),"identity_mismatch_check_dashboard")
+            self.assertEqual(api.call_count,1)
 
-    def test_cleanup_retries_same_identity_after_transport_error(self):
+    def test_cleanup_retries_same_identity_despite_transport_and_read_errors(self):
         pod = "123e4567-e89b-12d3-a456-426614174000"
         name = "madrona-bench-123"
-        row = dict(id=pod, pod_name=name, executor_id=job.NODE, gpu_count="1", status="RUNNING")
-        with patch.object(job,"list_pods",side_effect=[[row],[row],[row],[]]), patch.object(job,"api",side_effect=[row,TimeoutError(),row,row,{}]) as api, patch.object(job.time,"sleep"):
+        row = dict(id=pod, pod_name=name, executor_id="wrong", gpu_count="2")
+        with patch.object(job,"list_pods",side_effect=[TimeoutError(),[row],[]]), patch.object(job,"api",side_effect=[TimeoutError(),{}]) as api, patch.object(job.time,"sleep"):
             self.assertEqual(job.delete_and_verify("fake",pod,name),"verified_absent")
             deletes=[c for c in api.call_args_list if c.args[1:2]==("DELETE",)]
             self.assertEqual(len(deletes),2)
             self.assertTrue(all(c.args[0]==f"/pods/{pod}?expected_name={name}" for c in deletes))
+
+    def test_fallback_cleanup_uses_only_receipt_from_this_run(self):
+        pod = "123e4567-e89b-12d3-a456-426614174000"
+        name = "madrona-bench-123"
+        env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
+               "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
+               "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
+        receipt=dict(node=job.NODE,template=job.TEMPLATE,template_tag=job.TAG,
+                     pod_name=name,pod_id=pod,state="running",cleanup="ttl_only")
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,env,clear=True):
+            path=Path(d)/"controller.json"
+            with patch.object(job,"RESULTS",Path(d)), patch.object(job,"delete_and_verify",return_value="verified_absent") as delete, patch.object(job,"billing_record",return_value={"removed":True}), patch.object(job.signal,"signal"):
+                path.write_text(json.dumps(receipt | {"pod_name":"madrona-bench-999"}))
+                with self.assertRaises(SystemExit):
+                    job.cleanup_only()
+                delete.assert_not_called()
+                path.write_text(json.dumps(receipt))
+                job.cleanup_only()
+                delete.assert_called_once_with("fake",pod,name)
+                job.cleanup_only()
+                self.assertEqual(delete.call_count,1)
 
     def test_ambiguous_rent_never_retried_or_deleted_by_name(self):
         calls, receipt = self._lifecycle(RuntimeError("lost response"))
