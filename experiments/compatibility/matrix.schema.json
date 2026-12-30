@@ -1,0 +1,413 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GPU Lab compatibility matrix v1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "profiles"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "profiles": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "state",
+          "purpose",
+          "unresolved"
+        ],
+        "properties": {
+          "state": {
+            "enum": [
+              "unknown",
+              "historical_reference",
+              "reviewed"
+            ]
+          },
+          "purpose": {
+            "type": "string",
+            "minLength": 1
+          },
+          "unresolved": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "validator": {
+            "const": "madrona_v1"
+          },
+          "release": {
+            "type": "object",
+            "required": [
+              "code_sha",
+              "image",
+              "provider_template_tag",
+              "image_digest",
+              "source_pins",
+              "source_git_blobs",
+              "runtime",
+              "data_model",
+              "dependency_lock_status",
+              "dependency_lock_sha256"
+            ],
+            "properties": {
+              "code_sha": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$"
+              },
+              "image": {
+                "type": "string",
+                "pattern": "^.+@sha256:[0-9a-f]{64}$"
+              },
+              "provider_template_tag": {
+                "type": "string",
+                "minLength": 1
+              },
+              "image_digest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              },
+              "source_pins": {
+                "type": "object",
+                "minProperties": 1,
+                "additionalProperties": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$"
+                }
+              },
+              "source_git_blobs": {
+                "type": "object",
+                "minProperties": 1,
+                "additionalProperties": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$"
+                }
+              },
+              "runtime": {
+                "type": "object",
+                "required": [
+                  "python_major_minor",
+                  "torch",
+                  "torch_cuda",
+                  "cuda_toolkit",
+                  "nvcc",
+                  "nvrtc_api",
+                  "nvjitlink_api",
+                  "packages",
+                  "python_pins",
+                  "kernel_arch",
+                  "fast_flags",
+                  "lto_flags",
+                  "expected_nvrtc_tus",
+                  "blocked_toolkit_prefixes",
+                  "toolkit_root"
+                ],
+                "properties": {
+                  "python_major_minor": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "torch": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "torch_cuda": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "cuda_toolkit": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "nvcc": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "nvrtc_api": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "nvjitlink_api": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "packages": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "additionalProperties": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "python_pins": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "additionalProperties": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "kernel_arch": {
+                    "type": "string",
+                    "pattern": "^sm_[0-9]+$"
+                  },
+                  "fast_flags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "lto_flags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "expected_nvrtc_tus": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "blocked_toolkit_prefixes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "toolkit_root": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              },
+              "data_model": {
+                "type": "object"
+              },
+              "dependency_lock_status": {
+                "enum": [
+                  "partial_historical",
+                  "complete"
+                ]
+              },
+              "dependency_lock_sha256": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          },
+          "hardware": {
+            "type": "object",
+            "required": [
+              "provider",
+              "vendor",
+              "model",
+              "architecture",
+              "os_id",
+              "os_version",
+              "sm",
+              "interconnect",
+              "driver_min",
+              "driver_cuda_max_min",
+              "container_kind",
+              "count",
+              "gpu_memory_mib_min",
+              "gpu_free_mib_min",
+              "host_ram_total_mib_min",
+              "host_ram_available_mib_min",
+              "free_disk_bytes_min",
+              "vcpus_min",
+              "network_mbps_min",
+              "ttl_seconds_max",
+              "required_capabilities",
+              "required_devices",
+              "allowed_tiers",
+              "whole_pod_rate_usd_max",
+              "total_usd_max"
+            ],
+            "properties": {
+              "provider": {
+                "type": "string",
+                "minLength": 1
+              },
+              "vendor": {
+                "type": "string",
+                "minLength": 1
+              },
+              "model": {
+                "type": "string",
+                "minLength": 1
+              },
+              "architecture": {
+                "type": "string",
+                "minLength": 1
+              },
+              "os_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "os_version": {
+                "type": "string",
+                "minLength": 1
+              },
+              "sm": {
+                "type": "string",
+                "minLength": 1
+              },
+              "interconnect": {
+                "type": "string",
+                "minLength": 1
+              },
+              "driver_min": {
+                "type": "string",
+                "minLength": 1
+              },
+              "driver_cuda_max_min": {
+                "type": "string",
+                "minLength": 1
+              },
+              "container_kind": {
+                "type": "string",
+                "minLength": 1
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "gpu_memory_mib_min": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "gpu_free_mib_min": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "host_ram_total_mib_min": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "host_ram_available_mib_min": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "free_disk_bytes_min": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "vcpus_min": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "network_mbps_min": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "ttl_seconds_max": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "required_capabilities": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 1
+              },
+              "required_devices": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 1
+              },
+              "allowed_tiers": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 1
+              },
+              "whole_pod_rate_usd_max": {
+                "type": "string",
+                "pattern": "^[0-9]+(?:\\.[0-9]{1,6})?$"
+              },
+              "total_usd_max": {
+                "type": "string",
+                "pattern": "^[0-9]+(?:\\.[0-9]{1,6})?$"
+              }
+            }
+          },
+          "historical_evidence": {
+            "type": "object"
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "enum": [
+                    "historical_reference",
+                    "reviewed"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "release",
+                "hardware",
+                "validator",
+                "historical_evidence"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "reviewed"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "unresolved": {
+                  "maxItems": 0
+                },
+                "release": {
+                  "properties": {
+                    "dependency_lock_status": {
+                      "const": "complete"
+                    },
+                    "dependency_lock_sha256": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}
