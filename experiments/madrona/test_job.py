@@ -111,12 +111,14 @@ class SafetyTests(unittest.TestCase):
         low=node | {"id":"123e4567-e89b-12d3-a456-426614174222","network_download_mbps":99}
         feed={"count":4,"nodes":[node,foreign,wrong,low]}
         self.assertEqual(len(job.candidate_offers(feed)),2)
-        with patch.object(job,"api",side_effect=[feed,self.quote(unsupported,.20,[{"id":NODE,"price_per_hour":.26}]),self.quote(OTHER_NODE,.25)]) as api:
+        with patch.object(job,"api",side_effect=[feed,self.quote(unsupported,.20,[{"id":NODE,"price_per_hour":.26}]),[],self.quote(OTHER_NODE,.25),[]]) as api:
             selected=job.select_live_offer("fake","123",1,set(),"key")
             self.assertEqual(selected["id"],OTHER_NODE)
             self.assertEqual(selected["selected_price"],.25)
-            self.assertTrue(all(c.args[2].get("dry_run") is True for c in api.call_args_list[1:]))
-            self.assertTrue(all(c.args[2]["max_price_per_gpu_hour"]==.30 for c in api.call_args_list[1:]))
+            posts=[c for c in api.call_args_list if c.args[1:2]==("POST",)]
+            self.assertEqual(len(posts),2)
+            self.assertTrue(all(c.args[2].get("dry_run") is True for c in posts))
+            self.assertTrue(all(c.args[2]["max_price_per_gpu_hour"]==.30 for c in posts))
         with self.assertRaises(RuntimeError):
             job.dryrun_quotes(self.quote() | {"pod_id":NODE})
         with self.assertRaises(RuntimeError):
@@ -150,7 +152,7 @@ class SafetyTests(unittest.TestCase):
                "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
         template = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch",
                         docker_image_tag=job.TAG)
-        calls = [[template], [], {"count":1,"nodes":[self.node()]}, self.quote(), self.quote(), rent_response]
+        calls = [[template], [], {"count":1,"nodes":[self.node()]}, self.quote(), [], self.quote(), [], rent_response]
         if schedule_response is not None:
             pod = "123e4567-e89b-12d3-a456-426614174000"
             row = dict(id=pod, pod_name="madrona-bench-123", executor_id=NODE, gpu_count="1", status="STARTING")
@@ -169,7 +171,7 @@ class SafetyTests(unittest.TestCase):
         pod = "123e4567-e89b-12d3-a456-426614174000"
         calls, receipt = self._lifecycle({"success": True, "pod_id": pod},
                                          RuntimeError("schedule failed"))
-        self.assertEqual(len(calls), 10)
+        self.assertEqual(len(calls), 12)
         self.assertEqual(calls[-3].args[:2], (f"/pods/{pod}?expected_name=madrona-bench-123", "DELETE"))
         self.assertIn("verified_absent", receipt)
         self.assertIn("billed_seconds", receipt)
@@ -187,7 +189,7 @@ class SafetyTests(unittest.TestCase):
         template = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch",
                         docker_image_tag=job.TAG)
         foreign = self.node() | {"id":OTHER_NODE,"country_code":"AE","city":"Abu Dhabi","tier":"secure","price_per_gpu_hour":.40,"spot_price_per_gpu_hour":.25,"spot_available_gpu_count":1}
-        replies = [[template], [], {"count":2,"nodes":[self.node(),foreign]}, self.quote(), self.quote(OTHER_NODE,.25),
+        replies = [[template], [], {"count":2,"nodes":[self.node(),foreign]}, self.quote(), [], self.quote(OTHER_NODE,.25), [],
                    {"success":True,"pod_id":pod}, {}, row, {}, [],
                    {"pod_id":pod,"removed":True}]
         def fake_run(cmd, **kwargs):
@@ -268,9 +270,9 @@ class SafetyTests(unittest.TestCase):
 
     def test_ambiguous_rent_never_retried_or_deleted_by_name(self):
         calls, receipt = self._lifecycle(RuntimeError("lost response"))
-        self.assertEqual(len(calls), 12)
-        self.assertEqual(calls[5].args[:2], (f"/executors/{NODE}/rent", "POST"))
-        self.assertTrue(all(c.args==("/pods",) for c in calls[6:]))
+        self.assertEqual(len(calls), 14)
+        self.assertEqual(calls[7].args[:2], (f"/executors/{NODE}/rent", "POST"))
+        self.assertTrue(all(c.args==("/pods",) for c in calls[8:]))
         self.assertIn("unknown_check_dashboard_do_not_retry", receipt)
 
     def test_definite_rejection_advances_once_to_fresh_node_then_success(self):
@@ -355,10 +357,16 @@ class SafetyTests(unittest.TestCase):
                 self.assertIs(body["dry_run"], True)
                 if outcome == "refused":
                     raise job.LiumAPIError(422, "POST")
+                if outcome == "clean":
+                    return self.quote()
                 pod = "123e4567-e89b-12d3-a456-426614174000"
                 pods[pod] = dict(id=pod, pod_name=name)
                 if outcome == "lost":
                     raise TimeoutError()
+                if outcome == "hidden":
+                    return self.quote()
+                if outcome == "no-match":
+                    raise job.LiumAPIError(409, "POST", "no_executor_matches_spec")
                 return {"success": True, "dry_run": False, "pod_id": pod}
             if path == "/pods":
                 if list_error and ("POST", "/executors/rent-by-spec") in calls:
@@ -391,7 +399,7 @@ class SafetyTests(unittest.TestCase):
         return pods, receipt, deletes, statuses[0]
 
     def test_dry_run_that_rented_is_deleted(self):
-        for outcome in ("rented", "lost"):
+        for outcome in ("rented", "lost", "hidden", "no-match"):
             with self.subTest(outcome=outcome):
                 pods, receipt, deletes, status = self._dry_run(outcome)
                 self.assertEqual(pods, {})
@@ -407,10 +415,33 @@ class SafetyTests(unittest.TestCase):
         self.assertNotIn("unexpected_dry_run_pods", receipt)
         self.assertEqual(status, "ok")
 
-    def test_dry_run_with_unreadable_account_is_not_reported_clean(self):
-        _, receipt, _, status = self._dry_run("lost", list_error=True)
-        self.assertEqual(receipt["cleanup"], "unknown_check_dashboard_do_not_retry")
-        self.assertEqual(status, "failed")
+    def test_dry_run_with_unreadable_account_never_rents_or_reports_clean(self):
+        # _dry_run() also asserts that no named rent request was sent.
+        for outcome in ("lost", "clean"):
+            with self.subTest(outcome=outcome):
+                _, receipt, _, status = self._dry_run(outcome, list_error=True)
+                self.assertEqual(receipt["cleanup"], "unknown_check_dashboard_do_not_retry")
+                self.assertEqual(status, "failed")
+
+    def test_dry_run_cleanup_needs_a_final_successful_read(self):
+        name = "madrona-bench-123"
+        for reads, expected in (
+                ([[], RuntimeError(), RuntimeError()], "unknown_check_dashboard_do_not_retry"),
+                ([[], [], RuntimeError()], "unknown_check_dashboard_do_not_retry"),
+                ([RuntimeError(), RuntimeError(), []], "verified_absent")):
+            with self.subTest(expected=expected), patch.object(job, "list_pods", side_effect=reads), \
+                    patch.object(job.time, "sleep"):
+                self.assertEqual(job.cleanup_after_dry_run("fake", name, {}), expected)
+
+    def test_dry_run_cleanup_does_not_mask_a_refused_name_guard(self):
+        name = "madrona-bench-123"
+        rows = [dict(id=NODE, pod_name=name), dict(id=OTHER_NODE, pod_name=name)]
+        with tempfile.TemporaryDirectory() as d, patch.object(job, "RESULTS", Path(d)), \
+                patch.object(job, "list_pods", return_value=rows), \
+                patch.object(job, "delete_and_verify",
+                             side_effect=["identity_mismatch_check_dashboard", "verified_absent"]) as delete:
+            self.assertEqual(job.cleanup_after_dry_run("fake", name, {}), "identity_mismatch_check_dashboard")
+            self.assertEqual(delete.call_count, 2)
 
     def test_cleanup_only_deletes_dry_run_pod_after_controller_was_killed(self):
         pod, name = "123e4567-e89b-12d3-a456-426614174000", "madrona-bench-123"

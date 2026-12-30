@@ -228,6 +228,16 @@ def dryrun_quotes(response):
     return quotes
 
 
+def refuse_dry_run_pod(key, name):
+    """Stop before any further POST if a dry run left a pod in the account.
+
+    A normal-looking reply does not prove that nothing was created. A failed
+    listing raises too; main() then runs cleanup_after_dry_run.
+    """
+    if any(r["pod_name"] == name for r in list_pods(key)):
+        raise RuntimeError("dry run created a pod; do not rent")
+
+
 def select_live_offer(pubkey, run_id, attempt, excluded, key):
     # Native dry run confirms real pod-sized resources and server-side live
     # feasibility; cross-check exact model/24 GB/driver with public catalogue.
@@ -247,9 +257,11 @@ def select_live_offer(pubkey, run_id, attempt, excluded, key):
         except LiumAPIError as err:
             if err.status == 409 and err.code == "no_executor_matches_spec":
                 print("Dry run: no provider match", flush=True)
+                refuse_dry_run_pod(key, pod_name(run_id))
                 continue
             raise
         quotes = dryrun_quotes(response)
+        refuse_dry_run_pod(key, pod_name(run_id))
         for n in matching:
             if n["id"] in quotes:
                 confirmed.append({**n, "catalogue_price": n["selected_price"],
@@ -503,22 +515,27 @@ def cleanup_after_dry_run(key, name, receipt):
     The run-unique name was absent at preflight and no paid request is pending,
     so any pod with this name was created by this run. Lium checks the name again.
     """
-    listed = False
+    absent = False
     for _ in range(3):
         try:
             own = [str(uuid.UUID(r["id"])) for r in list_pods(key) if r["pod_name"] == name]
-            listed = True
+            # Only the latest read counts: a later failure may hide a late pod.
+            absent = not own
         except Exception as err:
             print("Dry-run listing:", type(err).__name__, flush=True)
-            own = []
+            own, absent = [], False
         if own:
             receipt["unexpected_dry_run_pods"] = own
             save_receipt(receipt)
+            results = [delete_and_verify(key, pod, name) for pod in own]
+            # A refused name guard must stay visible whatever happened later.
+            if "identity_mismatch_check_dashboard" in results:
+                return "identity_mismatch_check_dashboard"
             # verified_absent means no pod with this name is left at all, so
-            # the last result covers every pod.
-            return [delete_and_verify(key, pod, name) for pod in own][-1]
+            # otherwise the last result covers every pod.
+            return results[-1]
         time.sleep(5)
-    return "verified_absent" if listed else "unknown_check_dashboard_do_not_retry"
+    return "verified_absent" if absent else "unknown_check_dashboard_do_not_retry"
 
 
 def cleanup_only():
