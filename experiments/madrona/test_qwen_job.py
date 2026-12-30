@@ -88,6 +88,9 @@ class QwenSelection(unittest.TestCase):
         replies=[[template],[],{"count":1,"nodes":[self.node]},quote,[],{"success":True,"pod_id":pod},pending,{},pending,row,{},[],{"pod_id":pod,"removed":True}]
         env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/lumine2-fnaf','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/lumine2-fnaf/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
         def fake_run(cmd,**kwargs):
+            if cmd[0]=='ssh':
+                evidence=json.loads((Path(d)/'controller.json').read_text())['identity_check']
+                self.assertEqual((evidence['result'],evidence['observed_status'],evidence['observed_tier']),('identity_confirmed','RUNNING','secure'))
             if cmd[0]=='ssh-keygen':Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
             elif 'mkdir -p' in cmd[-1]:
                 self.assertEqual(json.loads((Path(d)/'controller.json').read_text())['identity_check']['observed_tier'],'secure')
@@ -126,8 +129,8 @@ class QwenSelection(unittest.TestCase):
         pod="123e4567-e89b-12d3-a456-426614174000"; name=job.pod_name("123"); now=dt.datetime.now(dt.timezone.utc)
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
         quote=test_job.SafetyTests().quote();quote['price_per_hour']=.30
-        for state,value,error in [("PENDING"," ","boot failed or exceeded"),("RUNNING",None,"rental_tier_mismatch"),("PENDING","unknown","rental_tier_mismatch")]:
-            row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status=state,rental_tier=value,price=.30,removal_scheduled_at=now.isoformat())
+        for state,value,price,error in [("PENDING"," ",.30,"boot failed or exceeded"),("RUNNING",None,.30,"rental_tier_mismatch"),("PENDING","unknown",.30,"rental_tier_mismatch"),("RUNNING","secure",None,"unexpected billed hourly rate")]:
+            row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status=state,rental_tier=value,price=price,removal_scheduled_at=now.isoformat())
             replies=[[template],[],{"count":1,"nodes":[self.node]},quote,[],{"success":True,"pod_id":pod},row,{},row,{},[],{"pod_id":pod,"removed":True}]
             env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/lumine2-fnaf','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/lumine2-fnaf/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
             def keygen(cmd,**kwargs):
