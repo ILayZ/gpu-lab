@@ -38,6 +38,8 @@ RESULTS = HERE / "results"
 REMOTE = "/tmp/madrona-bench"
 MAX_ARTIFACT = 40 * 1024 * 1024
 SNAPSHOT_SECONDS = 45
+# Replies that prove a dry-run request was refused and created nothing.
+DRY_RUN_REFUSALS = {(409, "no_executor_matches_spec"), (422, "validation_error")}
 # Written by the controller; a pod must never replace them.
 OWN_FILES = {"controller.json", "controller.tmp", "quote-only.json", "quote-only.tmp", "remote.log"}
 
@@ -352,10 +354,13 @@ def remember_unexpected_dry_run(receipt, path, values, from_response=False):
     save_receipt(receipt, path)
 
 
-def remember_lost_dry_run(receipt, path):
-    """No readable answer: an empty listing right after it proves little."""
+def set_dry_run_unknown(receipt, path, unknown):
+    """Saved as True before the POST, so even a killed controller leaves it.
+
+    Cleared only by a valid dry-run reply or an explicit known refusal.
+    """
     if receipt is not None:
-        receipt["dry_run_outcome_unknown"] = True
+        receipt["dry_run_outcome_unknown"] = unknown
         save_receipt(receipt, path)
 
 
@@ -382,29 +387,23 @@ def select_live_offer(pubkey, run_id, attempt, excluded, key, receipt=None, rece
         payload = dryrun_payload(pubkey, run_id)
         if payload.get("dry_run") is not True:
             raise RuntimeError("native quote must be a dry run")
+        set_dry_run_unknown(receipt, receipt_path, True)
         response = api("/executors/rent-by-spec", "POST", payload, key)
     except LiumAPIError as err:
         if err.unexpected_response:
             remember_unexpected_dry_run(receipt, receipt_path, err.unexpected_ids, from_response=True)
             raise
-        if err.status >= 500 or err.status == 408:
-            remember_lost_dry_run(receipt, receipt_path)
+        if (err.status, err.code) in DRY_RUN_REFUSALS:
+            set_dry_run_unknown(receipt, receipt_path, False)
         print("Dry run response:", json.dumps(err.diagnostic()), flush=True)
         if err.status == 409 and err.code == "no_executor_matches_spec":
             refuse_dry_run_pod(key, pod_name(run_id), receipt, receipt_path)
         raise
-    except (OSError, ValueError, RuntimeError):
-        remember_lost_dry_run(receipt, receipt_path)
-        raise
     if isinstance(response, dict) and response.get("pod_id") is not None:
         remember_unexpected_dry_run(receipt, receipt_path, [response["pod_id"]], from_response=True)
         raise RuntimeError("native dry-run returned a pod; do not rent")
-    try:
-        quotes = dryrun_quotes(response)
-    except RuntimeError:
-        # A malformed reply does not prove that this was a dry run.
-        remember_lost_dry_run(receipt, receipt_path)
-        raise
+    quotes = dryrun_quotes(response)
+    set_dry_run_unknown(receipt, receipt_path, False)
     refuse_dry_run_pod(key, pod_name(run_id), receipt, receipt_path)
     confirmed = [{**n, "catalogue_price": n["selected_price"],
                   "selected_price": quotes[n["id"]]} for n in matching if n["id"] in quotes]
@@ -632,23 +631,26 @@ def recover_pod(key, name, started, node):
     return None
 
 
-def delete_and_verify(key, pod, name, require_accepted=False):
+def delete_and_verify(key, pod, name, acknowledged=None):
     """Delete only the own-rent UUID; Lium checks expected_name atomically.
 
     Do not require GET before DELETE: an incorrect GPU/node is precisely a
     reason to terminate our rental, and read failures must not block removal.
     UUID is obtained from our rent response or strict lost-response recovery.
-    require_accepted: a pod not listed yet is absent only after an accepted DELETE.
+    acknowledged: optional set that collects UUIDs whose DELETE Lium accepted.
+    With it, an empty listing counts as absence only after such a DELETE.
     """
     if not re.fullmatch(r"madrona-bench-[0-9]+", name):
         return "identity_mismatch_check_dashboard"
     pod = str(uuid.UUID(pod))
-    accepted = not require_accepted
+    accepted = acknowledged is None
     for attempt in range(6):
         if attempt in (0, 2, 4):
             try:
                 api(f"/pods/{pod}?expected_name={urllib.parse.quote(name, safe='')}", "DELETE", key=key)
                 accepted = True
+                if acknowledged is not None:
+                    acknowledged.add(pod)
                 print("Cleanup DELETE accepted; checking account listing", flush=True)
             except Exception as err:
                 detail = str(err)
@@ -776,27 +778,27 @@ def cleanup_after_dry_run(key, name, receipt, path=None):
             known.update(own)
             receipt["unexpected_dry_run_pods"] = sorted(known)
             save_receipt(receipt, path)
-            results = [delete_and_verify(key, pod, name) for pod in own]
             # An observed UUID may be missing from a lagging or failed listing.
             # Delete it anyway; Lium still checks expected_name (409).
-            unlisted = [delete_and_verify(key, pod, name, require_accepted=True)
-                        for pod in sorted(known - set(own))]
-            if "identity_mismatch_check_dashboard" in results + unlisted:
+            acknowledged = set()
+            results = [delete_and_verify(key, pod, name, acknowledged) for pod in sorted(known)]
+            if "identity_mismatch_check_dashboard" in results:
                 return "identity_mismatch_check_dashboard"
             # Every known UUID must be absent, not merely the last same-name pod.
             try:
                 rows = list_pods(key)
                 if any(r["id"] in known and r["pod_name"] != name for r in rows):
                     return "identity_mismatch_check_dashboard"
-                if all(x == "verified_absent" for x in unlisted) and not any(r["pod_name"] == name or r["id"] in known for r in rows):
+                if known <= acknowledged and not any(r["pod_name"] == name or r["id"] in known for r in rows):
                     return "verified_absent"
             except Exception:
                 pass
             return "unknown_check_dashboard_do_not_retry"
         time.sleep(5)
-    # A malformed pod ID in a response cannot be deleted or assumed removed;
-    # leave the account watchdog a durable unknown.
-    return "verified_absent" if absent and not receipt.get("unexpected_dry_run_response") else "unknown_check_dashboard_do_not_retry"
+    # An unreadable pod ID or an unknown dry-run outcome leaves nothing to
+    # delete by UUID, and an empty listing may lag: a person must look.
+    unclear = receipt.get("unexpected_dry_run_response") or receipt.get("dry_run_outcome_unknown")
+    return "verified_absent" if absent and not unclear else "unknown_check_dashboard_do_not_retry"
 
 
 def cleanup_only():
@@ -874,8 +876,7 @@ def finish_quote_cleanup(key, name, receipt, path):
         receipt["paid_rental"] = None
     elif absent:
         receipt["state"] = "quote_confirmed_no_pod" if receipt.get("quote_validated") else "quote_failed_no_named_rent"
-        # A lost response cannot prove that nothing was rented and billed.
-        receipt["paid_rental"] = None if receipt.get("dry_run_outcome_unknown") else False
+        receipt["paid_rental"] = False
     else:
         receipt["state"] = "quote_account_check_failed"
         receipt["paid_rental"] = None
