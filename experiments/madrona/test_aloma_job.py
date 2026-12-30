@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 from pathlib import Path
 import tarfile
 import tempfile
@@ -47,20 +48,32 @@ class Standalone(unittest.TestCase):
                  price=.26,ssh_connect_cmd="ssh -p 40100 root@85.247.15.144",
                  removal_scheduled_at=dt.datetime.now(dt.timezone.utc).isoformat())
         replies=[[self.template],[],{"count":1,"nodes":[self.node]},self.quote,[],
-                 {"success":True,"pod_id":POD},{},row,{},[],{"pod_id":POD,"removed":True}]
+                 {"success":True,"pod_id":POD},row,{},row,{},[],{"pod_id":POD,"removed":True}]
         contents=b"synthetic ALoMa failure"
+        copies=0
         def fake_run(cmd,**kwargs):
+            nonlocal copies
             if cmd[0]=="ssh-keygen":
                 Path(cmd[-1]+".pub").write_text("ssh-ed25519 fake")
             elif "mkdir -p" in cmd[-1]:
                 with tarfile.open(fileobj=io.BytesIO(kwargs["input"]),mode="r:gz") as t:
                     self.assertEqual(t.getnames(),list(job.PACKAGE_FILES))
             elif "tar -czf" in cmd[-1]:
+                copies+=1
+                if copies>1:return type("Result",(),{"returncode":255})()
                 kwargs["stdout"].write(results_archive({"aloma-report.log":contents}))
             return type("Result",(),{"returncode":0})()
         def fake_popen(cmd,**kwargs):
             self.assertIn("run.sh cuda",cmd[-1])
-            return FakeRun(1)
+            class GrowingLog(FakeRun):
+                def wait(self,timeout=None):
+                    if len(self.steps)==1:
+                        kwargs["stdout"].write(b"last log")
+                        kwargs["stdout"].flush()
+                    return super().wait(timeout)
+            kwargs["stdout"].write(b"first log")
+            kwargs["stdout"].flush()
+            return GrowingLog(subprocess.TimeoutExpired("ssh",45),1)
         with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,self.env,clear=True):
             with patch.object(job,"RESULTS",Path(d)),patch.object(job,"api",side_effect=replies) as api,patch.object(job.subprocess,"run",side_effect=fake_run),patch.object(job.subprocess,"Popen",side_effect=fake_popen),patch.object(job.signal,"signal"),patch.object(job.time,"sleep"):
                 with self.assertRaisesRegex(RuntimeError,"benchmark incomplete"):
@@ -69,12 +82,30 @@ class Standalone(unittest.TestCase):
                 self.assertEqual(r["workload"],"aloma")
                 self.assertEqual(r["cleanup"],"verified_absent")
                 self.assertEqual(r["telemetry"]["manifest"]["aloma-report.log"],{"bytes":len(contents),"sha256":hashlib.sha256(contents).hexdigest()})
+                self.assertEqual(r["telemetry"]["status"],"partial")
+                self.assertEqual(r["telemetry"]["manifest"]["remote.log"],{"bytes":len(b"first loglast log"),"sha256":hashlib.sha256(b"first loglast log").hexdigest()})
                 rents=[c for c in api.call_args_list if c.args[0].endswith("/rent")]
                 self.assertEqual(len(rents),1)
                 self.assertEqual(rents[0].args[2]["pod_name"],self.name)
                 deletes=[c for c in api.call_args_list if c.args[1:2]==("DELETE",)]
                 self.assertEqual(len(deletes),1)
                 self.assertEqual(deletes[0].args[0],f"/pods/{POD}?expected_name={self.name}")
+
+    def test_wrong_response_uuid_not_scheduled(self):
+        row={"id":POD,"pod_name":"unrelated"}
+        replies=[[self.template],[],{"count":1,"nodes":[self.node]},self.quote,[],
+                 {"success":True,"pod_id":POD},row,RuntimeError("Lium API HTTP 409 (DELETE)")]
+        def keygen(cmd,**kwargs):Path(cmd[-1]+".pub").write_text("ssh-ed25519 fake")
+        with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,self.env,clear=True):
+            with patch.object(job,"RESULTS",Path(d)),patch.object(job,"api",side_effect=replies) as api,patch.object(job.subprocess,"run",side_effect=keygen),patch.object(job.signal,"signal"),patch.object(job.time,"sleep"):
+                with self.assertRaisesRegex(RuntimeError,"pre-schedule identity mismatch"):
+                    job.main()
+                self.assertFalse(any(c.args[0].endswith("schedule-removal") for c in api.call_args_list))
+                deletes=[c for c in api.call_args_list if c.args[1:2]==("DELETE",)]
+                self.assertEqual(deletes[0].args[0],f"/pods/{POD}?expected_name={self.name}")
+                r=json.loads((Path(d)/"controller.json").read_text())
+                self.assertEqual(r["cleanup"],"identity_mismatch_check_dashboard")
+                self.assertEqual(r["telemetry"]["status"],"unavailable")
 
     def test_quote_only_never_names_rent(self):
         replies=[[self.template],[],{"count":1,"nodes":[self.node]},self.quote,[],[],[],[]]

@@ -1138,6 +1138,13 @@ def main():
                 break
             if pod_id is None:
                 raise RuntimeError("no confirmed rental; inspect receipt")
+            # ALoMa never schedule an unverified response UUID. Lium schedule
+            # endpoint has no expected_name guard; verify exact owner first.
+            if WORKLOAD == "aloma":
+                pre_schedule = api(f"/pods/{pod_id}", key=key)
+                if (not isinstance(pre_schedule,dict) or canonical_uuid(pre_schedule.get("id")) != pod_id
+                        or pre_schedule.get("pod_name") != name):
+                    raise RuntimeError("ALoMa pre-schedule identity mismatch")
             # Absolute clock cap includes boot. If scheduling fails, finally deletes.
             api(f"/pods/{pod_id}/schedule-removal", "POST",
                 {"removal_scheduled_at": end_at.isoformat()}, key)
@@ -1222,6 +1229,12 @@ def main():
                 if pod_id:
                     receipt.update(pod_id=pod_id, recovered_after_ambiguous_rent=True)
             if pod_id:
+                if WORKLOAD == "aloma":
+                    refresh_aloma_manifest(receipt, RESULTS)
+                    try:
+                        save_receipt(receipt)
+                    except OSError as err:
+                        print("ALoMa final telemetry receipt:",type(err).__name__,flush=True)
                 receipt["cleanup"] = delete_and_verify(key, pod_id, name)
                 receipt["billing_record"] = billing_record(key, pod_id)
             elif receipt["state"] == "dry_run_requested":
@@ -1247,6 +1260,20 @@ def aloma_manifest(dest):
             raise ValueError("ALoMa telemetry exceeds size limit")
         result[name] = {"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest()}
     return result
+
+
+def refresh_aloma_manifest(receipt,dest):
+    """Final local manifest after remote.log closes, even if capture failed."""
+    info=receipt.setdefault("telemetry",{"status":"unavailable","snapshots":0,"failed_copies":0,
+                                         "last_error":"no_verified_ssh_capture"})
+    try:
+        info["manifest"]=aloma_manifest(dest)
+    except Exception as err:
+        info.pop("manifest",None)
+        info["manifest_error"]=type(err).__name__
+        if info["status"]=="complete":
+            info["status"]="partial"
+    # This never raises, and cannot block exact pod removal.
 
 
 def validate_aloma_results(dest):
