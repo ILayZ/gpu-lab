@@ -32,6 +32,7 @@ KNOWN_ERROR_CODES = DEFINITE_REJECTIONS | {"node_below_bandwidth_floor", "idempo
 TEMPLATE = "337fa40e-c9fd-4743-9698-6973d88e0dfc"
 TAG = "2.12.0-py3.12-cuda12.6-devel-ubuntu24.04-dind-lium1"
 CONFIRM = "rent cheapest RTX4090 1h max $0.30"
+QUOTE_CONFIRM = "quote only RTX4090 max $0.30"
 HERE = Path(__file__).resolve().parent
 RESULTS = HERE / "results"
 REMOTE = "/tmp/madrona-bench"
@@ -44,16 +45,20 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class LiumAPIError(RuntimeError):
-    def __init__(self, status, method, code=None, request_id=None):
+    def __init__(self, status, method, code=None, request_id=None, validation=None):
         super().__init__(f"Lium API HTTP {status} ({method})")
         self.status = status
         self.method = method
         self.code = code if isinstance(code, str) and code in KNOWN_ERROR_CODES else None
         self.request_id = request_id
+        self.validation = validation or []
 
     def diagnostic(self):
-        return {"http_status": self.status, "error_code": self.code or "unclassified",
-                "request_id": self.request_id}
+        result = {"http_status": self.status, "error_code": self.code or "unclassified",
+                  "request_id": self.request_id}
+        if self.validation:
+            result["validation"] = self.validation
+        return result
 
     def definitely_rejected_rent(self):
         return self.method == "POST" and self.status in (400, 409) and self.code in DEFINITE_REJECTIONS
@@ -81,6 +86,60 @@ def safe_error_fields(raw, header_request_id=None):
     return code, request_id
 
 
+VALIDATION_FIELDS = {
+    "body", "query", "header", "path", "pod_name", "template_id", "gpu_type",
+    "gpu_count", "min_vram_gb", "min_ram_gb", "min_disk_gb", "min_download_mbps",
+    "max_price_per_gpu_hour", "user_public_key", "rent_as_spot", "dry_run",
+    "termination_hours", "enable_jupyter", "enable_backups", "initial_port_count",
+    "move_on_failed_start", "skip_add_agent_ssh_key", "idempotency_key",
+    "Idempotency-Key", "idempotency-key", "enable_volume_encryption",
+}
+VALIDATION_TYPES = {"missing", "extra_forbidden", "value_error", "string_type", "string_pattern_mismatch",
+                    "uuid_parsing", "uuid_version", "uuid_type", "bool_type", "bool_parsing",
+                    "int_type", "int_parsing", "float_type", "float_parsing", "greater_than_equal",
+                    "less_than_equal", "greater_than", "less_than", "literal_error", "enum",
+                    "list_type", "union_tag_invalid", "json_invalid", "too_short", "too_long"}
+
+
+def safe_validation_fields(raw):
+    """Report only allowlisted field locations/types, never msg/input/context."""
+    try:
+        body = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return []
+    if not isinstance(body, dict):
+        return []
+    rows = []
+    for container in (body, body.get("error"), body.get("detail")):
+        if isinstance(container, list):
+            rows.extend(container[:20])
+        elif isinstance(container, dict):
+            for name in ("detail", "validation_errors"):
+                errors = container.get(name)
+                if isinstance(errors, list):
+                    rows.extend(errors[:20])
+                elif isinstance(errors, dict):
+                    rows.extend({"loc": [k]} for k in list(errors)[:20])
+    result = []
+    for row in rows[:40]:
+        if not isinstance(row, dict):
+            continue
+        loc = row.get("loc") or row.get("field")
+        if isinstance(loc, str):
+            loc = [loc]
+        if not isinstance(loc, (tuple, list)):
+            continue
+        path = [v if isinstance(v, str) and v in VALIDATION_FIELDS
+                else v if type(v) is int and 0 <= v < 100
+                else "other" for v in loc[:6]]
+        kind = row.get("type")
+        kind = kind if isinstance(kind, str) and kind in VALIDATION_TYPES else "other"
+        item = {"loc": path, "type": kind}
+        if item not in result:
+            result.append(item)
+    return result[:20]
+
+
 def api(path, method="GET", body=None, key=None, idem=None):
     if not path.startswith("/") or path.startswith("//"):
         raise ValueError("relative API path required")
@@ -102,10 +161,12 @@ def api(path, method="GET", body=None, key=None, idem=None):
         # bounded body to extract a known code and safe request identifier.
         try:
             raw = e.read(65537)
-            code, request_id = safe_error_fields(raw if len(raw) <= 65536 else b"", e.headers.get("X-Request-ID"))
+            raw = raw if len(raw) <= 65536 else b""
+            code, request_id = safe_error_fields(raw, e.headers.get("X-Request-ID"))
+            validation = safe_validation_fields(raw) if e.code == 422 else []
         except Exception:
-            code, request_id = None, None
-        raise LiumAPIError(e.code, method, code, request_id) from None
+            code, request_id, validation = None, None, []
+        raise LiumAPIError(e.code, method, code, request_id, validation) from None
 
 
 def finite_number(value):
@@ -187,19 +248,14 @@ def validate_offer(feed):
     return candidates[0]
 
 
-def idem_key(run_id, label):
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"https://github.com/ILayZ/lumine2-fnaf/actions/runs/{run_id}/madrona/{label}"))
-
-
 def dryrun_payload(pubkey, run_id, spot):
     # Explicit true, never use this endpoint to provision a paid rental.
-    return {"dry_run": True, "pod_name": pod_name(run_id), "user_public_key": pubkey,
-            "template_id": TEMPLATE, "gpu_type": "NVIDIA GeForce RTX 4090", "gpu_count": 1,
+    return {"dry_run": True, "pod_name": pod_name(run_id), "user_public_key": [pubkey],
+            "template_id": TEMPLATE, "gpu_type": "RTX4090", "gpu_count": 1,
             "min_vram_gb": 24, "min_ram_gb": 24, "min_disk_gb": 80,
             "min_download_mbps": 100, "max_price_per_gpu_hour": MAX_PRICE,
-            "rent_as_spot": spot, "termination_hours": 1, "move_on_failed_start": False,
-            "enable_jupyter": False, "enable_backups": False, "initial_port_count": 0,
-            "skip_add_agent_ssh_key": True}
+            "rent_as_spot": spot, "termination_hours": 1,
+            "enable_jupyter": False, "enable_backups": False}
 
 
 def dryrun_quotes(response):
@@ -242,9 +298,13 @@ def select_live_offer(pubkey, run_id, attempt, excluded, key):
         if not matching:
             continue
         try:
-            response = api("/executors/rent-by-spec", "POST", dryrun_payload(pubkey, run_id, spot),
-                           key, idem=idem_key(run_id, f"dry-{attempt}-{spot}"))
+            # Official SDK deliberately omits Idempotency-Key on a dry run.
+            payload = dryrun_payload(pubkey, run_id, spot)
+            if payload.get("dry_run") is not True:
+                raise RuntimeError("native quote must be a dry run")
+            response = api("/executors/rent-by-spec", "POST", payload, key)
         except LiumAPIError as err:
+            print("Dry run response:", json.dumps(err.diagnostic()), flush=True)
             if err.status == 409 and err.code == "no_executor_matches_spec":
                 print("Dry run: no provider match", flush=True)
                 continue
@@ -484,8 +544,8 @@ def save_receipt(receipt):
     tmp.replace(RESULTS / "controller.json")
 
 
-def checked_context():
-    if (os.getenv("CONFIRM") != CONFIRM or os.getenv("GITHUB_REPOSITORY") != "ILayZ/lumine2-fnaf"
+def checked_context(expected_confirmation=CONFIRM):
+    if (os.getenv("CONFIRM") != expected_confirmation or os.getenv("GITHUB_REPOSITORY") != "ILayZ/lumine2-fnaf"
             or os.getenv("GITHUB_REF") != "refs/heads/main" or os.getenv("GITHUB_RUN_ATTEMPT") != "1"):
         raise SystemExit("explicit first-attempt main-only GPU dispatch required")
     run_id = os.environ.get("GITHUB_RUN_ID", "")
@@ -549,6 +609,56 @@ def record_offer(receipt, offer):
                    selected_disk_free_gb=offer["disk_free_gb"], selected_cuda_driver=offer["cuda_driver"])
 
 
+def quote_only():
+    """Authenticated no-rent preflight; never invokes the named rent endpoint."""
+    run_id, key = checked_context(QUOTE_CONFIRM)
+    RESULTS.mkdir(exist_ok=True)
+    name = pod_name(run_id)
+    receipt = {"state": "quote_only", "named_rent_requests": 0, "paid_rental": None,
+               "price_cap_usd_per_hour": MAX_PRICE}
+    path = RESULTS / "quote-only.json"
+    quote_started = False
+    try:
+        validate_template(api("/templates", key=key))
+        if any(p.get("pod_name") == name for p in list_pods(key)):
+            raise RuntimeError("quote-only name conflict")
+        with tempfile.TemporaryDirectory(prefix="madrona-quote-") as workdir:
+            priv = Path(workdir) / "key"
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "madrona-quote-" + run_id, "-f", str(priv)],
+                           env=child_env(), check=True, timeout=15)
+            pubkey = priv.with_suffix(".pub").read_text().strip()
+            quote_started = True
+            offer = select_live_offer(pubkey, run_id, 1, set(), key)
+            record_offer(receipt, offer)
+        receipt["state"] = "quote_confirmed_pending_account_check"
+    except LiumAPIError as err:
+        receipt.update(state="quote_failed_no_named_rent", **err.diagnostic())
+        raise
+    except Exception:
+        receipt["state"] = "quote_failed_no_named_rent"
+        raise
+    finally:
+        if quote_started:
+            try:
+                try:
+                    absent = not any(p.get("pod_name") == name for p in list_pods(key))
+                except Exception:
+                    receipt.update(state="quote_account_check_failed", account_own_name_absent=None)
+                    raise RuntimeError("quote account check failed; inspect dashboard") from None
+                receipt["account_own_name_absent"] = absent
+                if not absent:
+                    receipt["state"] = "unexpected_quote_pod_check_dashboard"
+                    raise RuntimeError("unexpected quote-only pod; inspect dashboard")
+                receipt["paid_rental"] = False
+                if receipt["state"] == "quote_confirmed_pending_account_check":
+                    receipt["state"] = "quote_confirmed_no_pod"
+                    print("Native quote confirmed; no named rental submitted", flush=True)
+            finally:
+                path.write_text(json.dumps(receipt, indent=2) + "\n")
+        else:
+            path.write_text(json.dumps(receipt, indent=2) + "\n")
+
+
 def main():
     run_id, key = checked_context()
     RESULTS.mkdir(exist_ok=True)
@@ -582,8 +692,11 @@ def main():
                 started = dt.datetime.now(dt.timezone.utc)
                 deadline = time.monotonic() + 50 * 60
                 end_at = started + dt.timedelta(minutes=54)
+                # SDK uses UUID4 for the paid request; persist before sending.
+                request_key = str(uuid.uuid4())
                 current = {"number": attempt, "node": node, "quote_usd_per_hour": offer["selected_price"],
-                           "tier": offer["selected_tier"], "request_utc": started.isoformat()}
+                           "tier": offer["selected_tier"], "request_utc": started.isoformat(),
+                           "idempotency_key": request_key}
                 receipt["attempts"].append(current)
                 receipt.update(state="rent_requested", cleanup="unknown_check_dashboard_do_not_retry",
                                pod_name=name, request_utc=started.isoformat())
@@ -591,7 +704,7 @@ def main():
                 try:
                     resp = api(f"/executors/{node}/rent", "POST",
                                provision_payload(pubkey, run_id, offer), key,
-                               idem=idem_key(run_id, f"rent-{attempt}"))
+                               idem=request_key)
                 except LiumAPIError as err:
                     current.update(err.diagnostic())
                     save_receipt(receipt)
@@ -718,6 +831,8 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, interrupted)
     if sys.argv[1:] == ["--cleanup-only"]:
         cleanup_only()
+    elif sys.argv[1:] == ["--quote-only"]:
+        quote_only()
     elif not sys.argv[1:]:
         main()
     else:

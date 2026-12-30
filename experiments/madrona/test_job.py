@@ -6,6 +6,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+import uuid
 from unittest.mock import patch
 
 import bench
@@ -116,6 +117,8 @@ class SafetyTests(unittest.TestCase):
             self.assertEqual(selected["id"],OTHER_NODE)
             self.assertEqual(selected["selected_price"],.25)
             self.assertTrue(all(c.args[2].get("dry_run") is True for c in api.call_args_list[1:]))
+            self.assertTrue(all("idem" not in c.kwargs for c in api.call_args_list[1:]))
+            self.assertTrue(all(c.args[2]["user_public_key"] == ["fake"] and c.args[2]["gpu_type"] == "RTX4090" for c in api.call_args_list[1:]))
             self.assertTrue(all(c.args[2]["max_price_per_gpu_hour"]==.30 for c in api.call_args_list[1:]))
         with self.assertRaises(RuntimeError):
             job.dryrun_quotes(self.quote() | {"pod_id":NODE})
@@ -142,7 +145,42 @@ class SafetyTests(unittest.TestCase):
         self.assertFalse(job.LiumAPIError(409,"POST","idempotency_outcome_unknown").definitely_rejected_rent())
         self.assertFalse(job.LiumAPIError(500,"POST","node_unavailable").definitely_rejected_rent())
         self.assertFalse(job.LiumAPIError(409,"POST").definitely_rejected_rent())
-        self.assertNotEqual(job.idem_key("123","rent-1"),job.idem_key("123","rent-2"))
+        raw=json.dumps({"detail":[{"loc":["body","gpu_type"],"type":"literal_error","msg":"secret","input":"secret"},{"loc":["header","idempotency-key"],"type":"uuid_version"},{"loc":["body","private-token"],"type":"private-token"}]}).encode()
+        self.assertEqual(job.safe_validation_fields(raw),[{"loc":["body","gpu_type"],"type":"literal_error"},{"loc":["header","idempotency-key"],"type":"uuid_version"},{"loc":["body","other"],"type":"other"}])
+        self.assertNotIn("secret",json.dumps(job.LiumAPIError(422,"POST","validation_error",None,job.safe_validation_fields(raw)).diagnostic()))
+
+    def test_quote_only_never_names_paid_rental_even_when_validation_fails(self):
+        env={"CONFIRM":job.QUOTE_CONFIRM,"GITHUB_REPOSITORY":"ILayZ/lumine2-fnaf","GITHUB_REF":"refs/heads/main",
+             "GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","LIUM_API_KEY":"fake"}
+        template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
+        feed={"count":1,"nodes":[self.node()]}
+        def keygen(cmd,**kwargs): Path(cmd[-1]+".pub").write_text("ssh-ed25519 fake")
+        for fail in (False, True):
+            with self.subTest(fail=fail),tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
+                first=job.LiumAPIError(422,"POST","validation_error",None,[{"loc":["body","gpu_type"],"type":"literal_error"}]) if fail else self.quote()
+                replies=[[template],[],feed,first]+([] if fail else [self.quote()])+[[]]
+                with patch.object(job,"RESULTS",Path(d)),patch.object(job,"api",side_effect=replies) as api,patch.object(job.subprocess,"run",side_effect=keygen):
+                    if fail:
+                        with self.assertRaises(job.LiumAPIError):
+                            job.quote_only()
+                    else:
+                        job.quote_only()
+                    receipt=json.loads((Path(d)/"quote-only.json").read_text())
+                    self.assertEqual(receipt["named_rent_requests"],0)
+                    self.assertTrue(receipt["account_own_name_absent"])
+                    self.assertFalse(receipt["paid_rental"])
+                    posts=[c for c in api.call_args_list if c.args[1:2]==("POST",)]
+                    self.assertEqual(len(posts),1 if fail else 2)
+                    self.assertTrue(all(c.args[0]=="/executors/rent-by-spec" and c.args[2]["dry_run"] is True and "idem" not in c.kwargs for c in posts))
+                    if fail:
+                        self.assertEqual(receipt["validation"],[{"loc":["body","gpu_type"],"type":"literal_error"}])
+                    else:
+                        self.assertEqual(receipt["state"],"quote_confirmed_no_pod")
+                        self.assertEqual(receipt["node"],NODE)
+                with patch.object(job,"api") as api:
+                    with self.assertRaises(SystemExit):
+                        job.main()
+                    api.assert_not_called()
 
     def _lifecycle(self, rent_response, schedule_response=None):
         env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
@@ -284,7 +322,19 @@ class SafetyTests(unittest.TestCase):
         replies=[[template],[],job.LiumAPIError(409,"POST","node_unavailable"),[],
                  {"success":True,"pod_id":pod},RuntimeError("schedule failed"),{},[],{"pod_id":pod,"removed":True}]
         with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
-            with patch.object(job,"RESULTS",Path(d)),patch.object(job,"api",side_effect=replies) as api,patch.object(job,"select_live_offer",side_effect=[first,second]) as select,patch.object(job.subprocess,"run",side_effect=keygen),patch.object(job.time,"sleep"),patch.object(job.signal,"signal"):
+            responses=iter(replies)
+            def mock_api(*args,**kwargs):
+                if args[0].endswith("/rent"):
+                    key=kwargs["idem"]
+                    self.assertEqual(uuid.UUID(key).version,4)
+                    before=json.loads((Path(d)/"controller.json").read_text())
+                    self.assertEqual(before["attempts"][-1]["idempotency_key"],key)
+                    self.assertEqual(before["state"],"rent_requested")
+                reply=next(responses)
+                if isinstance(reply,Exception):
+                    raise reply
+                return reply
+            with patch.object(job,"RESULTS",Path(d)),patch.object(job,"api",side_effect=mock_api) as api,patch.object(job,"select_live_offer",side_effect=[first,second]) as select,patch.object(job.subprocess,"run",side_effect=keygen),patch.object(job.time,"sleep"),patch.object(job.signal,"signal"):
                 with self.assertRaisesRegex(RuntimeError,"schedule failed"):
                     job.main()
                 r=json.loads((Path(d)/"controller.json").read_text())
