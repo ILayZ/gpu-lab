@@ -91,6 +91,10 @@ guarded DELETE then authoritative absence and final bill, ambiguous quote/rent,
 missing bill, re-opened ledger and daily cap, no owner permission. B orphan
 sweep can recover a lost-response lease; reconciliation closes the ledger only
 after trusted cleanup proof, fresh authoritative absence and exact final bill.
+A native dry-run anomaly before an Offer is persisted has no trusted node
+binding, so automatic reconciliation deliberately refuses it. Keep the
+full reserve and require manual authoritative provider/billing review;
+never infer closure from an unbound name or empty list.
 
 ### $1/day and state
 

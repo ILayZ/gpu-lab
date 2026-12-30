@@ -181,18 +181,25 @@ class Lium:
         deadline=row.get("removal_scheduled_at")
         if not deadline or utc(deadline)>end+timedelta(seconds=5):
             raise Ambiguous()
-        if row.get("status") in {"PENDING","STARTING","PROVISIONING","CREATING","DEPLOYING"}:
+        boot=row.get("status") in {"PENDING","STARTING","PROVISIONING","CREATING","DEPLOYING"}
+        # Price limits apply during boot as well as RUNNING. Only a
+        # genuinely missing current boot price is permitted.
+        current=row.get("price")
+        if not (boot and current is None):
+            if type(current) not in (int,float) or not 0<micros(current)<=exp.max_hourly_micros:
+                raise Ambiguous()
+        for value,when in (("pending_price","price_change_effective_at"),("intro_normal_price","intro_ends_at")):
+            rate=row.get(value)
+            if rate is not None:
+                if type(rate) not in (int,float) or (micros(rate)>exp.max_hourly_micros and (not row.get(when) or utc(row[when])<=end)):
+                    raise Ambiguous()
+        if boot:
             count=row.get("gpu_count")
             if count not in (None,"") and not exactly_one_gpu(count):
                 raise Ambiguous()
             return None
         if row.get("status")!="RUNNING" or not exactly_one_gpu(row.get("gpu_count")):
             raise Ambiguous()
-        if not 0<micros(row.get("price"))<=exp.max_hourly_micros:
-            raise Ambiguous()
-        for value,when in (("pending_price","price_change_effective_at"),("intro_normal_price","intro_ends_at")):
-            if row.get(value) is not None and micros(row[value])>exp.max_hourly_micros and (not row.get(when) or utc(row[when])<=end):
-                raise Ambiguous()
         return parse_ssh(row["ssh_connect_cmd"])
 
     def delete(self,pod,expected_name):

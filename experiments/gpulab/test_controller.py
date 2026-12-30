@@ -3,6 +3,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from unittest.mock import Mock
 from experiments.gpulab.model import Experiment, Ledger, DAILY_CAP, micros
 from experiments.gpulab.lium import Lium
@@ -40,7 +43,7 @@ class Fake:
         self.exp=exp; self.ledger=ledger
         self.pods=[]; self.calls=[]; self.events=[]
         self.run_id=1; self.unknown_rent=False; self.quote_pod=False
-        self.wrong_node=False; self.no_bill=False
+        self.wrong_node=False; self.no_bill=False; self.boot_fields={}
     def __call__(self,path,method,body,idem):
         self.calls.append((path,method,body,idem))
         name=lease_name(self.run_id,KEY)
@@ -64,6 +67,7 @@ class Fake:
                         "status":"RUNNING","gpu_count":1,"rental_tier":"secure",
                         "created_at":NOW.isoformat(),"price":.30,
                         "ssh_connect_cmd":"ssh -p 12345 root@8.8.8.8"}]
+            self.pods[0].update(self.boot_fields)
             if self.wrong_node:self.pods[0]["executor_id"]="99999999-4444-4333-8222-111111111111"
             if self.unknown_rent:raise TimeoutError()
             return {"success":True,"pod_id":POD}
@@ -188,6 +192,24 @@ class Tests(unittest.TestCase):
         finally:again.db.close()
         self.assertEqual(self.http.calls,[])
 
+    def test_concurrent_budget_reservation(self):
+        exp=replace(self.exp,max_hourly_micros=600000)
+        barrier=Barrier(2)
+        def contender(run):
+            db=Ledger(Path(self.temp.name)/"ledger.sqlite")
+            try:
+                barrier.wait(timeout=5)
+                try:
+                    db.reserve(run,NOW,exp,"a"*40,lease_name(run,KEY),True)
+                    return "accepted"
+                except RuntimeError:
+                    return "rejected"
+            finally:db.db.close()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes=list(pool.map(contender,(1,2)))
+        self.assertCountEqual(outcomes,["accepted","rejected"])
+        self.assertEqual(self.ledger.used(NOW),600000)
+
     def test_orphan_cleaner_adapter_integration(self):
         self.http.unknown_rent=True
         self.invoke()  # provider has created a pod but lost the response
@@ -210,6 +232,28 @@ class Tests(unittest.TestCase):
         self.assertEqual(reconcile(self.ledger,self.provider,1,wrong,now=later)["state"],"unknown")
         self.assertEqual(reconcile(self.ledger,self.provider,1,closed[0],now=later)["state"],"closed")
         self.assertEqual(self.ledger.used(later),35700)
+
+    def test_boot_over_limit_current_and_future(self):
+        for run, fields in enumerate((
+            {"status":"PENDING","price":.31},
+            {"status":"STARTING","price":None,"pending_price":.31,
+             "price_change_effective_at":(NOW+dt.timedelta(minutes=20)).isoformat()},
+            {"status":"STARTING","price":"bad"},
+        ),start=10):
+            self.http.boot_fields=fields
+            before=self.workload.call_count
+            r=self.invoke(run)
+            self.assertEqual(self.workload.call_count,before)
+            self.assertFalse(r["workload_success"])
+            self.assertEqual(r["stage"],"verified_absent")
+
+    def test_quote_anomaly_requires_manual_reconciliation(self):
+        self.http.quote_pod=True
+        r=self.invoke()
+        proof={"pod_id":POD,"pod_name":r["name"],"head_sha":r["head_sha"],
+               "cleanup":"verified_absent","run_id":1,"node":NODE}
+        self.assertEqual(reconcile(self.ledger,self.provider,1,proof,now=NOW)["state"],"unknown")
+        self.assertEqual(self.ledger.used(NOW),300000)
 
     def test_digest_mismatch_no_native_quote(self):
         self.provider.verify_image=lambda *_:False
