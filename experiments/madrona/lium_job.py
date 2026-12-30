@@ -89,7 +89,7 @@ def safe_error_fields(raw, header_request_id=None):
 
 
 VALIDATION_FIELDS = {
-    "body", "query", "header", "path", "pod_name", "template_id", "gpu_type",
+    "body", "query", "header", "path", "__root__", "model", "pod_name", "template_id", "gpu_type", "dockerfile_content",
     "gpu_count", "min_vram_gb", "min_ram_gb", "min_disk_gb", "min_download_mbps",
     "max_price_per_gpu_hour", "user_public_key", "rent_as_spot", "dry_run",
     "termination_hours", "enable_jupyter", "enable_backups", "initial_port_count",
@@ -101,6 +101,31 @@ VALIDATION_TYPES = {"missing", "extra_forbidden", "value_error", "string_type", 
                     "int_type", "int_parsing", "float_type", "float_parsing", "greater_than_equal",
                     "less_than_equal", "greater_than", "less_than", "literal_error", "enum",
                     "list_type", "union_tag_invalid", "json_invalid", "too_short", "too_long"}
+
+
+def validation_reason(message):
+    """Classify a validation message without ever emitting its text or values."""
+    if not isinstance(message, str):
+        return None
+    msg = message[:1024].lower()
+    categories = (
+        ("template_or_dockerfile", ("template_id", "dockerfile_content")),
+        ("ssh_key_required_or_invalid", ("public_key",)),
+        ("ssh_key_required_or_invalid", ("ssh", "key")),
+        ("jupyter_key_constraint", ("jupyter",)),
+        ("termination_constraint", ("termination_hours",)),
+        ("reservation_constraint", ("reserved",)),
+        ("spot_constraint", ("spot",)),
+        ("gpu_type_constraint", ("gpu_type",)),
+        ("price_constraint", ("price",)),
+        ("resource_constraint", ("min_ram",)),
+        ("resource_constraint", ("min_disk",)),
+        ("resource_constraint", ("min_vram",)),
+        ("dry_run_constraint", ("dry_run",)),
+        ("idempotency_constraint", ("idempotency",)),
+    )
+    return next((reason for reason, words in categories
+                 if all(word in msg for word in words)), None)
 
 
 def safe_validation_fields(raw):
@@ -137,6 +162,9 @@ def safe_validation_fields(raw):
         kind = row.get("type")
         kind = kind if isinstance(kind, str) and kind in VALIDATION_TYPES else "other"
         item = {"loc": path, "type": kind}
+        reason = validation_reason(row.get("msg")) or validation_reason(row.get("message"))
+        if reason is not None:
+            item["reason"] = reason
         if item not in result:
             result.append(item)
     return result[:20]
@@ -272,18 +300,21 @@ def validate_offer(feed):
 
 def dryrun_payload(pubkey, run_id, spot):
     # Explicit true, never use this endpoint to provision a paid rental.
-    return {"dry_run": True, "pod_name": pod_name(run_id), "user_public_key": [pubkey],
-            "template_id": TEMPLATE, "gpu_type": "RTX4090", "gpu_count": 1,
-            "min_vram_gb": 24, "min_ram_gb": 24, "min_disk_gb": 80,
-            "min_download_mbps": 100, "max_price_per_gpu_hour": MAX_PRICE,
-            "rent_as_spot": spot, "termination_hours": 1,
-            "enable_jupyter": False, "enable_backups": False}
+    payload = {"dry_run": True, "pod_name": pod_name(run_id), "user_public_key": pubkey,
+               "gpu_type": "RTX 4090", "gpu_count": 1,
+               "min_vram_gb": 24, "min_ram_gb": 24, "min_disk_gb": 80,
+               "min_download_mbps": 100, "max_price_per_gpu_hour": MAX_PRICE,
+               "termination_hours": 1}
+    # Follow the documented minimal native quote request. The recommended
+    # quote template is not the fixed template used by the named paid rent.
+    if spot:
+        payload["rent_as_spot"] = True
+    return payload
 
 
 def dryrun_quotes(response):
     if (not isinstance(response, dict) or response.get("success") is not True
-            or response.get("dry_run") is not True or response.get("pod_id") is not None
-            or response.get("template_id") not in (None, TEMPLATE)):
+            or response.get("dry_run") is not True or response.get("pod_id") is not None):
         raise RuntimeError("unexpected dry-run response; do not rent")
     selected = response.get("selected_executor")
     alternatives = response.get("alternatives_considered")
