@@ -107,6 +107,26 @@ class Standalone(unittest.TestCase):
                 self.assertEqual(r["cleanup"],"identity_mismatch_check_dashboard")
                 self.assertEqual(r["telemetry"]["status"],"unavailable")
 
+    def test_final_manifest_error_still_deletes_but_fails_success_gate(self):
+        row=dict(id=POD,pod_name=self.name,executor_id=NODE,gpu_count="1",status="RUNNING",rental_tier="spot",
+                 price=.26,ssh_connect_cmd="ssh -p 40100 root@85.247.15.144",
+                 removal_scheduled_at=dt.datetime.now(dt.timezone.utc).isoformat())
+        replies=[[self.template],[],{"count":1,"nodes":[self.node]},self.quote,[],
+                 {"success":True,"pod_id":POD},row,{},row,{},[],{"pod_id":POD,"removed":True}]
+        def fake_run(cmd,**kwargs):
+            if cmd[0]=="ssh-keygen":Path(cmd[-1]+".pub").write_text("ssh-ed25519 fake")
+            elif "tar -czf" in cmd[-1]:kwargs["stdout"].write(results_archive({"aloma-report.json":b"{}"}))
+            return type("Result",(),{"returncode":0})()
+        with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,self.env,clear=True):
+            with patch.object(job,"RESULTS",Path(d)),patch.object(job,"api",side_effect=replies) as api,patch.object(job.subprocess,"run",side_effect=fake_run),patch.object(job.subprocess,"Popen",FakeRun(0)),patch.object(job,"validate_aloma_results"),patch.object(job,"aloma_manifest",side_effect=[{"aloma-report.json":{"bytes":2,"sha256":"0"*64}},OSError()]),patch.object(job.signal,"signal"),patch.object(job.time,"sleep"):
+                with self.assertRaisesRegex(SystemExit,"final telemetry/result not confirmed"):
+                    job.main()
+                r=json.loads((Path(d)/"controller.json").read_text())
+                self.assertEqual(r["cleanup"],"verified_absent")
+                self.assertEqual(r["state"],"partial_or_failure")
+                self.assertNotIn("manifest",r["telemetry"])
+                self.assertTrue(any(c.args[1:2]==("DELETE",) for c in api.call_args_list))
+
     def test_quote_only_never_names_rent(self):
         replies=[[self.template],[],{"count":1,"nodes":[self.node]},self.quote,[],[],[],[]]
         def keygen(cmd,**kwargs):Path(cmd[-1]+".pub").write_text("ssh-ed25519 fake")

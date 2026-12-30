@@ -1230,10 +1230,15 @@ def main():
                     receipt.update(pod_id=pod_id, recovered_after_ambiguous_rent=True)
             if pod_id:
                 if WORKLOAD == "aloma":
-                    refresh_aloma_manifest(receipt, RESULTS)
+                    finalized = refresh_aloma_manifest(receipt, RESULTS)
+                    if not finalized and receipt.get("state") == "finished":
+                        receipt["state"] = "partial_or_failure"
                     try:
                         save_receipt(receipt)
                     except OSError as err:
+                        receipt["final_manifest_receipt_write_error"] = type(err).__name__
+                        if receipt.get("state") == "finished":
+                            receipt["state"] = "partial_or_failure"
                         print("ALoMa final telemetry receipt:",type(err).__name__,flush=True)
                 receipt["cleanup"] = delete_and_verify(key, pod_id, name)
                 receipt["billing_record"] = billing_record(key, pod_id)
@@ -1244,6 +1249,8 @@ def main():
             save_receipt(receipt)
     if receipt["cleanup"] != "verified_absent":
         raise SystemExit("Cleanup not confirmed; check Lium dashboard")
+    if WORKLOAD == "aloma" and receipt.get("state") != "finished":
+        raise SystemExit("ALoMa final telemetry/result not confirmed; pod absent")
     print("Benchmark finished; pod absent from account listing. See artifacts.")
 
 
@@ -1268,11 +1275,15 @@ def refresh_aloma_manifest(receipt,dest):
                                          "last_error":"no_verified_ssh_capture"})
     try:
         info["manifest"]=aloma_manifest(dest)
+        if receipt.get("state")=="finished" and "aloma-report.json" not in info["manifest"]:
+            raise ValueError("final report missing from manifest")
+        return True
     except Exception as err:
         info.pop("manifest",None)
         info["manifest_error"]=type(err).__name__
         if info["status"]=="complete":
             info["status"]="partial"
+        return False
     # This never raises, and cannot block exact pod removal.
 
 
