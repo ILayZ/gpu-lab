@@ -28,6 +28,11 @@ import uuid
 
 API = "https://lium.io/api"
 MAX_PRICE = .30
+MIN_RAM = 24
+MIN_DISK = 80
+MIN_DOWN = 100
+TARGET_MINUTES = 60
+TARGET_TIER = None
 MAX_RENT_ATTEMPTS = 3
 DEFINITE_REJECTIONS = {"node_unavailable", "node_rent_in_progress", "node_paused_by_provider", "provider_banned", "price_changed"}
 KNOWN_ERROR_CODES = DEFINITE_REJECTIONS | {"node_below_bandwidth_floor", "idempotency_in_progress", "idempotency_outcome_unknown", "idempotency_key_invalid", "idempotency_key_reused", "no_executor_matches_spec", "node_not_found", "conflict", "gpu_count_invalid", "gpu_split_not_allowed", "template_invalid", "own_rent_in_progress", "image_needs_newer_driver", "client_error", "validation_error", "account_unfunded", "insufficient_balance", "upstream_unavailable", "internal_error"}
@@ -42,6 +47,7 @@ WORKLOAD = "madrona"
 POD_PREFIX = "madrona-bench-"
 PACKAGE_FILES = ("run.sh", "bench.py", "nvrtc_probe.py")
 RUN_MODE = "gpu"
+QWEN_RESULTS = {"install.log", "versions.txt", "gpu.csv", "resources.json", "transfer.json", "qwen-report.json", "server.log"}
 ALOMA_RESULTS = {"install.log", "versions.txt", "gpu.csv", "aloma-report.json", "aloma-report.log"}
 MAX_ARTIFACT = 40 * 1024 * 1024
 SNAPSHOT_SECONDS = 45
@@ -274,14 +280,16 @@ def candidate_offers(feed):
                 and at_least(n.get("available_gpu_count"), 1)
                 and type(n.get("min_rentable_gpu_count")) is int
                 and n["min_rentable_gpu_count"] == 1
-                and at_least(n.get("disk_free_gb"), 80)
-                and at_least(n.get("ram_gb"), 24)
+                and at_least(n.get("disk_free_gb"), MIN_DISK)
+                and at_least(n.get("ram_gb"), MIN_RAM)
                 and cuda_supported(n.get("cuda_driver"))):
             continue
         if any(finite_number(n.get(k)) and n[k] < 100
                for k in ("network_upload_mbps", "network_download_mbps")):
             continue
         tier = n.get("tier")
+        if TARGET_TIER is not None and (tier != TARGET_TIER or not at_least(n.get("network_download_mbps"), MIN_DOWN)):
+            continue
         listed = n.get("price_per_gpu_hour")
         # OpenAPI: actual Spot nodes rent at their listed rate regardless
         # of rent_as_spot. Defer the distinct Secure-as-Spot offer mode.
@@ -302,7 +310,7 @@ def offer_order(n):
 def validate_offer(feed):
     candidates = candidate_offers(feed)
     if not candidates:
-        raise RuntimeError("no qualifying worldwide 4090 at <= $0.30/h; no rental")
+        raise RuntimeError("no qualifying worldwide 4090 within price/resource cap; no rental")
     return candidates[0]
 
 
@@ -312,8 +320,8 @@ def dryrun_payload(pubkey, run_id):
     # Backups and migration default to true in OpenAPI; disable both.
     return {"dry_run": True, "pod_name": pod_name(run_id), "user_public_key": pubkey,
             "gpu_type": "RTX 4090", "gpu_count": 1,
-            "min_vram_gb": 24, "min_ram_gb": 24, "min_disk_gb": 80,
-            "min_download_mbps": 100, "max_price_per_gpu_hour": MAX_PRICE,
+            "min_vram_gb": 24, "min_ram_gb": MIN_RAM, "min_disk_gb": MIN_DISK,
+            "min_download_mbps": MIN_DOWN, "max_price_per_gpu_hour": MAX_PRICE,
             "termination_hours": 1, "enable_backups": False,
             "move_on_failed_start": False}
 
@@ -475,8 +483,8 @@ def replace_results(raw, dest):
         staging = Path(staging)
         safe_extract(raw, staging)
         files = sorted(staging.iterdir())
-        if WORKLOAD == "aloma" and any(f.name not in ALOMA_RESULTS for f in files):
-            raise ValueError("unexpected ALoMa telemetry file")
+        if WORKLOAD in {"aloma", "qwen4"} and any(f.name not in workload_results() for f in files):
+            raise ValueError("unexpected standalone telemetry file")
         if any(f.name in OWN_FILES for f in files):
             raise ValueError("pod result uses a controller file name")
         for f in files:
@@ -507,12 +515,12 @@ class Telemetry:
                                     stdout=transfer, stderr=subprocess.DEVNULL, timeout=timeout,
                                     preexec_fn=limit_file).returncode
                 # GNU tar returns 1 if a log grew while read; the archive is valid.
-                if rc not in (0, 1) or (WORKLOAD == "aloma" and rc != 0):
+                if rc not in (0, 1) or (WORKLOAD in {"aloma", "qwen4"} and rc != 0):
                     raise RuntimeError("remote tar failed")
                 transfer.seek(0)
                 raw = transfer.read(MAX_ARTIFACT + 1)
             files = replace_results(raw, RESULTS)
-            manifest = aloma_manifest(RESULTS) if WORKLOAD == "aloma" else None
+            manifest = aloma_manifest(RESULTS) if WORKLOAD in {"aloma", "qwen4"} else None
         except Exception as err:
             self.info["failed_copies"] += 1
             self.info["last_error"] = type(err).__name__
@@ -589,7 +597,7 @@ def provision_payload(pubkey, run_id, offer):
             "enable_jupyter": False, "enable_backups": False,
             "initial_port_count": 0, "move_on_failed_start": False,
             "rent_as_spot": offer["rent_as_spot"], "skip_add_agent_ssh_key": True,
-            "expected_price_per_gpu_hour": float(min(Decimal(str(offer["selected_price"])), Decimal("0.29"))), "reserved": False}
+            "expected_price_per_gpu_hour": float(min(Decimal(str(offer["selected_price"])), Decimal(str(MAX_PRICE)) - Decimal("0.01"))), "reserved": False}
 
 
 
@@ -670,7 +678,7 @@ def validate_rented_identity(status, pod, node, name, selected_tier, receipt):
         reason = "executor_uuid_mismatch_or_missing"
     elif status.get("pod_name") != name:
         reason = "pod_name_mismatch"
-    elif tier_raw not in (None, "") and tier != selected_tier:
+    elif (tier_raw not in (None, "") or (WORKLOAD == "qwen4" and state == "RUNNING")) and tier != selected_tier:
         reason = "rental_tier_mismatch"
     elif count == 1:
         reason = "identity_confirmed"
@@ -846,10 +854,10 @@ def save_receipt(receipt, path=None):
 def checked_context(expected_confirmation=None):
     if expected_confirmation is None:
         expected_confirmation = CONFIRM
-    if WORKLOAD == "aloma" and (os.getenv("GITHUB_WORKFLOW_REF") != "ILayZ/lumine2-fnaf/.github/workflows/aloma-gpu.yml@refs/heads/main"
+    if WORKLOAD in {"aloma", "qwen4"} and (os.getenv("GITHUB_WORKFLOW_REF") != f"ILayZ/lumine2-fnaf/.github/workflows/{'qwen4-gpu' if WORKLOAD == 'qwen4' else 'aloma-gpu'}.yml@refs/heads/main"
             or os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch"
             or os.getenv("GITHUB_ACTOR") != "ILayZ" or os.getenv("GITHUB_TRIGGERING_ACTOR") != "ILayZ"):
-        raise SystemExit("explicit owner ALoMa standalone workflow required")
+        raise SystemExit("explicit owner standalone workflow required")
     if (os.getenv("CONFIRM") != expected_confirmation or os.getenv("GITHUB_REPOSITORY") != "ILayZ/lumine2-fnaf"
             or os.getenv("GITHUB_REF") != "refs/heads/main" or os.getenv("GITHUB_RUN_ATTEMPT") != "1"):
         raise SystemExit("explicit first-attempt main-only GPU dispatch required")
@@ -921,8 +929,10 @@ def cleanup_only():
         print("No controller receipt; no recorded rent request")
         return
     receipt = json.loads(path.read_text())
-    if WORKLOAD == "aloma" and receipt.get("workload") != "aloma":
-        raise SystemExit("ALoMa receipt workload mismatch")
+    if WORKLOAD in {"aloma", "qwen4"} and receipt.get("workload") != WORKLOAD:
+        raise SystemExit("standalone receipt workload mismatch")
+    if WORKLOAD == "qwen4" and (receipt.get("target_minutes") != TARGET_MINUTES or receipt.get("target_tier") != TARGET_TIER):
+        raise SystemExit("Qwen4 receipt scope mismatch")
     if receipt.get("state") == "not_rented" or (receipt.get("state") == "rent_rejected" and receipt.get("cleanup") == "verified_absent"):
         return
     name = pod_name(run_id)
@@ -1008,6 +1018,8 @@ def quote_only():
                "workload": WORKLOAD,
                "paid_rental": None, "quote_validated": False,
                "cleanup": "not_needed", "price_cap_usd_per_hour": MAX_PRICE}
+    if WORKLOAD == "qwen4":
+        receipt.update(target_minutes=TARGET_MINUTES, target_tier=TARGET_TIER)
     path = RESULTS / "quote-only.json"
     save_receipt(receipt, path)
     try:
@@ -1045,8 +1057,10 @@ def cleanup_quote_only():
         print("No quote receipt; no recorded dry run")
         return
     receipt = json.loads(path.read_text())
-    if receipt.get("pod_name") != name or receipt.get("named_rent_requests") != 0 or (WORKLOAD=="aloma" and receipt.get("workload")!="aloma"):
+    if receipt.get("pod_name") != name or receipt.get("named_rent_requests") != 0 or (WORKLOAD in {"aloma", "qwen4"} and receipt.get("workload")!=WORKLOAD):
         raise SystemExit("Quote receipt identity invalid; inspect dashboard")
+    if WORKLOAD == "qwen4" and (receipt.get("target_minutes") != TARGET_MINUTES or receipt.get("target_tier") != TARGET_TIER):
+        raise SystemExit("Qwen4 quote scope mismatch")
     if receipt.get("state") == "not_rented":
         return
     if receipt.get("state") not in {"dry_run_requested", "quote_confirmed_no_pod", "quote_failed_no_named_rent",
@@ -1070,6 +1084,8 @@ def main():
                "workload": WORKLOAD,
                "max_requested_hours": 1, "state": "not_rented", "cleanup": "not_needed",
                "attempts": []}
+    if WORKLOAD == "qwen4":
+        receipt.update(target_minutes=TARGET_MINUTES, target_tier=TARGET_TIER)
     save_receipt(receipt)
     pod_id = None
     started = None
@@ -1096,8 +1112,8 @@ def main():
                     raise RuntimeError("refusing previously rejected node")
                 record_offer(receipt, offer)
                 started = dt.datetime.now(dt.timezone.utc)
-                deadline = time.monotonic() + 50 * 60
-                end_at = started + dt.timedelta(minutes=54)
+                deadline = time.monotonic() + (TARGET_MINUTES-10) * 60
+                end_at = started + dt.timedelta(minutes=TARGET_MINUTES-6)
                 # SDK uses UUID4 for the paid request; persist before sending.
                 request_key = str(uuid.uuid4())
                 current = {"number": attempt, "node": node, "quote_usd_per_hour": offer["selected_price"],
@@ -1140,7 +1156,7 @@ def main():
                 raise RuntimeError("no confirmed rental; inspect receipt")
             # ALoMa never schedule an unverified response UUID. Lium schedule
             # endpoint has no expected_name guard; verify exact owner first.
-            if WORKLOAD == "aloma":
+            if WORKLOAD in {"aloma", "qwen4"}:
                 pre_schedule = api(f"/pods/{pod_id}", key=key)
                 if (not isinstance(pre_schedule,dict) or canonical_uuid(pre_schedule.get("id")) != pod_id
                         or pre_schedule.get("pod_name") != name):
@@ -1162,7 +1178,7 @@ def main():
                     receipt["reported_hourly_price"] = price
                 if status.get("status") == "RUNNING" and identity_confirmed:
                     break
-                if status.get("status") in {"CREATION_FAILED", "DELETING", "DELETED", "TERMINATED"} or time.monotonic() > deadline - 35*60:
+                if status.get("status") in {"CREATION_FAILED", "DELETING", "DELETED", "TERMINATED"} or time.monotonic() > deadline - (TARGET_MINUTES-25)*60:
                     raise RuntimeError("boot failed or exceeded 15 minutes")
                 time.sleep(10)
                 status = api(f"/pods/{pod_id}", key=key)
@@ -1194,7 +1210,8 @@ def main():
                 raise RuntimeError("not enough time for benchmark")
             telemetry = Telemetry(ssh, receipt)
             with (RESULTS / "remote.log").open("wb") as log:
-                rc = run_remote(ssh + [f"timeout {left} bash {REMOTE}/run.sh {RUN_MODE}"], log, left + 15, telemetry)
+                remote_args = f"{RUN_MODE} {left}" if WORKLOAD == "qwen4" else RUN_MODE
+                rc = run_remote(ssh + [f"timeout {left} bash {REMOTE}/run.sh {remote_args}"], log, left + 15, telemetry)
             receipt["remote_exit_code"] = rc
             telemetry.finish(run_ended=rc not in (124, 255))
             receipt["state"] = "partial_or_failure"
@@ -1202,7 +1219,9 @@ def main():
                 raise RuntimeError("benchmark incomplete; inspect artifacts")
             if telemetry.info["status"] != "complete":
                 raise RuntimeError("results not fully copied; inspect artifacts")
-            if WORKLOAD == "aloma":
+            if WORKLOAD == "qwen4":
+                validate_qwen_results(RESULTS)
+            elif WORKLOAD == "aloma":
                 validate_aloma_results(RESULTS)
             else:
                 validate_matched_results(RESULTS)
@@ -1229,7 +1248,7 @@ def main():
                 if pod_id:
                     receipt.update(pod_id=pod_id, recovered_after_ambiguous_rent=True)
             if pod_id:
-                if WORKLOAD == "aloma":
+                if WORKLOAD in {"aloma", "qwen4"}:
                     finalized = refresh_aloma_manifest(receipt, RESULTS)
                     if not finalized and receipt.get("state") == "finished":
                         receipt["state"] = "partial_or_failure"
@@ -1249,15 +1268,19 @@ def main():
             save_receipt(receipt)
     if receipt["cleanup"] != "verified_absent":
         raise SystemExit("Cleanup not confirmed; check Lium dashboard")
-    if WORKLOAD == "aloma" and receipt.get("state") != "finished":
+    if WORKLOAD in {"aloma", "qwen4"} and receipt.get("state") != "finished":
         raise SystemExit("ALoMa final telemetry/result not confirmed; pod absent")
     print("Benchmark finished; pod absent from account listing. See artifacts.")
+
+
+def workload_results():
+    return QWEN_RESULTS if WORKLOAD == "qwen4" else ALOMA_RESULTS
 
 
 def aloma_manifest(dest):
     """Hash only bounded known aggregate/log files kept on this runner."""
     result = {}
-    for name in sorted(ALOMA_RESULTS | {"remote.log"}):
+    for name in sorted(workload_results() | {"remote.log"}):
         path = dest / name
         if not path.is_file() or path.is_symlink():
             continue
@@ -1275,7 +1298,7 @@ def refresh_aloma_manifest(receipt,dest):
                                          "last_error":"no_verified_ssh_capture"})
     try:
         info["manifest"]=aloma_manifest(dest)
-        if receipt.get("state")=="finished" and "aloma-report.json" not in info["manifest"]:
+        if receipt.get("state")=="finished" and ("qwen-report.json" if WORKLOAD == "qwen4" else "aloma-report.json") not in info["manifest"]:
             raise ValueError("final report missing from manifest")
         return True
     except Exception as err:
@@ -1312,6 +1335,32 @@ def configure_aloma():
     MAX_RENT_ATTEMPTS = 1
 
 
+def validate_qwen_results(dest):
+    # Fixed local code only, never remote-provided executable.
+    spec = importlib.util.spec_from_file_location("qwen_validator", HERE/"bench.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.validate_directory(dest)
+
+
+def configure_qwen():
+    global WORKLOAD, POD_PREFIX, PACKAGE_FILES, RUN_MODE, HERE, RESULTS, REMOTE, CONFIRM, QUOTE_CONFIRM, MAX_RENT_ATTEMPTS
+    global MAX_PRICE, MIN_RAM, MIN_DISK, MIN_DOWN, TARGET_MINUTES, TARGET_TIER
+    if WORKLOAD != "madrona":
+        raise RuntimeError("workload already configured")
+    tier, minutes = os.getenv("QWEN_TIER"), os.getenv("QWEN_MINUTES")
+    if tier not in ("secure", "spot") or minutes not in ("30", "60"):
+        raise SystemExit("explicit Qwen tier and duration required")
+    WORKLOAD, POD_PREFIX = "qwen4", "qwen4-bench-"
+    PACKAGE_FILES, RUN_MODE = ("run.sh", "bench.py", "pins.json", "tasks.json"), "cuda"
+    HERE = HERE.parent / "qwen4"
+    RESULTS, REMOTE = HERE / "results", "/tmp/qwen4-bench"
+    MAX_PRICE, MIN_RAM, MIN_DISK, MIN_DOWN = .20, 55, 100, 300
+    TARGET_MINUTES, TARGET_TIER, MAX_RENT_ATTEMPTS = int(minutes), tier, 1
+    CONFIRM = f"rent Qwen4 RTX4090 {tier} {minutes}m target 1h max $0.20"
+    QUOTE_CONFIRM = f"quote only Qwen4 RTX4090 {tier} {minutes}m target max $0.20"
+
+
 def interrupted(*_):
     raise KeyboardInterrupt
 
@@ -1322,6 +1371,9 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     if args[:1] == ["--aloma"]:
         configure_aloma()
+        args = args[1:]
+    elif args[:1] == ["--qwen4"]:
+        configure_qwen()
         args = args[1:]
     if args == ["--cleanup-only"]:
         cleanup_only()
