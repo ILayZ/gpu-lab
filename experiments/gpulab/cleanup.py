@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import json
 import re
 import time
 from pathlib import Path
@@ -97,9 +98,16 @@ def decode_archive(raw):
         return checked_files({p.name:p.read_bytes() for p in path.iterdir()})
 
 
+def file_digest(value):
+    return {"bytes": len(value), "sha256": hashlib.sha256(value).hexdigest()}
+
+
 def manifest(files):
-    return {n: {"bytes": len(v), "sha256": hashlib.sha256(v).hexdigest()}
-            for n, v in sorted(files.items())}
+    return {n: file_digest(v) for n, v in sorted(files.items())}
+
+
+def durable_ack(receipt_bytes, files):
+    return {"receipt": file_digest(receipt_bytes), "files": manifest(files)}
 
 
 def sweep(provider, lookup_run, key, prior, capture, preserve, finalize,
@@ -110,7 +118,7 @@ def sweep(provider, lookup_run, key, prior, capture, preserve, finalize,
     prior(Owned) -> validated bytes from durable snapshots, no private frames
     capture(Owned, seconds) -> (file map, archive_consistent, producer_ended)
       MUST enforce timeout (including SSH connection); no credentials in output
-    preserve(receipt, files) -> independently verified durable file manifest
+    preserve(receipt_bytes, files) -> independently read-back verified receipt digest and file manifest
     finalize(receipt) -> persist resulting cleanup/billing state.
     No rent surface. If preservation is unavailable, no DELETE; hard TTL
     remains the backstop. Network adapters are deliberately not wired in B.
@@ -134,7 +142,7 @@ def sweep(provider, lookup_run, key, prior, capture, preserve, finalize,
         # means do not touch the listing, even if a different UUID matches.
         if sum(r.get("pod_name") == asset.name for r in rows) != 1 or sum(canonical_uuid(r.get("id")) == asset.pod for r in rows) != 1:
             continue
-        receipt = {"pod_id": asset.pod, "node": asset.node, "pod_name": asset.name,
+        receipt = {"schema": 1, "pod_id": asset.pod, "node": asset.node, "pod_name": asset.name,
                    "run_id": asset.run, "head_sha": asset.sha, "cleanup": "planned",
                    "telemetry": {"status":"unavailable", "attempts":0, "reasons":[]}}
         receipts.append(receipt)
@@ -169,8 +177,11 @@ def sweep(provider, lookup_run, key, prior, capture, preserve, finalize,
             try:
                 snapshot, consistent, ended = capture(asset, min(left, 45))
                 snapshot = checked_files(snapshot)
+                if consistent is not True:
+                    info["reasons"].append("capture_inconsistent")
+                    continue  # never overwrite a prior valid file with unstable bytes
                 files = checked_files({**files, **snapshot})
-                if snapshot and consistent is True and ended is True:
+                if snapshot and ended is True:
                     info["status"] = "complete"
                     break
                 info["reasons"].append("capture_incomplete")
@@ -182,7 +193,10 @@ def sweep(provider, lookup_run, key, prior, capture, preserve, finalize,
         try:
             # Positive durable acknowledgement with exact SHA and size is
             # mandatory. A mismatch or failed upload never looks clean.
-            if preserve(receipt, files) != info["manifest"]:
+            receipt["cleanup"] = "preservation_pending"
+            serialized = json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            expected = durable_ack(serialized, files)
+            if preserve(serialized, dict(files)) != expected:
                 raise RuntimeError("manifest mismatch")
         except Exception:
             receipt["cleanup"] = "preservation_unconfirmed_ttl_only"

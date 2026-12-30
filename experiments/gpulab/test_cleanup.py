@@ -37,7 +37,7 @@ class Tests(unittest.TestCase):
         def preserve(receipt, files):
             self.events.append("preserve")
             self.saved.update(files)
-            return manifest(files)
+            return durable_ack(receipt, files)
         self.preserve = Mock(side_effect=preserve)
         self.p.delete.side_effect = lambda *a, **k: self.events.append("delete") or True
         self.finalize = Mock(side_effect=lambda x: self.events.append("finalize"))
@@ -50,6 +50,9 @@ class Tests(unittest.TestCase):
         r, = self.invoke()
         self.assertEqual(self.events,["preserve","delete","finalize"])
         self.assertEqual(r["cleanup"],"verified_absent")
+        receipt_bytes, _ = self.preserve.call_args.args
+        self.assertEqual(json.loads(receipt_bytes)["schema"], 1)
+        self.assertEqual(json.loads(receipt_bytes)["cleanup"], "preservation_pending")
         self.assertEqual(r["telemetry"]["status"],"complete")
         self.assertEqual(r["telemetry"]["manifest"],manifest(self.saved))
         self.assertEqual(r["billing"]["total"],.03)
@@ -100,6 +103,28 @@ class Tests(unittest.TestCase):
     def test_manifest_mismatch(self):
         self.preserve.side_effect = None
         self.preserve.return_value = {}
+        r, = self.invoke()
+        self.assertEqual(r["cleanup"],"preservation_unconfirmed_ttl_only")
+        self.p.delete.assert_not_called()
+
+    def test_inconsistent_capture_preserves_prior(self):
+        self.capture.return_value = ({"cpu-1.json":b"truncated"},False,True)
+        r, = self.invoke()
+        self.assertEqual(r["telemetry"]["status"],"partial")
+        self.assertEqual(self.saved,{"cpu-1.json":b"old"})
+        self.assertIn("capture_inconsistent",r["telemetry"]["reasons"])
+
+    def test_missing_receipt_ack_even_empty_files(self):
+        self.prior.side_effect = FileNotFoundError
+        self.capture.side_effect = PermissionError
+        self.preserve.side_effect = None
+        self.preserve.return_value = {"files":{}}
+        r, = self.invoke()
+        self.assertEqual(r["cleanup"],"preservation_unconfirmed_ttl_only")
+        self.p.delete.assert_not_called()
+
+    def test_wrong_receipt_digest(self):
+        self.preserve.side_effect = lambda receipt, files: {"files":manifest(files),"receipt":{"bytes":len(receipt),"sha256":"0"*64}}
         r, = self.invoke()
         self.assertEqual(r["cleanup"],"preservation_unconfirmed_ttl_only")
         self.p.delete.assert_not_called()

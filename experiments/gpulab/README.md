@@ -21,7 +21,11 @@ introduced by phase B. Existing Madrona and Lumine2 jobs are unchanged.
   receipt with equivalent provenance could replace the marker, but a
   crashed runner might not have uploaded the receipt; this scheme permits
   recovery from provider listing plus verified trusted workflow metadata.
-  Phase B creates no key and cannot recover existing unrelated pods.
+  Phase B creates no key and cannot recover existing unrelated pods. A visible
+  valid marker could be copied by another allocator sharing the account;
+  C must ensure allocation of this namespace is restricted to the trusted
+  producer and require matching signed UUID/node lease receipt where available.
+  The marker is not a defense against a malicious copied-name allocation.
 - Require the exact owning workflow path, first owner-dispatch attempt,
   main branch/ref and same repository/head repository, completed run,
   immutable SHA, exact creation timestamp inside its run window, 50-minute
@@ -37,10 +41,10 @@ introduced by phase B. Existing Madrona and Lumine2 jobs are unchanged.
 - Before deletion, merge prior snapshots with bounded final capture
   (up to two 45s attempts, within 90s total and before hard TTL minus 30s).
   If TTL elapsed, do not delay deletion with capture. Keep earlier data
-  when capture fails, classify complete only on consistent final archive
+  when capture fails or is inconsistent (never overwrite valid previous bytes), classify complete only on consistent final archive
   after producer ended; partial when any data saved; unavailable otherwise.
   Missing cleanup SSH key is an explicit capture failure, not success.
-- Persist receipt, bytes and SHA-256 manifest to independently verified
+- Persist versioned canonical receipt bytes plus files, with exact byte counts and SHA-256 for both receipt and file manifest to independently verified
   durable storage BEFORE deletion. Storage failure/mismatch means no
   DELETE, explicit check-dashboard receipt and provider TTL fallback.
   Phase C must implement storage ack (not upload after deletion), verify
