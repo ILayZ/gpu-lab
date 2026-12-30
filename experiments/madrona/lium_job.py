@@ -228,6 +228,16 @@ def dryrun_quotes(response):
     return quotes
 
 
+def refuse_dry_run_pod(key, name):
+    """Stop before any further POST if a dry run left a pod in the account.
+
+    A normal-looking reply does not prove that nothing was created. A failed
+    listing raises too; main() then runs cleanup_after_dry_run.
+    """
+    if any(r["pod_name"] == name for r in list_pods(key)):
+        raise RuntimeError("dry run created a pod; do not rent")
+
+
 def select_live_offer(pubkey, run_id, attempt, excluded, key):
     # Native dry run confirms real pod-sized resources and server-side live
     # feasibility; cross-check exact model/24 GB/driver with public catalogue.
@@ -247,9 +257,11 @@ def select_live_offer(pubkey, run_id, attempt, excluded, key):
         except LiumAPIError as err:
             if err.status == 409 and err.code == "no_executor_matches_spec":
                 print("Dry run: no provider match", flush=True)
+                refuse_dry_run_pod(key, pod_name(run_id))
                 continue
             raise
         quotes = dryrun_quotes(response)
+        refuse_dry_run_pod(key, pod_name(run_id))
         for n in matching:
             if n["id"] in quotes:
                 confirmed.append({**n, "catalogue_price": n["selected_price"],
@@ -497,6 +509,35 @@ def checked_context():
     return run_id, key
 
 
+def cleanup_after_dry_run(key, name, receipt):
+    """A dry run must not rent. If the provider rented anyway, delete it.
+
+    The run-unique name was absent at preflight and no paid request is pending,
+    so any pod with this name was created by this run. Lium checks the name again.
+    """
+    absent = False
+    for _ in range(3):
+        try:
+            own = [str(uuid.UUID(r["id"])) for r in list_pods(key) if r["pod_name"] == name]
+            # Only the latest read counts: a later failure may hide a late pod.
+            absent = not own
+        except Exception as err:
+            print("Dry-run listing:", type(err).__name__, flush=True)
+            own, absent = [], False
+        if own:
+            receipt["unexpected_dry_run_pods"] = own
+            save_receipt(receipt)
+            results = [delete_and_verify(key, pod, name) for pod in own]
+            # A refused name guard must stay visible whatever happened later.
+            if "identity_mismatch_check_dashboard" in results:
+                return "identity_mismatch_check_dashboard"
+            # verified_absent means no pod with this name is left at all, so
+            # otherwise the last result covers every pod.
+            return results[-1]
+        time.sleep(5)
+    return "verified_absent" if absent else "unknown_check_dashboard_do_not_retry"
+
+
 def cleanup_only():
     """Always-run Actions step; use trusted local receipt, never rent."""
     run_id, key = checked_context()
@@ -508,6 +549,17 @@ def cleanup_only():
     if receipt.get("state") == "not_rented" or (receipt.get("state") == "rent_rejected" and receipt.get("cleanup") == "verified_absent"):
         return
     name = pod_name(run_id)
+    if receipt.get("state") == "dry_run_requested":
+        if receipt.get("pod_name") != name:
+            raise SystemExit("Receipt identity invalid; inspect dashboard")
+        if receipt.get("cleanup") != "verified_absent":
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            receipt["cleanup"] = cleanup_after_dry_run(key, name, receipt)
+            save_receipt(receipt)
+        if receipt["cleanup"] != "verified_absent":
+            raise SystemExit("Cleanup not confirmed; inspect dashboard")
+        return
     try:
         node = str(uuid.UUID(receipt["node"]))
     except (ValueError, KeyError, TypeError, AttributeError):
@@ -574,6 +626,9 @@ def main():
             for attempt in range(1, MAX_RENT_ATTEMPTS + 1):
                 # Before any paid request obtain a live dry-run quote, then
                 # bind this attempt to one exact validated node.
+                receipt.update(state="dry_run_requested", pod_name=name,
+                               cleanup="unknown_check_dashboard_do_not_retry")
+                save_receipt(receipt)
                 offer = select_live_offer(pubkey, run_id, attempt, excluded, key)
                 node = offer["id"]
                 if node in excluded:
@@ -701,6 +756,8 @@ def main():
             if pod_id:
                 receipt["cleanup"] = delete_and_verify(key, pod_id, name)
                 receipt["billing_record"] = billing_record(key, pod_id)
+            elif receipt["state"] == "dry_run_requested":
+                receipt["cleanup"] = cleanup_after_dry_run(key, name, receipt)
             elif receipt["state"] == "rent_requested":
                 receipt["cleanup"] = "unknown_check_dashboard_do_not_retry"
             save_receipt(receipt)
