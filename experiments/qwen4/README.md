@@ -15,13 +15,13 @@ Paid run [52941643376](https://github.com/ILayZ/gpu-lab/actions/runs/52941643376
 ## Weights come from the cache volume only
 The owner decided that Qwen4 is not rented without its cache: run 52941643376 spent 17 of 18 paid minutes downloading. `experiments/model_cache` puts the pinned files on a Lium volume from a CPU job. This experiment only reads them.
 
-1. `volume_id` is a required workflow input for quote and rent. Without a valid UUID the controller stops.
-2. Before any quote, `verify_cache()` checks for free that the volume belongs to the staging job, has at least two hours before its seven days end, is attached to no pod of the account, and holds the manifest and all three files at the exact expected sizes. Sizes do not prove content; step 4 does.
+1. `volume_id` and `source_run` (the number of the staging run that filled the volume) are required workflow inputs for quote and rent. The workflow accepts only a successful run of `model-cache-stage.yml` on `main` and downloads its receipt.
+2. Before any quote and again right before the rent request, `verify_cache()` checks for free that the receipt says `ready` and matches the pins (volume, run, manifest SHA-256, every file's size and SHA-256, dates), and that the volume belongs to that run, has at least two hours before its seven days end, is attached to no pod of the account, and holds the manifest and all three files at the exact expected sizes. A listing alone would also fit a failed upload. Content at the time of use is proven by step 4.
 3. The volume is requested in the dry run and in the rental, and the pod must report exactly this volume before SSH starts. A missing value waits within the boot limit, a different one ends the rental.
 4. On the pod, `stage_local()` compares the manifest with the pins, then copies `/mnt` to local disk and checks every SHA-256 in the same pass. A missing or damaged file ends the run. There is no Hugging Face fallback.
 5. The copy may take at most 10 minutes (`COPY_LIMIT_S`), because the speed of the volume can only be measured by the first use. Progress is reported every 15 seconds, also when a read hangs.
 
-The llama.cpp archive (245 MB) is still downloaded: run 52941643376 spent 6.5 seconds on it, so storing it would save nothing noticeable. Goal for the copy with checksums is 5 minutes; compare it only with the 1021 seconds of the download stage of that run, because the task set has changed. The speed of the volume is not measured yet.
+The llama.cpp archive (245 MB) is still downloaded: run 52941643376 spent 6.5 seconds on it, so storing it would save nothing noticeable. It is the only paid download: exact size and SHA-256 are pinned and it may take at most 60 seconds (`RUNTIME_LIMIT_S`). Goal for the copy with checksums is 5 minutes; compare it only with the 1021 seconds of the download stage of that run, because the task set has changed. The speed of the volume is not measured yet.
 
 ## Provenance
 - [Official ggml-org model revision](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/3491e7cd686ae33d406931faf76db98fc6cb9c06), three Q4_K_M shards, 32,897,838,496 bytes. Exact LFS SHA-256 and sizes fixed. No vision adapter, MTP sidecar or unrelated weights. Public base model, no dataset/private code or user prompt uploads. See upstream model card/license.

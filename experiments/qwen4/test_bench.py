@@ -31,6 +31,12 @@ class ContractSmoke(unittest.TestCase):
         wrong=json.dumps([not x for x in task['expected']])
         self.assertEqual(got(f'{wrong} Correction: {right}'),(False,True,0,False))
 
+    def test_the_only_paid_download_is_small_and_bounded(self):
+        seconds=bench.RUNTIME_BYTES*8/(300e6*.6)  # selection floor, planning rate of cold_gate.py
+        self.assertLess(seconds,bench.RUNTIME_LIMIT_S); self.assertLess(bench.RUNTIME_BYTES,2_000_000_000); self.assertLessEqual(bench.RUNTIME_LIMIT_S,120)
+        with patch.object(bench,'fetch',side_effect=RuntimeError('stop')) as fetch,self.assertRaises(RuntimeError): bench.install_binary('cuda',9)
+        self.assertEqual(fetch.call_args.args[3:],(9,bench.RUNTIME_BYTES)); self.assertEqual(len(fetch.call_args.args[2]),64)
+
     def test_schema_compliance_needs_allowed_labels(self):
         words,flags=bench.TASKS[0],bench.TASKS[2]
         def got(task,answer): return tuple(bench.grade(task,json.dumps(answer))[k] for k in ('format_ok','schema_ok','answer_found','correct','pass'))

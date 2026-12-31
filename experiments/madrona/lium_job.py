@@ -35,6 +35,7 @@ MIN_DOWN = 100
 TARGET_MINUTES = 60
 TARGET_TIER = None
 VOLUME_ID = None  # staged weights, attached read-only by convention; Qwen4 only
+SOURCE_RUN = None  # the staging run that filled it, whose receipt must say "ready"
 BIREFNET_GPU = None
 BIREFNET_COLD_BYTES = 1565535100
 BIREFNET_RESULTS = {"install.log", "gpu.csv", "resources.json", "v2-lite.json", "v1.json", "isnet.json"}
@@ -445,14 +446,42 @@ def cache_manifest():
     return cache.manifest(cache.read_plan(pins))
 
 
-def verify_cache(key, receipt):
-    """Free check before any quote: no complete cache, no rent.
+def staging_receipt(plan):
+    """The finished staging run's own receipt: no proven upload, no rent.
 
-    Sizes only. The pod itself compares the manifest and every SHA-256.
+    The workflow downloads it from the successful run SOURCE_RUN of the
+    staging workflow on main. Names and sizes in a volume listing would also
+    match a failed or altered upload.
+    """
+    try:
+        proof = json.loads((HERE / "cache" / "cache-receipt.json").read_text())
+    except (OSError, ValueError):
+        raise RuntimeError("staging receipt missing or unreadable; no rent") from None
+    body = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
+    expected = {"state": "ready", "source_run": SOURCE_RUN, "volume_id": VOLUME_ID,
+                "manifest_path": f"models/{plan['model_repo']}/{plan['model_revision']}/manifest.json",
+                "manifest_sha256": hashlib.sha256(body).hexdigest(), "total_bytes": plan["total_bytes"] + len(body)}
+    wrong = [k for k, v in expected.items() if not isinstance(proof, dict) or type(proof.get(k)) is not type(v) or proof[k] != v]
+    if wrong:
+        raise RuntimeError(f"staging receipt mismatch: {', '.join(wrong)}; no rent")
+    fields = ("path", "bytes", "sha256")
+    uploaded = proof.get("objects")
+    if not isinstance(uploaded, list) or [[o.get(k) if isinstance(o, dict) else None for k in fields] for o in uploaded] != [[o[k] for k in fields] for o in plan["objects"]]:
+        raise RuntimeError("staging receipt mismatch: objects; no rent")
+    return proof
+
+
+def verify_cache(key, receipt):
+    """Free check before any quote and again before the rent request.
+
+    The staging receipt proves what was uploaded, the listing that it is still
+    there. The pod itself compares the manifest and every SHA-256.
     """
     if VOLUME_ID is None:
         return
     receipt["cache"] = {"state": "not_verified"}
+    plan = cache_manifest()
+    proof = staging_receipt(plan)
     rows = api("/volumes", key=key)
     if not isinstance(rows, list):
         raise RuntimeError("invalid volume listing; no rent")
@@ -468,13 +497,14 @@ def verify_cache(key, receipt):
         if pod["volume"] is not None and canonical_uuid(pod["volume"].get("id")) in (None, VOLUME_ID):
             raise RuntimeError("model cache volume is attached elsewhere; no rent")
     # The staging job's own name, and time left for a full rental hour and cleanup.
-    if not re.fullmatch(r"GPU Lab Qwen4 cache pilot run [0-9]+ expires after 7 days", str(own[0].get("description"))):
+    if own[0].get("description") != f"GPU Lab Qwen4 cache pilot run {SOURCE_RUN} expires after 7 days":
         raise RuntimeError("not a volume of the staging job; no rent")
     created = utc(own[0]["created_at"])
+    if created != utc(proof.get("created_at")) or utc(proof.get("expires_at")) != created + dt.timedelta(days=7):
+        raise RuntimeError("staging receipt mismatch: dates; no rent")
     now = dt.datetime.now(dt.timezone.utc)
     if not created <= now + dt.timedelta(minutes=5) or now + dt.timedelta(hours=2) > created + dt.timedelta(days=7):
         raise RuntimeError("model cache volume expires too soon; no rent")
-    plan = cache_manifest()
     root = f"models/{plan['model_repo']}/{plan['model_revision']}/"
     wanted = {o["path"]: o["bytes"] for o in plan["objects"]}
     found = {}
@@ -488,7 +518,8 @@ def verify_cache(key, receipt):
     wanted[root + "manifest.json"] = len(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode())
     if any(found.get(path) != n for path, n in wanted.items()):
         raise RuntimeError("model cache incomplete; no rent")
-    receipt["cache"] = {"state": "sizes_match", "objects": len(plan["objects"]), "bytes": plan["total_bytes"]}
+    receipt["cache"] = {"state": "receipt_and_sizes_match", "source_run": SOURCE_RUN,
+                        "manifest_sha256": proof["manifest_sha256"], "objects": len(plan["objects"]), "bytes": plan["total_bytes"]}
 
 
 def volume_attached(status):
@@ -1445,9 +1476,12 @@ def main():
                "attempts": []}
     if WORKLOAD in {"qwen4", "birefnet"}:
         receipt.update(target_minutes=TARGET_MINUTES, target_tier=TARGET_TIER)
-        verify_cache(key, receipt)
         if WORKLOAD == "birefnet":receipt["target_gpu"]=BIREFNET_GPU
     save_receipt(receipt)
+    try:
+        verify_cache(key, receipt)
+    finally:
+        save_receipt(receipt)  # a refusal leaves its record too
     pod_id = None
     started = None
     node = None
@@ -1475,6 +1509,7 @@ def main():
                 mark(receipt, "offer_selected", tier=offer["selected_tier"], usd_per_hour=offer["selected_price"],
                      node_gpus=offer.get("gpu_count"), ram_share_gb=pod_share(offer, "ram_gb"),
                      disk_share_gb=pod_share(offer, "disk_free_gb"))
+                verify_cache(key, receipt)  # still there and still unattached
                 started = dt.datetime.now(dt.timezone.utc)
                 deadline = time.monotonic() + (TARGET_MINUTES-(3 if WORKLOAD == "birefnet" else 10)) * 60
                 end_at = started + dt.timedelta(minutes=TARGET_MINUTES-(1 if WORKLOAD == "birefnet" else 6))
@@ -1731,7 +1766,7 @@ def load_module(name, path):
 
 def configure_qwen():
     global WORKLOAD, POD_PREFIX, PACKAGE_FILES, RUN_MODE, HERE, RESULTS, REMOTE, CONFIRM, QUOTE_CONFIRM, MAX_RENT_ATTEMPTS
-    global MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN, TARGET_MINUTES, TARGET_TIER, VOLUME_ID
+    global MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN, TARGET_MINUTES, TARGET_TIER, VOLUME_ID, SOURCE_RUN
     if WORKLOAD != "madrona":
         raise RuntimeError("workload already configured")
     tier, minutes = os.getenv("QWEN_TIER"), os.getenv("QWEN_MINUTES")
@@ -1740,6 +1775,9 @@ def configure_qwen():
     volume = os.getenv("QWEN_VOLUME")
     if volume is None or canonical_uuid(volume) != volume:
         raise SystemExit("exact model cache volume UUID required; Qwen4 never rents without its cache")
+    SOURCE_RUN = os.getenv("QWEN_SOURCE_RUN", "")
+    if not re.fullmatch(r"[0-9]{1,20}", SOURCE_RUN):
+        raise SystemExit("staging run number required; Qwen4 never rents without its cache")
     VOLUME_ID = volume
     WORKLOAD, POD_PREFIX = "qwen4", "qwen4-bench-"
     PACKAGE_FILES, RUN_MODE = ("run.sh", "bench.py", "pins.json", "tasks.json", "../model_cache/cache.py"), "cuda"

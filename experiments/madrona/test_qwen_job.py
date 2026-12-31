@@ -1,8 +1,10 @@
 import datetime as dt
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -16,11 +18,25 @@ import test_job
 VOLUME='12345678-1234-4234-8234-123456789abc'
 
 
+CREATED=dt.datetime.now(dt.timezone.utc)-dt.timedelta(hours=1)
+
+
+def write_proof(folder,age=dt.timedelta(hours=1),**changes):
+    """The receipt stage_lium.py leaves after a complete upload."""
+    global CREATED
+    CREATED=dt.datetime.now(dt.timezone.utc)-age
+    plan=job.cache_manifest(); body=json.dumps(plan,sort_keys=True,separators=(',',':')).encode()
+    proof={'state':'ready','source_run':'123','volume_id':VOLUME,'created_at':CREATED.isoformat(),'expires_at':(CREATED+dt.timedelta(days=7)).isoformat(),
+           'manifest_path':f"models/{plan['model_repo']}/{plan['model_revision']}/manifest.json",'manifest_sha256':hashlib.sha256(body).hexdigest(),'total_bytes':plan['total_bytes']+len(body),
+           'objects':[{'path':o['path'],'bytes':o['bytes'],'sha256':o['sha256'],'seconds':1.0} for o in plan['objects']]}|changes
+    (folder/'cache').mkdir(exist_ok=True); (folder/'cache'/'cache-receipt.json').write_text(json.dumps(proof))
+
+
 def staged(**changes):
     """Fake GET /volumes and /volumes/{id}/files of a complete staged cache."""
     plan=job.cache_manifest(); root=f"models/{plan['model_repo']}/{plan['model_revision']}/"
     files={o['path']:o['bytes'] for o in plan['objects']}|{root+'manifest.json':len(json.dumps(plan,sort_keys=True,separators=(',',':')))}|changes.pop('files',{})
-    pods=changes.pop('pods',[]); created=job.dt.datetime.now(job.dt.timezone.utc)-changes.pop('age',job.dt.timedelta(hours=1))
+    pods=changes.pop('pods',[]); created=CREATED
     def reply(path,**kwargs):
         if path=='/pods': return pods
         if path=='/volumes': return [{'id':VOLUME,'name':'cache','pod':None,'created_at':created.isoformat(),'description':'GPU Lab Qwen4 cache pilot run 123 expires after 7 days'}|changes]
@@ -42,9 +58,16 @@ def with_cache(replies):
 
 class QwenSelection(unittest.TestCase):
     def setUp(self):
-        names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID')
+        names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN')
         restore=patch.multiple(job,**{n:getattr(job,n) for n in names});restore.start();self.addCleanup(restore.stop)
-        with patch.dict(os.environ,{'QWEN_TIER':'secure','QWEN_MINUTES':'30','QWEN_VOLUME':VOLUME},clear=True):job.configure_qwen()
+        with patch.dict(os.environ,{'QWEN_TIER':'secure','QWEN_MINUTES':'30','QWEN_VOLUME':VOLUME,'QWEN_SOURCE_RUN':'123'},clear=True):job.configure_qwen()
+        # A receipt outside the repository; everything else keeps the real folder.
+        self.home=Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree,self.home)
+        real=job.staging_receipt
+        def proof(plan):
+            with patch.object(job,'HERE',self.home): return real(plan)
+        reader=patch.object(job,'staging_receipt',proof); reader.start(); self.addCleanup(reader.stop)
+        write_proof(self.home)
         self.node=test_job.SafetyTests().node()|{'tier':'secure','price_per_gpu_hour':.35,'ram_gb':55,'disk_free_gb':100,'network_download_mbps':300,'gpu_count':1}
 
     def test_price_tier_resources_and_quote(self):
@@ -65,21 +88,47 @@ class QwenSelection(unittest.TestCase):
         with patch.object(job,'VOLUME_ID',None):  # other jobs attach nothing
             self.assertNotIn('volume_id',job.dryrun_payload('pub','1')); self.assertNotIn('volume_id',job.provision_payload('pub','1',offer))
         for bad in (None,'','not-a-uuid',VOLUME.upper()):
-            env={'QWEN_TIER':'secure','QWEN_MINUTES':'60'}|({} if bad is None else {'QWEN_VOLUME':bad})
+            env={'QWEN_TIER':'secure','QWEN_MINUTES':'60','QWEN_SOURCE_RUN':'123'}|({} if bad is None else {'QWEN_VOLUME':bad})
             with self.subTest(bad=bad),patch.object(job,'WORKLOAD','madrona'),patch.dict(os.environ,env,clear=True),self.assertRaisesRegex(SystemExit,'never rents without its cache'): job.configure_qwen()
+        for bad in (None,'','12a','-1'):
+            env={'QWEN_TIER':'secure','QWEN_MINUTES':'60','QWEN_VOLUME':VOLUME}|({} if bad is None else {'QWEN_SOURCE_RUN':bad})
+            with self.subTest(run=bad),patch.object(job,'WORKLOAD','madrona'),patch.dict(os.environ,env,clear=True),self.assertRaisesRegex(SystemExit,'never rents without its cache'): job.configure_qwen()
         text=(Path(job.__file__).parents[2]/'.github/workflows/qwen4-gpu.yml').read_text()
-        self.assertEqual(text.count('QWEN_VOLUME: ${{ inputs.volume_id }}'),2)
+        for line in ('QWEN_VOLUME: ${{ inputs.volume_id }}','QWEN_SOURCE_RUN: ${{ inputs.source_run }}','--name model-cache-receipt --dir experiments/qwen4/cache','workflow_dispatch main $GITHUB_REPOSITORY completed success'):
+            self.assertEqual(text.count(line),2,line)
+
+    def test_failed_or_foreign_staging_receipt_stops_a_volume_with_the_right_files(self):
+        def check(error):
+            receipt={}
+            with patch.object(job,'api',side_effect=staged()),self.assertRaisesRegex(RuntimeError,error+'.*no rent'): job.verify_cache('key',receipt)
+            self.assertEqual(receipt['cache'],{'state':'not_verified'})
+        objects=json.loads((self.home/'cache'/'cache-receipt.json').read_text())['objects']
+        for change,error in [({'state':'failed'},'mismatch: state'),({'state':'uploading'},'mismatch: state'),({'source_run':'124'},'mismatch: source_run'),({'volume_id':VOLUME[:-1]+'d'},'mismatch: volume_id'),
+                             ({'manifest_sha256':'0'*64},'mismatch: manifest_sha256'),({'total_bytes':1},'mismatch: total_bytes'),({'objects':objects[:2]},'mismatch: objects'),({'objects':None},'mismatch: objects'),
+                             ({'objects':[objects[0]|{'sha256':'0'*64}]+objects[1:]},'mismatch: objects'),({'expires_at':(dt.datetime.now(dt.timezone.utc)+dt.timedelta(days=30)).isoformat()},'mismatch: dates')]:
+            with self.subTest(change=change): write_proof(self.home,**change); check(error)
+        (self.home/'cache'/'cache-receipt.json').write_text('[]'); check('mismatch: state')
+        (self.home/'cache'/'cache-receipt.json').unlink(); check('missing or unreadable')
+
+    def test_paid_entry_point_records_a_cache_refusal(self):
+        write_proof(self.home,state='failed')
+        with tempfile.TemporaryDirectory() as d,patch.object(job,'RESULTS',Path(d)),patch.object(job,'checked_context',return_value=('123','key')),patch.object(job,'validate_template'),\
+             patch.object(job,'list_pods',return_value=[]),patch.object(job,'api',return_value=[]) as api,self.assertRaisesRegex(RuntimeError,'no rent'): job.main()
+        self.assertEqual([c.args[0] for c in api.call_args_list],['/templates'])
 
     def test_incomplete_cache_stops_before_any_quote(self):
         plan=job.cache_manifest(); first=plan['objects'][0]['path']; manifest=f"models/{plan['model_repo']}/{plan['model_revision']}/manifest.json"
         receipt={}; pod={'id':'x','pod_name':'other'}
         with patch.object(job,'api',side_effect=staged(pods=[pod|{'volume':None},pod|{'volume':{'id':'00000000-0000-4000-8000-000000000000'}}])): job.verify_cache('key',receipt)
-        self.assertEqual(receipt['cache'],{'state':'sizes_match','objects':3,'bytes':32897838496})
+        self.assertEqual(receipt['cache']|{'manifest_sha256':None},{'state':'receipt_and_sizes_match','source_run':'123','manifest_sha256':None,'objects':3,'bytes':32897838496})
         for change,error in [({'files':{first:None}},'incomplete'),({'files':{first:1}},'incomplete'),({'files':{manifest:None}},'incomplete'),({'files':{manifest:900}},'incomplete'),
                              ({'pod':{'id':'x'}},'attached elsewhere'),({'id':'00000000-0000-4000-8000-000000000000'},'not found'),
                              ({'pods':[pod|{'volume':{'id':VOLUME}}]},'attached elsewhere'),({'pods':[pod]},'unknown pod attachment'),({'pods':[pod|{'volume':{}}]},'attached elsewhere'),
-                             ({'description':'someone else'},'not a volume of the staging job'),({'age':dt.timedelta(days=6,hours=23)},'expires too soon'),({'age':dt.timedelta(days=-1)},'expires too soon')]:
+                             ({'description':'someone else'},'not a volume of the staging job')]:
             with self.subTest(change=change),patch.object(job,'api',side_effect=staged(**change)),self.assertRaisesRegex(RuntimeError,error+'.*no rent'): job.verify_cache('key',{})
+        for age in (dt.timedelta(days=6,hours=23),dt.timedelta(days=-1)):
+            write_proof(self.home,age=age)
+            with self.subTest(age=age),patch.object(job,'api',side_effect=staged()),self.assertRaisesRegex(RuntimeError,'expires too soon.*no rent'): job.verify_cache('key',{})
 
     def test_wrong_volume_raises_and_missing_one_waits(self):
         self.assertTrue(job.volume_attached({'volume':{'id':VOLUME}})); self.assertFalse(job.volume_attached({'volume':None})); self.assertFalse(job.volume_attached({}))

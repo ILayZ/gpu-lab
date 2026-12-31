@@ -27,6 +27,11 @@ on:
         type: string
         required: false
         default: ''
+      source_run:
+        description: 'Number of the successful staging run that filled this volume'
+        type: string
+        required: false
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -79,6 +84,10 @@ jobs:
       QWEN_TIER: ${{ inputs.tier }}
       QWEN_MINUTES: ${{ inputs.minutes }}
       QWEN_VOLUME: ${{ inputs.volume_id }}
+      QWEN_SOURCE_RUN: ${{ inputs.source_run }}
+    permissions:
+      contents: read
+      actions: read
     concurrency:
       group: madrona-grenoble-rental
       cancel-in-progress: false
@@ -88,6 +97,13 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Receipt of the successful staging run, no provider key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$QWEN_SOURCE_RUN" =~ ^[0-9]{1,20}$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QWEN_SOURCE_RUN" --jq '[.path,.event,.head_branch,.head_repository.full_name,.status,.conclusion]|join(" ")')" = ".github/workflows/model-cache-stage.yml workflow_dispatch main $GITHUB_REPOSITORY completed success"
+          gh run download "$QWEN_SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name model-cache-receipt --dir experiments/qwen4/cache
       - name: Validate before obtaining key
         run: cd experiments/madrona && python3 -m unittest -v test_job test_aloma_job test_qwen_job
       - name: Free native quote only
@@ -115,6 +131,10 @@ jobs:
       QWEN_TIER: ${{ inputs.tier }}
       QWEN_MINUTES: ${{ inputs.minutes }}
       QWEN_VOLUME: ${{ inputs.volume_id }}
+      QWEN_SOURCE_RUN: ${{ inputs.source_run }}
+    permissions:
+      contents: read
+      actions: read
     concurrency:
       group: madrona-grenoble-rental
       cancel-in-progress: false
@@ -124,6 +144,13 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Receipt of the successful staging run, no provider key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$QWEN_SOURCE_RUN" =~ ^[0-9]{1,20}$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QWEN_SOURCE_RUN" --jq '[.path,.event,.head_branch,.head_repository.full_name,.status,.conclusion]|join(" ")')" = ".github/workflows/model-cache-stage.yml workflow_dispatch main $GITHUB_REPOSITORY completed success"
+          gh run download "$QWEN_SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name model-cache-receipt --dir experiments/qwen4/cache
       - name: Validate before obtaining key
         run: cd experiments/madrona && python3 -m unittest -v test_job test_aloma_job test_qwen_job
       - name: One named rent maximum; run and remove

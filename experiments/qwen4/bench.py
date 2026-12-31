@@ -61,12 +61,18 @@ def fetch(url, path, digest, seconds, size=None):
     return elapsed
 
 
+# The only paid download. Exact size measured in run 52941643376 (6.5 s); at the
+# 300 Mbps selection floor and 60% planning rate it needs 11 s.
+RUNTIME_BYTES=244927963
+RUNTIME_LIMIT_S=60
+
+
 def install_binary(mode, seconds=240):
     tag=PINS['llama_tag']
     name=f'llama-{tag}-bin-ubuntu-'+('cuda-12.8-x64.tar.gz' if mode=='cuda' else 'x64.tar.gz')
     WORK.mkdir(exist_ok=True)
     archive=WORK/name
-    fetch(f'https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{name}',archive,PINS['binaries'][name],seconds)
+    fetch(f'https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{name}',archive,PINS['binaries'][name],seconds,RUNTIME_BYTES if mode=='cuda' else None)
     dest=WORK/mode
     dest.mkdir(exist_ok=True)
     with tarfile.open(archive,'r:gz') as t: t.extractall(dest,filter='data')
@@ -441,7 +447,7 @@ def run(seconds):
     stage('hardware',limit_s=seconds)
     hardware=resources(); atomic_json(RESULTS/'resources.json',hardware)
     stage('install')
-    exe,env,version=install_binary('cuda',min(240,deadline-time.monotonic()-120))
+    exe,env,version=install_binary('cuda',min(RUNTIME_LIMIT_S,deadline-time.monotonic()-120))
     (RESULTS/'versions.txt').write_text(version+'\n'+PINS['model_revision']+'\n'+sha(HERE/'pins.json')+'\n')
     devices=subprocess.run([str(exe),'--list-devices'],env=env,capture_output=True,text=True,check=True,timeout=20)
     require('CUDA0' in devices.stdout+devices.stderr and '4090' in devices.stdout+devices.stderr,'llama CUDA backend unavailable')
