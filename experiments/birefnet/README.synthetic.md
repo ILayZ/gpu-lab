@@ -84,3 +84,18 @@ kernel placement, rejects CPU heavy compute and missing CUDA kernels;
 Torch captures actual GPU allocations. Reports and GPU samples validated
 and snapshotted under existing controller. Exact CUDA image/actual physical
 run remain separate: CI cannot prove the device path.
+
+## Owner cold-transfer gate (31 Dec 11:18 CET)
+Latest actual free CUDA image logs listed 21 wheel files; PyPI metadata
+for exact filenames verified sizes+SHA: total 360031261 bytes. Frozen source
+files and three weights 1205503839 bytes, combined 1565535100 bytes
+(~1.566GB). Locked URL/hash/size wheel download + local no-deps/no-index
+installation removes unbounded package resolution on a paid GPU. Confirm
+base template exact pinned CUDA image and preinstalled dependencies. The
+controller verifies both manifests before provider API, caps above at 2GB,
+uses 60% of measured catalog download throughput, rejects unknown or >120s
+or >20% target runtime. 200Mbps minimum yields ~104.4s conservative
+transfer; cheapest RTX3060 model selected only after exact free quote.
+If provider template is not the standard Fast Deploy image or billable
+image-pull bytes are unknown, do not rent under this cold limit. Volume
+stage still takes real time; general cold-transfer gate #49 separate.
