@@ -286,6 +286,19 @@ def candidate_offers(feed):
     return sorted(candidates, key=offer_order)
 
 
+def pod_share(n, field):
+    """What a one-GPU pod gets of a whole-node catalogue figure, or None.
+
+    Lium documents ram_gb and disk_gb as whole-node values that a partial
+    rental shares in proportion to its GPUs. Applying the same share to
+    disk_free_gb is our conservative assumption.
+    """
+    total, value = n.get("gpu_count"), n.get(field)
+    if type(total) is not int or total < 1 or not finite_number(value):
+        return None
+    return value / total
+
+
 def rejections(n):
     """Yield every unmet rental condition; an eligible node yields nothing.
 
@@ -302,8 +315,14 @@ def rejections(n):
         yield "no_single_gpu"
     if not at_least(n.get("disk_free_gb"), MIN_DISK):
         yield "disk"
+    elif TARGET_TIER is not None and not at_least(pod_share(n, "disk_free_gb"), MIN_DISK):
+        yield "disk_share"
     if not at_least(n.get("ram_gb"), MIN_RAM):
         yield "ram"
+    elif TARGET_TIER is not None and not at_least(pod_share(n, "ram_gb"), MIN_RAM):
+        # Run 52899912753 passed on whole-node figures, then one GPU got
+        # 27 GiB RAM and 86 GB disk. An unknown GPU count is refused too.
+        yield "ram_share"
     if not cuda_supported(n.get("cuda_driver")):
         yield "cuda_driver"
     if (any(finite_number(n.get(k)) and n[k] < 100 for k in ("network_upload_mbps", "network_download_mbps"))
@@ -355,6 +374,37 @@ def report_catalogue(feed, receipt):
         receipt["catalogue_summary"] = summary
     except Exception:
         print("Catalogue summary unavailable", flush=True)
+
+
+def native_summary(feed, matching, quotes, selected):
+    """Why provider quotes were not usable: fixed labels and counts only."""
+    rows = {canonical_uuid(n.get("id")): n for n in feed["nodes"]}
+    wanted, reasons = {n["id"] for n in matching}, {}
+
+    def why(node):
+        if node in wanted:
+            return []
+        if node not in rows:
+            return ["not_in_catalogue"]
+        return sorted(set(rejections(rows[node]))) or ["excluded"]
+
+    for node in quotes:
+        for reason in why(node):
+            reasons[reason] = reasons.get(reason, 0) + 1
+    return {"catalogue_matches": len(wanted), "provider_offers": len(quotes),
+            "usable": len(wanted & set(quotes)), "rejected_by": dict(sorted(reasons.items())),
+            "provider_choice": "unpriced" if selected not in quotes else why(selected) or "usable"}
+
+
+def report_native(feed, matching, quotes, selected, receipt):
+    """Diagnostic only: a summary failure must never change the quote."""
+    try:
+        summary = native_summary(feed, matching, quotes, selected)
+        print("Provider quote summary:", json.dumps(summary, allow_nan=False), flush=True)
+        if receipt is not None:
+            receipt["native_summary"] = summary
+    except Exception:
+        print("Provider quote summary unavailable", flush=True)
 
 
 def offer_order(n):
@@ -481,6 +531,7 @@ def select_live_offer(pubkey, run_id, attempt, excluded, key, receipt=None, rece
     quotes = dryrun_quotes(response)
     set_dry_run_unknown(receipt, receipt_path, False)
     refuse_dry_run_pod(key, pod_name(run_id), receipt, receipt_path)
+    report_native(feed, matching, quotes, canonical_uuid(response["selected_executor"].get("id")), receipt)
     confirmed = [{**n, "catalogue_price": n["selected_price"],
                   "selected_price": quotes[n["id"]]} for n in matching if n["id"] in quotes]
     if not confirmed:
@@ -1229,7 +1280,9 @@ def main():
                 if node in excluded:
                     raise RuntimeError("refusing previously rejected node")
                 record_offer(receipt, offer)
-                mark(receipt, "offer_selected", tier=offer["selected_tier"], usd_per_hour=offer["selected_price"])
+                mark(receipt, "offer_selected", tier=offer["selected_tier"], usd_per_hour=offer["selected_price"],
+                     node_gpus=offer.get("gpu_count"), ram_share_gb=pod_share(offer, "ram_gb"),
+                     disk_share_gb=pod_share(offer, "disk_free_gb"))
                 started = dt.datetime.now(dt.timezone.utc)
                 deadline = time.monotonic() + (TARGET_MINUTES-10) * 60
                 end_at = started + dt.timedelta(minutes=TARGET_MINUTES-6)

@@ -18,7 +18,7 @@ class QwenSelection(unittest.TestCase):
         names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER')
         restore=patch.multiple(job,**{n:getattr(job,n) for n in names});restore.start();self.addCleanup(restore.stop)
         with patch.dict(os.environ,{'QWEN_TIER':'secure','QWEN_MINUTES':'30'},clear=True):job.configure_qwen()
-        self.node=test_job.SafetyTests().node()|{'tier':'secure','price_per_gpu_hour':.35,'ram_gb':55,'disk_free_gb':100,'network_download_mbps':300}
+        self.node=test_job.SafetyTests().node()|{'tier':'secure','price_per_gpu_hour':.35,'ram_gb':55,'disk_free_gb':100,'network_download_mbps':300,'gpu_count':1}
 
     def test_price_tier_resources_and_quote(self):
         self.assertEqual(job.MAX_RENT_ATTEMPTS,1);self.assertEqual(job.TARGET_MINUTES,30)
@@ -76,10 +76,40 @@ class QwenSelection(unittest.TestCase):
         self.assertEqual(got['limits'],{'tier':'secure','max_usd_per_hour':.35,'min_download_mbps':300,'min_disk_gb':100,'min_ram_gb':55})
         self.assertNotIn('PRIVATE',json.dumps(got))
 
+    def test_one_gpu_share_of_a_whole_node(self):
+        def ids(**change):
+            return [n['id'] for n in job.candidate_offers({'count':1,'nodes':[self.node|change]})]
+        # Shaped like run 52899912753: enough for the node, half of it for one GPU.
+        half={'gpu_count':2,'ram_gb':62,'disk_free_gb':172}
+        self.assertEqual(list(job.rejections(self.node|half)),['disk_share','ram_share'])
+        self.assertEqual(ids(**half),[])
+        self.assertEqual(len(ids(gpu_count=2,ram_gb=110,disk_free_gb=200)),1)
+        for unknown in (None,0,-1,True,'1',1.0):
+            self.assertEqual(ids(gpu_count=unknown),[],unknown)
+        with patch.object(job,'TARGET_TIER',None):  # other jobs keep their rules
+            self.assertEqual(list(job.rejections(self.node|half)),[])
+
+    def test_provider_quote_is_explained_without_identifiers(self):
+        a,b,c,d=(f'00000000-0000-4000-8000-{i:012d}' for i in range(4))
+        tmp=tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup); path=Path(tmp.name)/'receipt.json'
+        feed={'count':3,'nodes':[self.node|{'id':a},self.node|{'id':b,'tier':'spot'},self.node|{'id':c,'gpu_count':2}]}
+        def reply(node,*more):
+            return {'success':True,'dry_run':True,'pod_id':None,'selected_executor':{'id':node},'price_per_hour':.3,
+                    'alternatives_considered':[{'id':x,'price_per_hour':.3} for x in more]}
+        with patch.object(job,'api',side_effect=[feed,reply(b,c,d),[]]),patch('builtins.print') as out,self.assertRaisesRegex(RuntimeError,'no provider-confirmed'):
+            receipt={}; job.select_live_offer('pub','123',1,set(),'key',receipt,path)
+        self.assertEqual(receipt['native_summary'],{'catalogue_matches':1,'provider_offers':3,'usable':0,
+            'rejected_by':{'disk_share':1,'not_in_catalogue':1,'ram_share':1,'tier':1},'provider_choice':['tier']})
+        text=' '.join(str(x) for call in out.call_args_list for x in call.args)
+        self.assertIn('Provider quote summary:',text); self.assertNotIn('00000000-0000',text)
+        with patch.object(job,'api',side_effect=[feed,reply(b,a),[]]),patch.object(job,'native_summary',side_effect=KeyError),patch('builtins.print'):
+            self.assertEqual(job.select_live_offer('pub','123',1,set(),'key',{},path)['id'],a)
+
     def test_summary_agrees_with_selection(self):
         variants=[{},{'gpu_memory_gb':48},{'available_now':False},{'available_gpu_count':0},{'min_rentable_gpu_count':2},
                   {'min_rentable_gpu_count':True},{'disk_free_gb':99},{'ram_gb':54},{'cuda_driver':'12.7'},{'network_upload_mbps':99},
-                  {'network_download_mbps':299},{'tier':'spot'},{'tier':[]},{'price_per_gpu_hour':.351},{'price_per_gpu_hour':float('nan')}]
+                  {'network_download_mbps':299},{'tier':'spot'},{'tier':[]},{'price_per_gpu_hour':.351},{'price_per_gpu_hour':float('nan')},
+                  {'gpu_count':2,'disk_free_gb':200},{'gpu_count':2,'ram_gb':110}]
         for change in variants:
             feed={'count':1,'nodes':[self.node|change]}
             with self.subTest(change=change):
