@@ -48,3 +48,12 @@ with this workload or claim a hard 15-minute bill before provider supports
 a hard deadline. Proposed price <= $0.30/h, 15 minutes max ($0.075) must
 be enforceable before launch; no paid entrypoint in this PR. No merges or
 rentals authorized by this branch.
+
+Candidate CUDA image preflight: exact earlier ALoMa CUDA12.8 image
+daturaai/pytorch@sha256:a9df49132bd7bc9b39a4df4a77c3f33f02deac626927f3ffd7a92de186523e3a.
+ORT 1.26.0 CPU successfully ran case 0 (IoU 0.996862, identical to
+1.32.0 thresholded), GPU package exact cp312 Linux wheel SHA from PyPI
+3c01119ed4d9449d60367fa8ccffcd02bd3fe736754284e4b198d131f54edad6.
+CUDA-image job installs and verifies the exact wheel and CUDA provider
+shared libraries, then actual CPU one-case rehearsals of all 3 models in
+that image. No GPU proof is claimed, no rental workflow present.
