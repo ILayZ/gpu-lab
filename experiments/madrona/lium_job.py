@@ -34,6 +34,7 @@ MIN_DISK = 80
 MIN_DOWN = 100
 TARGET_MINUTES = 60
 TARGET_TIER = None
+VOLUME_ID = None  # staged weights, attached read-only by convention; Qwen4 only
 MAX_RENT_ATTEMPTS = 3
 DEFINITE_REJECTIONS = {"node_unavailable", "node_rent_in_progress", "node_paused_by_provider", "provider_banned", "price_changed"}
 KNOWN_ERROR_CODES = DEFINITE_REJECTIONS | {"node_below_bandwidth_floor", "idempotency_in_progress", "idempotency_outcome_unknown", "idempotency_key_invalid", "idempotency_key_reused", "no_executor_matches_spec", "node_not_found", "conflict", "gpu_count_invalid", "gpu_split_not_allowed", "template_invalid", "own_rent_in_progress", "image_needs_newer_driver", "client_error", "validation_error", "account_unfunded", "insufficient_balance", "upstream_unavailable", "internal_error"}
@@ -114,7 +115,7 @@ VALIDATION_FIELDS = {
     "max_price_per_gpu_hour", "user_public_key", "rent_as_spot", "dry_run",
     "termination_hours", "enable_jupyter", "enable_backups", "initial_port_count",
     "move_on_failed_start", "skip_add_agent_ssh_key", "idempotency_key",
-    "Idempotency-Key", "idempotency-key", "enable_volume_encryption",
+    "Idempotency-Key", "idempotency-key", "enable_volume_encryption", "volume_id",
 }
 VALIDATION_TYPES = {"missing", "extra_forbidden", "value_error", "string_type", "string_pattern_mismatch",
                     "uuid_parsing", "uuid_version", "uuid_type", "bool_type", "bool_parsing",
@@ -422,6 +423,61 @@ def validate_offer(feed):
     return candidates[0]
 
 
+def volume_field():
+    return {} if VOLUME_ID is None else {"volume_id": VOLUME_ID}
+
+
+def cache_manifest():
+    """The staged objects this reviewed commit expects, from the same pins."""
+    cache = load_module("model_cache", HERE.parent / "model_cache" / "cache.py")
+    pins = json.loads((HERE / "pins.json").read_text())
+    return cache.manifest(cache.read_plan(pins))
+
+
+def verify_cache(key, receipt):
+    """Free check before any quote: no complete cache, no rent.
+
+    Sizes only. The pod itself compares the manifest and every SHA-256.
+    """
+    if VOLUME_ID is None:
+        return
+    receipt["cache"] = {"state": "not_verified"}
+    rows = api("/volumes", key=key)
+    if not isinstance(rows, list):
+        raise RuntimeError("invalid volume listing; no rent")
+    own = [v for v in rows if isinstance(v, dict) and v.get("id") == VOLUME_ID]
+    if len(own) != 1:
+        raise RuntimeError("model cache volume not found; no rent")
+    if "pod" not in own[0] or own[0]["pod"] is not None:
+        raise RuntimeError("model cache volume is attached elsewhere; no rent")
+    plan = cache_manifest()
+    root = f"models/{plan['model_repo']}/{plan['model_revision']}/"
+    wanted = {o["path"]: o["bytes"] for o in plan["objects"]}
+    found = {}
+    for prefix in [root] + [path.rsplit("/", 1)[0] + "/" for path in wanted]:
+        query = urllib.parse.urlencode({"prefix": prefix, "limit": 1000})
+        page = api(f"/volumes/{VOLUME_ID}/files?{query}", key=key)
+        if not isinstance(page, dict) or not isinstance(page.get("files"), list) or page.get("next_cursor"):
+            raise RuntimeError("incomplete model cache listing; no rent")
+        found.update({f["name"]: f.get("size") for f in page["files"] if isinstance(f, dict) and isinstance(f.get("name"), str)})
+    size = found.get(root + "manifest.json")
+    if type(size) is not int or not 0 < size <= 65536 or any(found.get(path) != n for path, n in wanted.items()):
+        raise RuntimeError("model cache incomplete; no rent")
+    receipt["cache"] = {"state": "sizes_match", "objects": len(wanted), "bytes": plan["total_bytes"]}
+
+
+def volume_attached(status):
+    """False while the provider has not reported a volume; a wrong one raises."""
+    if VOLUME_ID is None:
+        return True
+    volume = status.get("volume")
+    if volume is None:
+        return False
+    if not isinstance(volume, dict) or volume.get("id") != VOLUME_ID:
+        raise RuntimeError("wrong volume attached")
+    return True
+
+
 def dryrun_payload(pubkey, run_id):
     # Explicit true, never use this endpoint to provision a paid rental.
     # Actual Spot nodes use their listed prices in the default rental mode.
@@ -431,7 +487,7 @@ def dryrun_payload(pubkey, run_id):
             "min_vram_gb": 24, "min_ram_gb": MIN_ALLOC_RAM, "min_disk_gb": MIN_DISK,
             "min_download_mbps": MIN_DOWN, "max_price_per_gpu_hour": MAX_PRICE,
             "termination_hours": 1, "enable_backups": False,
-            "move_on_failed_start": False}
+            "move_on_failed_start": False} | volume_field()
 
 
 def dryrun_quotes(response):
@@ -749,7 +805,7 @@ def provision_payload(pubkey, run_id, offer):
             "enable_jupyter": False, "enable_backups": False,
             "initial_port_count": 0, "move_on_failed_start": False,
             "rent_as_spot": offer["rent_as_spot"], "skip_add_agent_ssh_key": True,
-            "expected_price_per_gpu_hour": float(min(Decimal(str(offer["selected_price"])), Decimal(str(MAX_PRICE)) - Decimal("0.01"))), "reserved": False}
+            "expected_price_per_gpu_hour": float(min(Decimal(str(offer["selected_price"])), Decimal(str(MAX_PRICE)) - Decimal("0.01"))), "reserved": False} | volume_field()
 
 
 
@@ -1193,6 +1249,7 @@ def quote_only():
     save_receipt(receipt, path)
     try:
         validate_template(api("/templates", key=key))
+        verify_cache(key, receipt)
         if any(p.get("pod_name") == name for p in list_pods(key)):
             raise RuntimeError("quote-only name conflict")
         with tempfile.TemporaryDirectory(prefix="madrona-quote-") as workdir:
@@ -1255,6 +1312,7 @@ def main():
                "attempts": []}
     if WORKLOAD == "qwen4":
         receipt.update(target_minutes=TARGET_MINUTES, target_tier=TARGET_TIER)
+        verify_cache(key, receipt)
     save_receipt(receipt)
     pod_id = None
     started = None
@@ -1350,7 +1408,7 @@ def main():
                 price = check_price(status, started + dt.timedelta(hours=1) if WORKLOAD == "qwen4" else end_at)
                 if price is not None:
                     receipt["reported_hourly_price"] = price
-                if status.get("status") == "RUNNING" and identity_confirmed:
+                if status.get("status") == "RUNNING" and identity_confirmed and volume_attached(status):
                     break
                 if status.get("status") in {"CREATION_FAILED", "DELETING", "DELETED", "TERMINATED"} or time.monotonic() > deadline - (TARGET_MINUTES-25)*60:
                     raise RuntimeError("boot failed or exceeded 15 minutes")
@@ -1375,7 +1433,7 @@ def main():
             package = io.BytesIO()
             with tarfile.open(fileobj=package, mode="w:gz") as tar:
                 for filename in PACKAGE_FILES:
-                    tar.add(HERE / filename, arcname=filename)
+                    tar.add(HERE / filename, arcname=Path(filename).name)
             subprocess.run(ssh + [f"mkdir -p {REMOTE} && tar -xzf - -C {REMOTE}"], input=package.getvalue(),
                            env=child_env(), check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             receipt["state"] = "running"
@@ -1520,22 +1578,31 @@ def configure_aloma():
 
 def validate_qwen_results(dest):
     # Fixed local code only, never remote-provided executable.
-    spec = importlib.util.spec_from_file_location("qwen_validator", HERE/"bench.py")
+    load_module("qwen_validator", HERE/"bench.py").validate_directory(dest)
+
+
+def load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod  # dataclasses look their module up here
     spec.loader.exec_module(mod)
-    mod.validate_directory(dest)
+    return mod
 
 
 def configure_qwen():
     global WORKLOAD, POD_PREFIX, PACKAGE_FILES, RUN_MODE, HERE, RESULTS, REMOTE, CONFIRM, QUOTE_CONFIRM, MAX_RENT_ATTEMPTS
-    global MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN, TARGET_MINUTES, TARGET_TIER
+    global MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN, TARGET_MINUTES, TARGET_TIER, VOLUME_ID
     if WORKLOAD != "madrona":
         raise RuntimeError("workload already configured")
     tier, minutes = os.getenv("QWEN_TIER"), os.getenv("QWEN_MINUTES")
     if tier not in ("secure", "spot") or minutes not in ("30", "60"):
         raise SystemExit("explicit Qwen tier and duration required")
+    volume = os.getenv("QWEN_VOLUME")
+    if volume is None or canonical_uuid(volume) != volume:
+        raise SystemExit("exact model cache volume UUID required; Qwen4 never rents without its cache")
+    VOLUME_ID = volume
     WORKLOAD, POD_PREFIX = "qwen4", "qwen4-bench-"
-    PACKAGE_FILES, RUN_MODE = ("run.sh", "bench.py", "pins.json", "tasks.json"), "cuda"
+    PACKAGE_FILES, RUN_MODE = ("run.sh", "bench.py", "pins.json", "tasks.json", "../model_cache/cache.py"), "cuda"
     HERE = HERE.parent / "qwen4"
     RESULTS, REMOTE = HERE / "results", "/tmp/qwen4-bench"
     MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN = .35, 55, 54, 100, 300

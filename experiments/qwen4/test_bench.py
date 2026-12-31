@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import io
 import json
 import os
@@ -6,6 +7,7 @@ from pathlib import Path
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -79,9 +81,9 @@ class ContractSmoke(unittest.TestCase):
         for task,mode,repeat in bench.plan():
             text=json.dumps(task['expected'])
             rows.append(dict(id=task['id'],mode=mode,repeat=repeat,response=text,**bench.grade(task,text),ttft_s=.1,elapsed_s=1,prompt_tokens=100,cache_tokens=0,output_tokens=20,decode_tps=40,prompt_tps=300))
-        r={'model_revision':bench.PINS['model_revision'],'llama_commit':bench.PINS['llama_commit'],'tasks_sha256':bench.sha(bench.HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'download_s':120,'load_s':50,'probe_bytes_per_s':1e8,'offloaded_layers':10,'gpu_model_mib':20000.0,'rows':rows,'passed':len(rows),'summary':bench.summarize(rows)}
+        r={'model_revision':bench.PINS['model_revision'],'llama_commit':bench.PINS['llama_commit'],'tasks_sha256':bench.sha(bench.HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume','copy_s':120,'load_s':50,'copy_bytes_per_s':1e8,'offloaded_layers':10,'gpu_model_mib':20000.0,'rows':rows,'passed':len(rows),'summary':bench.summarize(rows)}
         bench.validate_report(json.dumps(r).encode())
-        for field,value in [('device','cpu'),('offloaded_layers',0),('gpu_model_mib',0.0),('gpu_model_mib',None),('passed',7),('download_s',0),('summary',[])]:
+        for field,value in [('device','cpu'),('offloaded_layers',0),('gpu_model_mib',0.0),('gpu_model_mib',None),('passed',7),('copy_s',0),('weights_source','huggingface'),('summary',[])]:
             with self.assertRaises(RuntimeError): bench.validate_report(json.dumps(r|{field:value}).encode())
         r['rows'][0]['correct']=0
         with self.assertRaises(RuntimeError): bench.validate_report(json.dumps(r).encode())
@@ -119,10 +121,10 @@ class Telemetry(unittest.TestCase):
             with self.subTest(text=text),self.assertRaises(error):
                 with patch.object(bench,'gpu_metrics',return_value=['90','20000','300','60','2700']),bench.recorded():
                     (bench.RESULTS/'server.log').write_text('last words')
-                    bench.stage('download'); time.sleep(.1); action()
+                    bench.stage('copy'); time.sleep(.1); action()
             last=self.events()[-1]
-            self.assertEqual((last['event'],last['stage'],last['message'],last['server_log_tail']),('failed','download',text,'last words'))
-            samples=self.events()[-2]['stages']['download']
+            self.assertEqual((last['event'],last['stage'],last['message'],last['server_log_tail']),('failed','copy',text,'last words'))
+            samples=self.events()[-2]['stages']['copy']
             self.assertEqual((samples['gpu_memory_mib'],samples['gpu_util_percent']),(20000,90))
 
     def complete_run(self,metrics):
@@ -135,12 +137,44 @@ class Telemetry(unittest.TestCase):
             pid=os.getpid()
             def terminate(self): pass
             def wait(self,timeout=None): return 0
-        def fetched(url,path,digest,seconds,size=None): time.sleep(.05); return 1.0
-        with patch.multiple(bench,resources=lambda:hardware,install_binary=lambda mode,s:('llama',{},bench.PINS['llama_commit']),probe_transfer=lambda:1e8,
-                            fetch=fetched,wait_ready=lambda proc,end:time.sleep(.05),gpu_offload=lambda text:(40,20000.0),complete=answer,
+        def copied(limit):
+            time.sleep(.05); return 1.0,{n:{'bytes':v[0],'sha256':v[1],'seconds':.1} for n,v in bench.PINS['weights'].items()}
+        with patch.multiple(bench,resources=lambda:hardware,install_binary=lambda mode,s:('llama',{},bench.PINS['llama_commit']),copy_weights=copied,
+                            wait_ready=lambda proc,end:time.sleep(.05),gpu_offload=lambda text:(40,20000.0),complete=answer,
                             gpu_metrics=metrics),\
                 patch.object(bench.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'CUDA0: RTX 4090','')),patch.object(bench.subprocess,'Popen',return_value=Server()):
             with bench.recorded(): bench.run(3000)
+
+    def volume(self,root,data=b'weights'*1000,manifest=True):
+        pins=bench.PINS|{'weights':{'a.gguf':[len(data),hashlib.sha256(data).hexdigest()]}}
+        cache=bench.model_cache(); rows=cache.read_plan(pins); path=root/rows[0].path; path.parent.mkdir(parents=True); path.write_bytes(data)
+        if manifest: (root/f'models/{rows[0].repo}/{rows[0].revision}/manifest.json').write_text(json.dumps(cache.manifest(rows)))
+        return pins,path
+
+    def test_weights_come_only_from_a_complete_volume(self):
+        for case,error in (('good',None),('no manifest','manifest missing'),('damaged','hash/size mismatch'),('empty mount','manifest missing')):
+            with self.subTest(case=case),tempfile.TemporaryDirectory() as d:
+                root,work=Path(d)/'mnt',Path(d)/'work'; root.mkdir(); work.mkdir(); bench.RESULTS.mkdir(parents=True,exist_ok=True)
+                pins,path=self.volume(root,manifest=case!='no manifest')
+                if case=='damaged': path.write_bytes(b'W'+path.read_bytes()[1:])
+                if case=='empty mount': root=Path(d)/'other'; root.mkdir()
+                with patch.multiple(bench,PINS=pins,VOLUME=root,WORK=work),patch.object(bench.subprocess,'run',side_effect=AssertionError('no download fallback')):
+                    if error is None:
+                        seconds,files=bench.copy_weights(30)
+                        self.assertEqual((files['a.gguf']['bytes'],files['a.gguf']['sha256']),tuple(pins['weights']['a.gguf'])); self.assertGreater(seconds,0)
+                        self.assertEqual((work/'a.gguf').read_bytes(),path.read_bytes())
+                    else:
+                        with self.assertRaisesRegex(ValueError,error): bench.copy_weights(30)
+                        self.assertEqual(list(work.iterdir()),[])
+
+    def test_stuck_volume_read_ends_at_the_limit(self):
+        bench.RESULTS.mkdir(parents=True,exist_ok=True); bench.WORK.mkdir(parents=True,exist_ok=True); free=threading.Event(); self.addCleanup(free.set)
+        class Stuck:
+            def stage_local(*a): free.wait(30); return []
+        start=time.monotonic()
+        with patch.object(bench,'model_cache',return_value=Stuck),self.assertRaisesRegex(RuntimeError,'time limit'): bench.copy_weights(-14.5)
+        self.assertLess(time.monotonic()-start,5)
+        self.assertIn('copying',[e['event'] for e in self.events()])
 
     def test_slow_sampler_cannot_fail_a_complete_run(self):
         # One nvidia-smi call outlives several stages; WAKE coalesces them.
@@ -149,9 +183,9 @@ class Telemetry(unittest.TestCase):
             calls.append(1); time.sleep(.6 if len(calls)==1 else 0); return ['90','20000','300','60','2700']
         self.complete_run(slow)
         with (bench.RESULTS/'gpu.csv').open() as f: seen={r['stage'] for r in csv.DictReader(f)}
-        self.assertNotIn('download',seen)
+        self.assertNotIn('copy',seen)
         self.assertEqual(bench.validate_directory(bench.RESULTS)['passed'],len(bench.plan()))
-        self.assertIn('download',self.events()[-2]['unsampled_stages'])
+        self.assertIn('copy',self.events()[-2]['unsampled_stages'])
 
     def test_reason_reaches_stdout_when_the_disk_is_full(self):
         with patch.object(bench.Path,'open',side_effect=OSError(28,'No space left')),patch('builtins.print') as out:
@@ -162,12 +196,12 @@ class Telemetry(unittest.TestCase):
         self.complete_run(lambda:['90','20000','300','60','2700'])
         self.assertEqual(bench.validate_directory(bench.RESULTS)['passed'],len(bench.plan()))
         events=self.events()
-        self.assertEqual([e['stage'] for e in events if e['event']=='stage'],['hardware','install','probe','download','load','inference'])
+        self.assertEqual([e['stage'] for e in events if e['event']=='stage'],['hardware','install','copy','load','inference'])
         self.assertTrue(all(a['run_s']<=b['run_s'] for a,b in zip(events,events[1:])))
         self.assertEqual({e['elapsed_s'] for e in events if e['event']=='answer'},{1})
         with (bench.RESULTS/'gpu.csv').open() as f: self.assertIn('inference',{r['stage'] for r in csv.DictReader(f)})
         path=bench.RESULTS/'events.jsonl'; whole=path.read_text()
-        path.write_text(whole.replace('"stage": "probe"','"stage": "other"'))
+        path.write_text(whole.replace('"stage": "copy"','"stage": "other"'))
         with self.assertRaisesRegex(RuntimeError,'incomplete timeline'): bench.validate_directory(bench.RESULTS)
         path.write_text(whole); path.write_text('\n'.join(path.read_text().splitlines()[:-1])+'\n')
         with self.assertRaisesRegex(RuntimeError,'incomplete timeline'): bench.validate_directory(bench.RESULTS)

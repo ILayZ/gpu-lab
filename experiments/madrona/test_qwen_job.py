@@ -13,11 +13,34 @@ import lium_job as job
 import test_job
 
 
+VOLUME='12345678-1234-4234-8234-123456789abc'
+
+
+def staged(**changes):
+    """Fake GET /volumes and /volumes/{id}/files of a complete staged cache."""
+    plan=job.cache_manifest(); root=f"models/{plan['model_repo']}/{plan['model_revision']}/"
+    files={o['path']:o['bytes'] for o in plan['objects']}|{root+'manifest.json':900}|changes.pop('files',{})
+    def reply(path,**kwargs):
+        if path=='/volumes': return [{'id':VOLUME,'name':'cache','pod':None}|changes]
+        prefix=job.urllib.parse.parse_qs(path.split('?')[1])['prefix'][0]
+        return {'files':[{'name':n,'size':s} for n,s in files.items() if s is not None and n.startswith(prefix) and '/' not in n[len(prefix):]]}
+    return reply
+
+
+def with_cache(replies):
+    """The scripted replies, with the free cache check answered separately."""
+    rest=iter(replies); cache=staged()
+    def reply(path,*args,**kwargs):
+        if path.startswith('/volumes'): return cache(path)
+        return next(rest)
+    return reply
+
+
 class QwenSelection(unittest.TestCase):
     def setUp(self):
-        names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER')
+        names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID')
         restore=patch.multiple(job,**{n:getattr(job,n) for n in names});restore.start();self.addCleanup(restore.stop)
-        with patch.dict(os.environ,{'QWEN_TIER':'secure','QWEN_MINUTES':'30'},clear=True):job.configure_qwen()
+        with patch.dict(os.environ,{'QWEN_TIER':'secure','QWEN_MINUTES':'30','QWEN_VOLUME':VOLUME},clear=True):job.configure_qwen()
         self.node=test_job.SafetyTests().node()|{'tier':'secure','price_per_gpu_hour':.35,'ram_gb':55,'disk_free_gb':100,'network_download_mbps':300,'gpu_count':1}
 
     def test_price_tier_resources_and_quote(self):
@@ -31,6 +54,32 @@ class QwenSelection(unittest.TestCase):
         payload=job.dryrun_payload('pub','123');self.assertTrue(payload['dry_run']);self.assertEqual(payload['min_ram_gb'],54);self.assertEqual(job.MIN_RAM,55);self.assertEqual(job.MIN_ALLOC_RAM,54);self.assertEqual(payload['min_disk_gb'],100);self.assertEqual(payload['min_download_mbps'],300);self.assertEqual(payload['max_price_per_gpu_hour'],.35)
         paid=job.provision_payload('pub','123',offer);self.assertEqual(paid['expected_price_per_gpu_hour'],.34);self.assertEqual(paid['termination_hours'],1);self.assertFalse(paid['move_on_failed_start'])
         self.assertFalse(job.valid_price(.351))
+
+    def test_cache_volume_is_required_and_requested(self):
+        offer=job.candidate_offers({'count':1,'nodes':[self.node]})[0]
+        self.assertEqual(job.dryrun_payload('pub','1')['volume_id'],VOLUME); self.assertEqual(job.provision_payload('pub','1',offer)['volume_id'],VOLUME)
+        with patch.object(job,'VOLUME_ID',None):  # other jobs attach nothing
+            self.assertNotIn('volume_id',job.dryrun_payload('pub','1')); self.assertNotIn('volume_id',job.provision_payload('pub','1',offer))
+        for bad in (None,'','not-a-uuid',VOLUME.upper()):
+            env={'QWEN_TIER':'secure','QWEN_MINUTES':'60'}|({} if bad is None else {'QWEN_VOLUME':bad})
+            with self.subTest(bad=bad),patch.object(job,'WORKLOAD','madrona'),patch.dict(os.environ,env,clear=True),self.assertRaisesRegex(SystemExit,'never rents without its cache'): job.configure_qwen()
+        text=(Path(job.__file__).parents[2]/'.github/workflows/qwen4-gpu.yml').read_text()
+        self.assertEqual(text.count('QWEN_VOLUME: ${{ inputs.volume_id }}'),2)
+
+    def test_incomplete_cache_stops_before_any_quote(self):
+        plan=job.cache_manifest(); first=plan['objects'][0]['path']; manifest=f"models/{plan['model_repo']}/{plan['model_revision']}/manifest.json"
+        receipt={}
+        with patch.object(job,'api',side_effect=staged()): job.verify_cache('key',receipt)
+        self.assertEqual(receipt['cache'],{'state':'sizes_match','objects':3,'bytes':32897838496})
+        for change,error in [({'files':{first:None}},'incomplete'),({'files':{first:1}},'incomplete'),({'files':{manifest:None}},'incomplete'),
+                             ({'pod':{'id':'x'}},'attached elsewhere'),({'id':'00000000-0000-4000-8000-000000000000'},'not found')]:
+            with self.subTest(change=change),patch.object(job,'api',side_effect=staged(**change)),self.assertRaisesRegex(RuntimeError,error+'.*no rent'): job.verify_cache('key',{})
+
+    def test_wrong_volume_raises_and_missing_one_waits(self):
+        self.assertTrue(job.volume_attached({'volume':{'id':VOLUME}})); self.assertFalse(job.volume_attached({'volume':None})); self.assertFalse(job.volume_attached({}))
+        for wrong in ({'id':'00000000-0000-4000-8000-000000000000'},{},'x'):
+            with self.assertRaisesRegex(RuntimeError,'wrong volume'): job.volume_attached({'volume':wrong})
+        with patch.object(job,'VOLUME_ID',None): self.assertTrue(job.volume_attached({}))
 
     def test_cap_is_qwen_only_and_matches_the_workflow(self):
         # Fresh interpreter: Madrona defaults and ALoMa keep the old cap.
@@ -123,6 +172,7 @@ class QwenSelection(unittest.TestCase):
         def keygen(cmd,**kwargs): Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
         def fake_api(path,method="GET",body=None,key=None):
             self.assertEqual(method,'GET','no quote or rent request without a qualifying offer')
+            if path.startswith('/volumes'): return staged()(path)
             return [template] if path=='/templates' else feed if path=='/public/v1/nodes' else []
         with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True),patch.multiple(job,RESULTS=Path(d),api=fake_api,**patches),\
                 patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch('builtins.print') as out:
@@ -193,7 +243,7 @@ class QwenSelection(unittest.TestCase):
     def test_paid_context_mock_full_lifecycle(self):
         pod="123e4567-e89b-12d3-a456-426614174000"
         name=job.pod_name("123")
-        row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status="RUNNING",rental_tier="secure",price=.35,
+        row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status="RUNNING",rental_tier="secure",price=.35,volume={'id':VOLUME},
                  ssh_connect_cmd="ssh -p 40100 root@85.247.15.144",removal_scheduled_at=dt.datetime.now(dt.timezone.utc).isoformat())
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
         quote=test_job.SafetyTests().quote();quote['price_per_hour']=.35
@@ -207,13 +257,13 @@ class QwenSelection(unittest.TestCase):
             if cmd[0]=='ssh-keygen':Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
             elif 'mkdir -p' in cmd[-1]:
                 self.assertEqual(json.loads((Path(d)/'controller.json').read_text())['identity_check']['observed_tier'],'secure')
-                with tarfile.open(fileobj=io.BytesIO(kwargs['input']),mode='r:gz') as t:self.assertEqual(t.getnames(),list(job.PACKAGE_FILES))
+                with tarfile.open(fileobj=io.BytesIO(kwargs['input']),mode='r:gz') as t:self.assertEqual(t.getnames(),[Path(f).name for f in job.PACKAGE_FILES])
             elif 'tar -czf' in cmd[-1]:kwargs['stdout'].write(test_job.results_archive({'qwen-report.json':b'{}'}))
             return type('Result',(),{'returncode':0})()
         def fake_popen(cmd,**kwargs):
             self.assertRegex(cmd[-1],r'run.sh cuda [0-9]+$');return test_job.FakeRun(0)
         with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
-            with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=replies) as api,patch.object(job.subprocess,'run',side_effect=fake_run),patch.object(job.subprocess,'Popen',side_effect=fake_popen),patch.object(job,'validate_qwen_results') as validate,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'):
+            with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=with_cache(replies)) as api,patch.object(job.subprocess,'run',side_effect=fake_run),patch.object(job.subprocess,'Popen',side_effect=fake_popen),patch.object(job,'validate_qwen_results') as validate,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'):
                 job.main();validate.assert_called_once_with(Path(d))
                 receipt=json.loads((Path(d)/'controller.json').read_text());self.assertEqual(receipt['state'],'finished');self.assertEqual(receipt['cleanup'],'verified_absent');self.assertEqual(receipt['target_minutes'],30);self.assertEqual(receipt['price_cap_usd_per_hour'],.35);self.assertEqual(receipt['max_requested_hours'],1);self.assertLessEqual(receipt['price_cap_usd_per_hour']*receipt['max_requested_hours'],.35)
                 rents=[c for c in api.call_args_list if c.args[0].endswith('/rent')];self.assertEqual(len(rents),1);self.assertEqual(rents[0].args[2]['expected_price_per_gpu_hour'],.34)
@@ -232,7 +282,7 @@ class QwenSelection(unittest.TestCase):
         def keygen(cmd,**kwargs):
             self.assertEqual(cmd[0],'ssh-keygen');Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
         with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
-            with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=replies) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.subprocess,'Popen') as popen,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'):
+            with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=with_cache(replies)) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.subprocess,'Popen') as popen,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'):
                 with self.assertRaisesRegex(RuntimeError,'price increase overlaps rental'):job.main()
                 popen.assert_not_called();receipt=json.loads((Path(d)/'controller.json').read_text());self.assertEqual(receipt['cleanup'],'verified_absent')
                 self.assertEqual(len([c for c in api.call_args_list if c.args[0].endswith('/rent')]),1)
@@ -249,7 +299,7 @@ class QwenSelection(unittest.TestCase):
             def keygen(cmd,**kwargs):
                 self.assertEqual(cmd[0],'ssh-keygen');Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
             with self.subTest(state=state,value=value),tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
-                with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=replies) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.subprocess,'Popen') as popen,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch.object(job.time,'monotonic',side_effect=[0,1000]):
+                with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=with_cache(replies)) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.subprocess,'Popen') as popen,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch.object(job.time,'monotonic',side_effect=[0,1000]):
                     with self.assertRaisesRegex(RuntimeError,error):job.main()
                     popen.assert_not_called();receipt=json.loads((Path(d)/'controller.json').read_text());self.assertEqual(receipt['cleanup'],'verified_absent')
                     self.assertEqual(len([c for c in api.call_args_list if c.args[0].endswith('/rent')]),1)
