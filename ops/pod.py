@@ -12,7 +12,7 @@ LEGACY='runpod/pytorch:1.0.7-cu1300-torch291-ubuntu2404-cluster'
 CAP=Decimal('0.89')
 RETEST_NAME='lumine2-fnaf-retest'
 RETEST_IMAGE=REPO+'sha256:774d3ba83895b99532d0adb4f978cc25e5c2b8d5b2dfe84829663fbbb4cb202c'
-RETEST_SCRIPT_URL=('https://raw.githubusercontent.com/ILayZ/lumine2-fnaf/'
+RETEST_SCRIPT_URL=('https://raw.githubusercontent.com/ILayZ/gpu-lab/'
                    'ba40d1776e1537fd681fb0990c9c9b8ffc745978/ops/entrypoint.sh')
 RETEST_SCRIPT_SHA='cacbb5be71e00d0203e99deb0cd39e7f48f33d361a5019c2ec3087a440e44d71'
 RETEST_ENTRYPOINT=['/bin/bash','-c']

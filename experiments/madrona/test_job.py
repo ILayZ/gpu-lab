@@ -208,7 +208,7 @@ class SafetyTests(unittest.TestCase):
         self.assertNotIn("secret",json.dumps(job.LiumAPIError(422,"POST","validation_error",None,job.safe_validation_fields(raw)).diagnostic()))
 
     def test_quote_only_never_names_paid_rental_even_when_validation_fails(self):
-        env={"CONFIRM":job.QUOTE_CONFIRM,"GITHUB_REPOSITORY":"ILayZ/lumine2-fnaf","GITHUB_REF":"refs/heads/main",
+        env={"CONFIRM":job.QUOTE_CONFIRM,"GITHUB_REPOSITORY":"ILayZ/gpu-lab","GITHUB_REF":"refs/heads/main",
              "GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","LIUM_API_KEY":"fake"}
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
         feed={"count":1,"nodes":[self.node()]}
@@ -241,7 +241,7 @@ class SafetyTests(unittest.TestCase):
                     api.assert_not_called()
 
     def _lifecycle(self, rent_response, schedule_response=None):
-        env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
+        env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/gpu-lab",
                "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
                "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
         template = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch",
@@ -277,7 +277,7 @@ class SafetyTests(unittest.TestCase):
                    status="RUNNING", rental_tier="spot", price=.25,
                    ssh_connect_cmd="ssh -p 40100 root@85.247.15.144",
                    removal_scheduled_at=dt.datetime.now(dt.timezone.utc).isoformat())
-        env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
+        env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/gpu-lab",
                "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
                "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
         template = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch",
@@ -346,7 +346,7 @@ class SafetyTests(unittest.TestCase):
     def test_fallback_cleanup_uses_only_receipt_from_this_run(self):
         pod = "123e4567-e89b-12d3-a456-426614174000"
         name = "madrona-bench-123"
-        env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
+        env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/gpu-lab",
                "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
                "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
         receipt=dict(node=NODE,template=job.TEMPLATE,template_tag=job.TAG,
@@ -373,7 +373,7 @@ class SafetyTests(unittest.TestCase):
 
     def test_definite_rejection_advances_once_to_fresh_node_then_success(self):
         pod="123e4567-e89b-12d3-a456-426614174000"
-        env={"CONFIRM":job.CONFIRM,"GITHUB_REPOSITORY":"ILayZ/lumine2-fnaf","GITHUB_REF":"refs/heads/main",
+        env={"CONFIRM":job.CONFIRM,"GITHUB_REPOSITORY":"ILayZ/gpu-lab","GITHUB_REF":"refs/heads/main",
              "GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","LIUM_API_KEY":"fake"}
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
         first=job.validate_offer({"count":1,"nodes":[self.node()]})
@@ -414,7 +414,7 @@ class SafetyTests(unittest.TestCase):
         self.assertIn("unknown_check_dashboard_do_not_retry",receipt)
 
     def test_rejection_with_own_pod_blocks_retry(self):
-        env={"CONFIRM":job.CONFIRM,"GITHUB_REPOSITORY":"ILayZ/lumine2-fnaf","GITHUB_REF":"refs/heads/main",
+        env={"CONFIRM":job.CONFIRM,"GITHUB_REPOSITORY":"ILayZ/gpu-lab","GITHUB_REF":"refs/heads/main",
              "GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","LIUM_API_KEY":"fake"}
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
         selected=job.validate_offer({"count":1,"nodes":[self.node()]})
@@ -429,7 +429,7 @@ class SafetyTests(unittest.TestCase):
                 self.assertEqual(len([c for c in api.call_args_list if c.args[0].endswith("/rent")]),1)
 
     def test_three_definitive_rejections_stop(self):
-        env={"CONFIRM":job.CONFIRM,"GITHUB_REPOSITORY":"ILayZ/lumine2-fnaf","GITHUB_REF":"refs/heads/main",
+        env={"CONFIRM":job.CONFIRM,"GITHUB_REPOSITORY":"ILayZ/gpu-lab","GITHUB_REF":"refs/heads/main",
              "GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","LIUM_API_KEY":"fake"}
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
         offers=[job.validate_offer({"count":1,"nodes":[self.node() | {"id":n}]}) for n in (NODE,OTHER_NODE,"123e4567-e89b-12d3-a456-426614174123")]
@@ -450,7 +450,7 @@ class SafetyTests(unittest.TestCase):
         """Run main() then --cleanup-only against a small stateful Lium account."""
         name = "madrona-bench-123"
         pods, calls, statuses = {}, [], []
-        env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
+        env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/gpu-lab",
                "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
                "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
         template = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch", docker_image_tag=job.TAG)
@@ -553,7 +553,7 @@ class SafetyTests(unittest.TestCase):
 
     def test_cleanup_only_deletes_dry_run_pod_after_controller_was_killed(self):
         pod, name = "123e4567-e89b-12d3-a456-426614174000", "madrona-bench-123"
-        env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
+        env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/gpu-lab",
                "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
                "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
         rows = [dict(id=pod, pod_name=name), dict(id=OTHER_NODE, pod_name="someone-else")]
@@ -571,7 +571,7 @@ class SafetyTests(unittest.TestCase):
     def test_quote_only_unexpected_hidden_pod_is_deleted_and_fails(self):
         pod="123e4567-e89b-12d3-a456-426614174000"
         name="madrona-bench-123"
-        env={"CONFIRM":job.QUOTE_CONFIRM,"GITHUB_REPOSITORY":"ILayZ/lumine2-fnaf","GITHUB_REF":"refs/heads/main",
+        env={"CONFIRM":job.QUOTE_CONFIRM,"GITHUB_REPOSITORY":"ILayZ/gpu-lab","GITHUB_REF":"refs/heads/main",
              "GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","LIUM_API_KEY":"fake"}
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
         row=dict(id=pod,pod_name=name)
@@ -594,7 +594,7 @@ class SafetyTests(unittest.TestCase):
     def test_quote_unexpected_ids_survive_rename_and_omission_before_cleanup(self):
         pod="123e4567-e89b-12d3-a456-426614174000"
         name="madrona-bench-123"
-        env={"CONFIRM":job.QUOTE_CONFIRM,"GITHUB_REPOSITORY":"ILayZ/lumine2-fnaf","GITHUB_REF":"refs/heads/main",
+        env={"CONFIRM":job.QUOTE_CONFIRM,"GITHUB_REPOSITORY":"ILayZ/gpu-lab","GITHUB_REF":"refs/heads/main",
              "GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","LIUM_API_KEY":"fake"}
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
         feed={"count":1,"nodes":[self.node()]}
@@ -654,7 +654,7 @@ class SafetyTests(unittest.TestCase):
     def test_quote_cleanup_only_recovers_after_interrupted_controller(self):
         pod="123e4567-e89b-12d3-a456-426614174000"
         name="madrona-bench-123"
-        env={"CONFIRM":job.QUOTE_CONFIRM,"GITHUB_REPOSITORY":"ILayZ/lumine2-fnaf","GITHUB_REF":"refs/heads/main",
+        env={"CONFIRM":job.QUOTE_CONFIRM,"GITHUB_REPOSITORY":"ILayZ/gpu-lab","GITHUB_REF":"refs/heads/main",
              "GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","LIUM_API_KEY":"fake"}
         receipt={"pod_name":name,"named_rent_requests":0,"state":"dry_run_requested",
                  "cleanup":"unknown_check_dashboard_do_not_retry","quote_validated":False}
@@ -701,7 +701,7 @@ class SafetyTests(unittest.TestCase):
                 self.assertTrue(all(c.args == (guarded, "DELETE") for c in api.call_args_list))
 
     def test_lost_dry_run_response_never_claims_zero_cost(self):
-        env = {"CONFIRM": job.QUOTE_CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
+        env = {"CONFIRM": job.QUOTE_CONFIRM, "GITHUB_REPOSITORY": "ILayZ/gpu-lab",
                "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
                "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
         template = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch", docker_image_tag=job.TAG)
@@ -744,7 +744,7 @@ class SafetyTests(unittest.TestCase):
         for confirm, run, cleanup, filename in (
                 (job.QUOTE_CONFIRM, job.quote_only, job.cleanup_quote_only, "quote-only.json"),
                 (job.CONFIRM, job.main, job.cleanup_only, "controller.json")):
-            env = {"CONFIRM": confirm, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
+            env = {"CONFIRM": confirm, "GITHUB_REPOSITORY": "ILayZ/gpu-lab",
                    "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
                    "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
             posts, on_disk = [], []
@@ -797,7 +797,7 @@ class SafetyTests(unittest.TestCase):
     def _paid_run(self, remote, copies, first_status=None):
         """main() on a stateful account; copies are archives, exit codes or errors."""
         pod, name = "123e4567-e89b-12d3-a456-426614174000", "madrona-bench-123"
-        env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/lumine2-fnaf",
+        env = {"CONFIRM": job.CONFIRM, "GITHUB_REPOSITORY": "ILayZ/gpu-lab",
                "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
                "GITHUB_RUN_ID": "123", "LIUM_API_KEY": "fake"}
         template = dict(id=job.TEMPLATE, docker_image="daturaai/pytorch", docker_image_tag=job.TAG)

@@ -1,7 +1,7 @@
 # GPU Lab environment compatibility matrix and preflight
 
-Agent: Dot | [#29](https://github.com/ILayZ/lumine2-fnaf/issues/29) |
-[canonical experiment queue #27](https://github.com/ILayZ/lumine2-fnaf/issues/27).
+Agent: Dot | [#29](https://github.com/ILayZ/gpu-lab/issues/29) |
+[canonical experiment queue #27](https://github.com/ILayZ/gpu-lab/issues/27).
 Free, isolated requirements and evidence checker. **No rental, merge, GPU
 session, provider authentication, deployment, secret, persistent storage,
 controller activation or workload changes.** Existing standalone paid paths
@@ -12,14 +12,14 @@ are deliberately unchanged. This module cannot authorize spending.
 The historical Madrona row records the exact source/app/engine pins, exact
 AMD64 CI OCI digest, CUDA 12.8 component apt pins, Python runtime/tooling
 pins, SM89, unmodified `-G` discovery and LTO passes, prior independent
-review and free compiler evidence ([#21](https://github.com/ILayZ/lumine2-fnaf/pull/21),
-[CI](https://github.com/ILayZ/lumine2-fnaf/actions/runs/52799948082)).
+review and free compiler evidence ([#21](https://github.com/ILayZ/gpu-lab/pull/21),
+[CI](https://github.com/ILayZ/gpu-lab/actions/runs/52799948082)).
 The original CUDA 12.6.85 NVRTC/12.6.77 CCCL/runtime failed the atomic
 debug-compilation witness; the 12.8.93/12.8.90 combination passed that witness,
 the cubin link, 21 real TUs and extension link. Actual GPU success on
 RTX4090/driver 620.70.06 was
-[52802390603](https://github.com/ILayZ/lumine2-fnaf/actions/runs/52802390603)
-with [artifact](https://github.com/ILayZ/lumine2-fnaf/actions/runs/52802390603/artifacts/18263750225)
+[52802390603](https://github.com/ILayZ/gpu-lab/actions/runs/52802390603)
+with [artifact](https://github.com/ILayZ/gpu-lab/actions/runs/52802390603/artifacts/18263750225)
 digest recorded in the matrix. The old provider did **not** expose the
 deployed OCI digest and not every dependency had a complete lock/hash.
 So this is a historical reference, **not a new fully admitted compatibility
@@ -49,7 +49,7 @@ Other rows (ALoMa, Qwen4, graphics, interactive Lumine2) are explicitly
 unknown, with relevant prior evidence and missing requirements. Do not
 copy this row's CUDA version, SM, prices or graphics requirements to those
 workloads. Graphics requires a separate actual Vulkan/OpenGL/capture
-proof ([#28](https://github.com/ILayZ/lumine2-fnaf/pull/28)); CPU software CI
+proof ([#28](https://github.com/ILayZ/gpu-lab/pull/28)); CPU software CI
 is not NVIDIA evidence. Workload-specific validation must be added explicitly
 and reviewed before promoting a new row.
 

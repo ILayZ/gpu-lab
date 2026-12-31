@@ -15,7 +15,7 @@ import tempfile
 
 from experiments.madrona.lium_job import canonical_uuid, observed_executor, utc, safe_extract
 
-REPO = "ILayZ/lumine2-fnaf"
+REPO = "ILayZ/gpu-lab"
 RUN_PATH = ".github/workflows/gpu-lab-experiment.yml"
 NAME = re.compile(r"gpulab-([1-9][0-9]{0,19})-([a-f0-9]{32})")
 LEASE = timedelta(minutes=50)
