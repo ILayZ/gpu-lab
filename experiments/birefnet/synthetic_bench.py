@@ -1,5 +1,5 @@
 """Original 1024px synthetic data. No DIS5K images or game assets."""
-import argparse, hashlib, json, math, os, resource, sys, time
+import argparse, hashlib, json, math, os, resource, sys, time, tempfile
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
@@ -82,14 +82,34 @@ def load(model,device,threads):
             if not torch.cuda.is_available():raise RuntimeError("CUDA unavailable")
             if "CUDAExecutionProvider" not in ort.get_available_providers():raise RuntimeError("CUDA EP unavailable")
             ort.preload_dlls(cuda=True,cudnn=True,msvc=False)
-            so.add_session_config_entry("session.disable_cpu_ep_fallback","1")
-            providers=[("CUDAExecutionProvider",{"use_tf32":"0"})]
+            # Some shape/index operators are intentionally assigned CPU by ORT.
+            # Refuse run-time fallback and verify actual kernel placement below.
+            so.enable_profiling=True
+            so.profile_file_prefix=str(ROOT/"ort-profile")
+            providers=[("CUDAExecutionProvider",{"use_tf32":"0"}),"CPUExecutionProvider"]
         else:providers=["CPUExecutionProvider"]
         session=ort.InferenceSession(str(path),sess_options=so,providers=providers)
         session.disable_fallback()
         if session.get_providers()[0]!=("CUDAExecutionProvider" if device=="cuda" else "CPUExecutionProvider"):raise RuntimeError("backend mismatch")
         def predict(a):return sigmoid(session.run(None,{session.get_inputs()[0].name:a})[0][0,0])
-        return predict,{"engine":"ONNX Runtime "+ort.__version__,"providers":session.get_providers()}
+        details={"engine":"ONNX Runtime "+ort.__version__,"providers":session.get_providers()}
+        def finish():
+            if device!="cuda":return
+            path=Path(session.end_profiling())
+            try:
+                events=json.loads(path.read_text())
+                counts={}
+                cpu_heavy=[]
+                for e in events:
+                    if e.get("cat")!="Node" or not e.get("name","").endswith("_kernel_time"):continue
+                    a=e.get("args",{});provider=a.get("provider");op=a.get("op_name")
+                    if provider not in ("CUDAExecutionProvider","CPUExecutionProvider"):raise ValueError("unrecognized node placement")
+                    counts[provider]=counts.get(provider,0)+1
+                    if provider=="CPUExecutionProvider" and op in {"Conv","FusedConv","ConvTranspose","MatMul","Gemm","Attention","MultiHeadAttention","FusedMatMul","MatMulInteger","QLinearConv"}:cpu_heavy.append(op)
+                if counts.get("CUDAExecutionProvider",0)<1 or cpu_heavy:raise RuntimeError("no CUDA kernels or CPU heavy kernel fallback")
+                details["kernel_provider_counts"]=counts
+            finally:path.unlink(missing_ok=True)
+        return predict,details,finish
     import torch
     torch.set_num_threads(threads)
     if device=="cuda":
@@ -120,9 +140,14 @@ def load(model,device,threads):
                 if float(mx-mn)>0:p=(p-mn)/(mx-mn) # upstream ISNet inference
             if p.shape[-2:]!=(S,S):p=torch.nn.functional.interpolate(p,(S,S),mode="bilinear",align_corners=False)
             return p[0,0].float().cpu().numpy()
-    return predict,{"engine":"PyTorch "+torch.__version__,"device":device}
+    details={"engine":"PyTorch "+torch.__version__,"device":device}
+    def finish():
+        if device=="cuda":
+            details.update(gpu_name=torch.cuda.get_device_name(0),peak_allocated_bytes=torch.cuda.max_memory_allocated(),peak_reserved_bytes=torch.cuda.max_memory_reserved())
+            if details["peak_allocated_bytes"]<=0:raise RuntimeError("no GPU allocation")
+    return predict,details,finish
 def run(model,device,cases,threads,warmups,rounds,out):
-    start=time.monotonic();predict,engine=load(model,device,threads);load_sec=time.monotonic()-start
+    start=time.monotonic();predict,engine,finish=load(model,device,threads);load_sec=time.monotonic()-start
     inputs=[make_case(i) for i in range(cases)]
     for _ in range(warmups):predict(norm(inputs[0][0],model))
     hashes=[hashlib.sha256(rgb.tobytes()+gt.tobytes()).hexdigest() for rgb,gt in inputs]
@@ -132,6 +157,7 @@ def run(model,device,cases,threads,warmups,rounds,out):
             t=time.perf_counter();prob=predict(norm(rgb,model));elapsed=time.perf_counter()-t
             row={"case":i,"round":r,"e2e_s":elapsed,**metrics(prob,gt)}
             print(json.dumps(row),flush=True);rows.append(row)
+    finish()
     report={"scope":"original synthetic diagnostic; not DIS5K or paper reproduction","model":model,"engine":engine,"device":device,"threads":threads,"load_s":load_sec,"peak_rss_mib":resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,"sha256":WEIGHTS[model][1],"warmups":warmups,"rounds":rounds,"cases":cases,"rows":rows,"input_hashes":hashes}
     report["means"]={k:float(np.mean([x[k] for x in rows])) for k in ("iou","mae","boundary_f1_2px")}
     report["p50_s"],report["p95_s"]=map(float,np.percentile([x["e2e_s"] for x in rows],[50,95]))
