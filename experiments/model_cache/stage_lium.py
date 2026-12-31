@@ -44,11 +44,21 @@ class HTTPFailure(RuntimeError):
 class TransientTransport(RuntimeError):pass
 # Exact public texts only; any other provider text is never recorded.
 KNOWN_DETAILS={"Not Found":"route_missing","Volume not found":"volume_not_found"}
+# An unknown answer is described only with words from these two lists, so
+# nothing the server wrote about us or the volume can reach a public log.
+FIELDS=("detail","error","message","msg","code","status","title","type")
+WORDS=frozenset("not found no such does exist missing empty invalid unknown unsupported disabled available ready pending provisioned initialized volume storage bucket prefix folder directory path file files object key backend region pod mount mounted attached yet route endpoint feature".split())
 def known_detail(e):
     """Tell a missing route from a missing volume without echoing the body."""
-    try:detail=json.loads(e.read(65536)).get("detail")
-    except Exception:return "unclassified"
-    return KNOWN_DETAILS.get(detail,"unclassified") if isinstance(detail,str) else "unclassified"
+    try:body=json.loads(e.read(65536))
+    except Exception:return "unclassified, not JSON"
+    if not isinstance(body,dict):return "unclassified, not an object"
+    detail=body.get("detail")
+    if isinstance(detail,str) and detail in KNOWN_DETAILS:return KNOWN_DETAILS[detail]
+    texts=[body[f] for f in FIELDS if f in body]
+    texts+=[x[f] for x in texts if isinstance(x,dict) for f in FIELDS if f in x]
+    words=[w for x in texts if isinstance(x,str) for w in re.findall("[a-z]+",x[:300].lower()) if w in WORDS][:12]
+    return f"unclassified, fields: {' '.join(f for f in FIELDS if f in body) or 'none known'}, words: {' '.join(words) or 'none known'}"
 def endpoint(method,path):
     """The request without its query and volume ID, safe for a public log."""
     return f"{method} "+re.sub(r"/[0-9a-f-]{36}(?=/|$)","/{id}",path.split("?",1)[0])
@@ -121,7 +131,7 @@ def signed_request(url,data,method):
     except (urllib.error.URLError,TimeoutError,ConnectionError,http.client.IncompleteRead):raise TransientTransport("signed object transport error") from None
 def put(url,b):
     etag,raw=signed_request(url,b,"PUT")
-    require(len(raw)<=65536,"unexpected PUT body")
+    require(len(raw)<=65536 and b"<Error" not in raw,"unexpected PUT body")
     return etag
 def complete(url,body):
     _,raw=signed_request(url,body,"POST")
@@ -211,26 +221,42 @@ def require_detached(key,row):
         if vol is not None:require(canonical_uuid(vol["id"])!=vid,"volume attached to another pod")
 
 READY_S=60
-def wait_ready(upload,read,rec,path):
-    """Read-only wait until the new volume answers file listings.
+class UploadStopped(RuntimeError):
+    """Only our own fixed texts and counts, safe for a public log."""
+PROBE=b"GPU Lab cache probe: the first small upload, no model data.\n"
+def upload_small(key,vid,path,body,deadline):
+    """One upload request and one presigned PUT, for files that fit one part."""
+    plan=api(key,f"/volumes/{vid}/uploads","POST",{"path":path,"size_bytes":len(body)})
+    require(isinstance(plan,dict) and plan.get("path")==path and plan.get("complete_url") is None and isinstance(plan.get("part_urls"),list) and len(plan["part_urls"])==1 and parse_time(plan.get("expires_at"))>now(),"invalid small file presign")
+    bounded_put(plan,deadline,plan["part_urls"][0],body)
 
-    Run 52963457725 got 404 within three seconds of creation. Only here, only
-    for the volume that stays in our listing, a 404 means "not yet". A missing
-    route never becomes ready, and nothing is uploaded before a real 200.
-    One deadline covers every request, retry, listing and pause.
+def wait_listed(upload,read,rec,path,size):
+    """Read-only wait until the uploaded probe is listed with its exact size.
+
+    Runs 52963457725 and 53035080283 asked an empty new volume for its files
+    first and got only 404, so no upload was ever tried. Now the listing is
+    asked after the first upload. Only here a 404 or an empty list means "not
+    yet", and only while the volume stays in the account listing. A missing
+    route or a wrong size fails at once. One deadline covers everything.
     """
     started=time.monotonic();until=started+READY_S;rec["ready_polls"]=0
     while True:
         rec["ready_polls"]+=1
         try:
             d=api(upload,f"/volumes/{rec['volume_id']}/files?"+urllib.parse.urlencode({"prefix":path.rsplit("/",1)[0]+"/","limit":1000}),until=until)
-            require(isinstance(d,dict) and isinstance(d.get("files"),list),"incomplete listing")
-            require(time.monotonic()<until,"volume ready too late, nothing uploaded")
-            return
+            require(isinstance(d,dict) and isinstance(d.get("files"),list) and not d.get("next_cursor"),"incomplete listing")
+            require(time.monotonic()<until,"probe listed too late, no weights uploaded")
+            names=[o.get("name") if isinstance(o,dict) else None for o in d["files"]]
+            if names==[path]:
+                if d["files"][0].get("size")!=size:raise UploadStopped("probe listed with another size, no weights uploaded")
+                return
+            # The volume is new and only ours: any other file is not "not yet".
+            if names:raise UploadStopped(f"{len(names)} files listed instead of the probe, short name: {path.rsplit('/',1)[1] in names}, no weights uploaded")
+            if time.monotonic()+3>=until:raise UploadStopped("probe not listed in time, no weights uploaded")
         except HTTPFailure as e:
             if e.status!=404 or e.reason=="route_missing" or time.monotonic()+3>=until:raise
-            require(find_owned(read,rec,until) is not None,"created volume left the listing")
         finally:rec["ready_wait_s"]=round(time.monotonic()-started,1);write_receipt(rec)
+        require(find_owned(read,rec,until) is not None,"created volume left the listing")
         time.sleep(3)
 
 def check_file(key,vid,path,size,absent=False):
@@ -294,9 +320,16 @@ def stage(upload,read,run):
         rec["created_at"]=row["created_at"];write_receipt(rec)
         require_detached(read,row);require(verify_tariff()==rate,"tariff changed before upload");rec["expires_at"]=(parse_time(row["created_at"])+dt.timedelta(days=7)).isoformat();rec["state"]="uploading";rec["objects"]=[];write_receipt(rec)
         deadline=time.monotonic()+45*60;vid=rec["volume_id"]
-        wait_ready(upload,read,rec,rows[0].path)
+        # A few bytes first, next to the weights: 33 GB start only after the
+        # whole path works. It stays on the volume, outside the manifest.
+        probe=f"models/{MODEL}/{REV}/upload-probe.txt";rec["probe"]={"path":probe,"bytes":len(PROBE),"step":"upload"};write_receipt(rec)
+        upload_small(upload,vid,probe,PROBE,deadline);rec["probe"]["step"]="listing";write_receipt(rec)
+        wait_listed(upload,read,rec,probe,len(PROBE));rec["probe"]["step"]="listed";write_receipt(rec)
         for o in rows:
-            require(time.monotonic()<deadline,"upload deadline");check_file(upload,vid,o.path,o.size,absent=True)
+            require(time.monotonic()<deadline,"upload deadline")
+            # No "absent" question here: every weight has its own folder, and an
+            # unknown folder may answer 404. The probe listing showed a new
+            # volume without other files, and each path is uploaded once.
             plan=api(upload,f"/volumes/{vid}/uploads","POST",{"path":o.path,"size_bytes":o.size})
             part,_,_=upload_plan(o,plan)
             t=time.monotonic();receipt=verified_upload(o,RangeReader(o,part,deadline,plan),plan,put=lambda url,data:bounded_put(plan,deadline,url,data),complete=lambda url,data:(presign_guard(plan,deadline),complete(url,data)),deadline=deadline)
@@ -304,19 +337,17 @@ def stage(upload,read,run):
             print(f"Verified {o.name}: {o.size} bytes",flush=True)
         path=f"models/{MODEL}/{REV}/manifest.json"
         body=json.dumps(m,sort_keys=True,separators=(",",":")).encode()
-        require(len(body)<=65536 and time.monotonic()<deadline,"manifest cap")
+        require(len(body)+len(PROBE)<=65536 and time.monotonic()<deadline,"manifest cap")
         check_file(upload,vid,path,len(body),absent=True)
-        plan=api(upload,f"/volumes/{vid}/uploads","POST",{"path":path,"size_bytes":len(body)})
-        require(plan.get("path")==path and plan.get("complete_url") is None and isinstance(plan.get("part_urls"),list) and len(plan["part_urls"])==1 and parse_time(plan["expires_at"])>now(),"invalid manifest presign")
-        bounded_put(plan,deadline,plan["part_urls"][0],body);check_file(upload,vid,path,len(body))
+        upload_small(upload,vid,path,body,deadline);check_file(upload,vid,path,len(body))
         rec["manifest_path"]=path;rec["manifest_sha256"]=hashlib.sha256(body).hexdigest();rec["total_bytes"]=TOTAL+len(body);rec["state"]="ready";write_receipt(rec)
         return rec
     except BaseException as e:
         rec["failed_in"]=rec["state"];rec["state"]="failed";rec["error"]=safe_error(e);write_receipt(rec);raise
 
 def safe_error(e):
-    # These two are built from our own words; other messages stay private.
-    return str(e) if isinstance(e,(HTTPFailure,ManualDeletion)) else type(e).__name__
+    # These are built from our own words; other messages stay private.
+    return str(e) if isinstance(e,(HTTPFailure,ManualDeletion,UploadStopped)) else type(e).__name__
 
 def description(run):return f"GPU Lab Qwen4 cache pilot run {run} expires after 7 days"
 def load_receipt(run):
@@ -389,5 +420,5 @@ if __name__=="__main__":
         else:print(purge(first,second,vid,a.source_run)["cleanup"])
     except Exception as e:
         # Never print presigned URLs/keys or remote error body.
-        print("Cache job failed:",type(e).__name__,str(e) if isinstance(e,(HTTPFailure,ManualDeletion)) else "check bounded receipt",file=sys.stderr)
+        print("Cache job failed:",type(e).__name__,str(e) if isinstance(e,(HTTPFailure,ManualDeletion,UploadStopped)) else "check bounded receipt",file=sys.stderr)
         sys.exit(1)

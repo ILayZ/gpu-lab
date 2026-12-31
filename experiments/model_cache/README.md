@@ -110,7 +110,19 @@ nothing was created; a lost receipt or an empty listing does not. An independent
 check of the dashboard stays necessary for every real run. `purge` does the
 same after seven days with the receipt of a successful run. Every other case
 records `unconfirmed` with the reason in `cache-cleanup.json` and asks the owner
-to look in the dashboard. Neither key has been used against Lium yet.
+to look in the dashboard. Run 53035080283 used both keys: the failed volume was
+deleted and the owner's dashboard showed nothing left.
+
+**A few bytes first.** Both failed runs asked an empty new volume for its files
+and got only 404, so no upload was ever tried. Now `stage` uploads
+`upload-probe.txt` next to the weights and waits up to 60 seconds until the
+listing shows exactly that file. Any failure stops before the 33 GB. The probe
+stays on the volume; it is in the receipt, not in the manifest. Weights are not
+checked for absence first, because each has its own folder and an unknown folder
+may answer 404; the listing after each upload still must show the exact size.
+That this order works at Lium is not proven. Unknown answers are described only
+with field names and words from fixed lists.
+
 
 Poll delayed create listing six times; absence after ambiguous create is
 UNCONFIRMED and fails cleanup, not a proof of no volume. Artifact is a redacted
