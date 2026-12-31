@@ -31,7 +31,7 @@ jobs:
           python3 -m json.tool experiments/compatibility/matrix.schema.json >/dev/null
       - name: Mock and negative regressions
         working-directory: experiments/compatibility
-        run: python3 -m unittest -v test_preflight
+        run: python3 -m unittest -v test_preflight test_dpkg
       - name: Entry-point evidence checks, never live authorization
         working-directory: experiments/compatibility
         run: |
