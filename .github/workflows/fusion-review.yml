@@ -1,0 +1,126 @@
+name: Fusion public PR review
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/fusion-review.yml'
+      - 'experiments/fusion_review/**'
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        type: string
+        required: true
+      base_sha:
+        type: string
+        description: Exact current PR base commit (40 lowercase hex)
+        required: true
+      head_sha:
+        type: string
+        description: Exact current PR head commit (40 lowercase hex)
+        required: true
+      confirmation:
+        type: string
+        description: "Exact: review PR NUMBER base BASE head HEAD with 3 interns max $0.05"
+        required: true
+
+permissions: {}
+jobs:
+  free:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Unit tests (no external completion)
+        run: python -m unittest discover -s experiments/fusion_review -p 'test_*.py'
+      - name: Install pinned OpenCode CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/fusion-cli"
+          mkdir -p "$root/bin"
+          npm pack --ignore-scripts --pack-destination "$root" @opencode/cli-linux-x64@2.7.0
+          pkg="$root/opencode-cli-linux-x64-2.7.0.tgz"
+          integrity="$(openssl dgst -sha512 -binary "$pkg" | openssl base64 -A)"
+          [[ "$integrity" == 'BHQKQLSCXRDZwDoc1A1UpOoV/G1bvv8K0RZC9pOqJHyQ6P+O2qnbSdr7UyVRCDfpTS8MO8+KgfdbZYcgvjscZA==' ]]
+          tar -xOzf "$pkg" package/bin/opencode > "$root/bin/opencode"
+          chmod 700 "$root/bin/opencode"
+          "$root/bin/opencode" --version | grep -Fx 'opencode v2.7.0'
+      - name: Same entrypoint, mock-only upstream, no protected environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' 'Mock exact public PR patch. Reply MOCK_REVIEW_OK.' > "$RUNNER_TEMP/fusion-prompt.txt"
+          python experiments/fusion_review/review.py --mock --binary "$RUNNER_TEMP/fusion-cli/bin/opencode" --prompt "$RUNNER_TEMP/fusion-prompt.txt" --out "$RUNNER_TEMP/fusion-mock"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]) / "fusion-mock"
+          for name in ("deepseek","qwen","glm"):
+              receipt = json.loads((root/name/"receipt.json").read_text())
+              assert receipt["status"] == "complete" and receipt["mock"] is True
+              assert receipt["stats"]["forwarded"] is True and receipt["stats"]["cost_usd"] == 0
+              assert (root/name/"review.txt").read_text() == "MOCK_REVIEW_OK"
+          print("3/3 mocked CLI reviews complete")
+          PY
+
+  review:
+    needs: free
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'ILayZ/gpu-lab' &&
+      github.event.repository.private == false &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'ILayZ' &&
+      github.actor_id == '23453629' &&
+      github.triggering_actor == 'ILayZ' &&
+      github.run_attempt == 1 &&
+      inputs.confirmation == format('review PR {0} base {1} head {2} with 3 interns max $0.05', inputs.pr_number, inputs.base_sha, inputs.head_sha)
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment: fusion-pilot
+    concurrency:
+      group: gpu-lab-fusion-review-paid
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare exact public PR (no checkout of target)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr_number }}
+          BASE: ${{ inputs.base_sha }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+        run: python experiments/fusion_review/prepare.py "$PR" "$BASE" "$HEAD_SHA" "$RUNNER_TEMP/fusion-prompt.txt"
+      - name: Install pinned OpenCode CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/fusion-cli"
+          mkdir -p "$root/bin"
+          npm pack --ignore-scripts --pack-destination "$root" @opencode/cli-linux-x64@2.7.0
+          pkg="$root/opencode-cli-linux-x64-2.7.0.tgz"
+          integrity="$(openssl dgst -sha512 -binary "$pkg" | openssl base64 -A)"
+          [[ "$integrity" == 'BHQKQLSCXRDZwDoc1A1UpOoV/G1bvv8K0RZC9pOqJHyQ6P+O2qnbSdr7UyVRCDfpTS8MO8+KgfdbZYcgvjscZA==' ]]
+          tar -xOzf "$pkg" package/bin/opencode > "$root/bin/opencode"
+          chmod 700 "$root/bin/opencode"
+          "$root/bin/opencode" --version | grep -Fx 'opencode v2.7.0'
+      - name: Independent read-only model reviews
+        env:
+          OPENROUTER_FUSION_API_KEY: ${{ secrets.OPENROUTER_FUSION_API_KEY }}
+        run: python experiments/fusion_review/review.py --binary "$RUNNER_TEMP/fusion-cli/bin/opencode" --prompt "$RUNNER_TEMP/fusion-prompt.txt" --out "$RUNNER_TEMP/fusion-results"
+      - name: Preserve review receipts (including partial failures)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fusion-review-${{ github.run_id }}
+          path: ${{ runner.temp }}/fusion-results/
+          if-no-files-found: ignore
+          retention-days: 7
