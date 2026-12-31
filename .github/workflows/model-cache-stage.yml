@@ -25,6 +25,10 @@ on:
         required: false
 permissions:
   contents: read
+# One queue with every rental, held from staging to the end of its cleanup.
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && 'madrona-grenoble-rental' || format('model-cache-pr-{0}', github.run_id) }}
+  cancel-in-progress: false
 jobs:
   free-transport-tests:
     if: github.event_name == 'pull_request'
@@ -41,9 +45,8 @@ jobs:
   stage:
     if: github.event_name == 'workflow_dispatch' && inputs.action == 'stage' && inputs.confirmation == 'stage Qwen4 cache 7d max $0.08 no GPU' && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
     environment: lium-lumine2
-    concurrency:
-      group: madrona-grenoble-rental
-      cancel-in-progress: false
+    outputs:
+      receipt: ${{ steps.receipt.outputs.receipt }}
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     env:
@@ -57,14 +60,15 @@ jobs:
       - name: Create one volume and stream verified public weights (CPU only)
         env:
           LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+          LIUM_CACHE_ACCOUNT_READ_KEY: ${{ secrets.LIUM_CACHE_ACCOUNT_READ_KEY }}
         run: python3 experiments/model_cache/stage_lium.py stage
         timeout-minutes: 48
-      - name: Remove exact incomplete pilot volume even after failure
+      - name: Hand the receipt to the cleanup job, no keys
+        id: receipt
         if: always()
-        env:
-          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
-        run: python3 experiments/model_cache/stage_lium.py cleanup-failed
-        timeout-minutes: 3
+        run: |
+          cd experiments/model_cache
+          if [ -f cache-receipt.json ]; then echo "receipt=$(jq -c '{name,description,source_run,requested_at,state,volume_id,created_at}' cache-receipt.json)" >> "$GITHUB_OUTPUT"; fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -72,12 +76,39 @@ jobs:
           path: experiments/model_cache/cache-receipt.json
           if-no-files-found: ignore
           retention-days: 10
+  cleanup:
+    name: Remove the incomplete volume of a failed staging run
+    needs: stage
+    if: always() && needs.stage.result != 'success' && needs.stage.result != 'skipped' && github.event_name == 'workflow_dispatch' && inputs.action == 'stage' && inputs.confirmation == 'stage Qwen4 cache 7d max $0.08 no GPU' && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    environment: lium-cache-management
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      CONFIRM: ${{ inputs.confirmation }}
+      CACHE_RECEIPT: ${{ needs.stage.outputs.receipt }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: if [ -n "$CACHE_RECEIPT" ]; then printf '%s' "$CACHE_RECEIPT" > experiments/model_cache/cache-receipt.json; fi
+      - name: One DELETE of the exact detached volume
+        env:
+          LIUM_CACHE_ACCOUNT_READ_KEY: ${{ secrets.LIUM_CACHE_ACCOUNT_READ_KEY }}
+          LIUM_CACHE_MANAGE_KEY: ${{ secrets.LIUM_CACHE_MANAGE_KEY }}
+        run: python3 experiments/model_cache/stage_lium.py cleanup-failed
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: model-cache-cleanup
+          path: experiments/model_cache/cache-cleanup.json
+          if-no-files-found: ignore
+          retention-days: 10
   purge:
     if: github.event_name == 'workflow_dispatch' && inputs.action == 'purge' && inputs.confirmation == format('delete Qwen4 cache {0} source run {1}', inputs.volume_id, inputs.source_run) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
-    environment: lium-lumine2
-    concurrency:
-      group: madrona-grenoble-rental
-      cancel-in-progress: false
+    environment: lium-cache-management
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
@@ -90,14 +121,22 @@ jobs:
           persist-credentials: false
       - name: Validate before obtaining key
         run: cd experiments/model_cache && python3 -m unittest -v test_cache test_stage_lium
+      - name: Receipt of the successful staging run, no provider key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$SOURCE_RUN" =~ ^[0-9]{1,20}$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" --jq '[.path,.event,.head_branch,.head_repository.full_name,.status,.conclusion]|join(" ")')" = ".github/workflows/model-cache-stage.yml workflow_dispatch main $GITHUB_REPOSITORY completed success"
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name model-cache-receipt --dir experiments/model_cache
       - name: Delete only expired exact unattached volume
         env:
-          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+          LIUM_CACHE_ACCOUNT_READ_KEY: ${{ secrets.LIUM_CACHE_ACCOUNT_READ_KEY }}
+          LIUM_CACHE_MANAGE_KEY: ${{ secrets.LIUM_CACHE_MANAGE_KEY }}
         run: python3 experiments/model_cache/stage_lium.py purge --volume-id "$VOLUME_ID" --source-run "$SOURCE_RUN"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: model-cache-purge-receipt
-          path: experiments/model_cache/cache-receipt.json
+          path: experiments/model_cache/cache-cleanup.json
           if-no-files-found: ignore
           retention-days: 7
