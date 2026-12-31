@@ -1,5 +1,8 @@
-"""Public regression for actual GPU Lab collector; all commands mocked."""
+"""Regression for the GPU Lab collector, including a real temporary dpkg database."""
 import subprocess
+import shutil
+import tempfile
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 import preflight as p
@@ -12,7 +15,8 @@ def simulated(missing=(),fault=None):
             return subprocess.CompletedProcess(argv,1,b"",b"mock unavailable")
         req=[x for x in argv[1:] if x in PACKAGES]
         if not req: raise AssertionError("query must specify package names")
-        rows=[f"{n}={PACKAGES[n]}\n" for n in req if n not in missing]
+        assert "${db:Status-Status}" in argv[2]
+        rows=[f"{n}\t{PACKAGES[n]}\tinstalled\n" for n in req if n not in missing]
         rc=int(any(n in missing for n in req))
         stdout="".join(rows).encode()
         if fault: rc,stdout=fault(req,rc,stdout)
@@ -88,3 +92,57 @@ class DpkgHidden(unittest.TestCase):
         result=check("actual",ev)
         self.assertFalse(result["checks_match"])
         self.assertFalse(result["live_execution_authorized"])
+
+    def test_removed_and_half_configured_packages(self):
+        def fault(req,rc,data):
+            if req==[NAMES[0]]:
+                data=data.replace(b"installed",b"config-files")
+            if req==[NAMES[1]]:
+                data=data.replace(b"installed",b"half-configured")
+            return rc,data
+        r=collect(fault=fault)
+        self.assertEqual(r["dpkg_missing_packages"],sorted(NAMES[:2]))
+        self.assertEqual(r["dpkg_package_errors"],{n:"not_installed" for n in NAMES[:2]})
+
+    def test_timeout_stops_queries_and_preserves_prior_evidence(self):
+        calls=[]
+        def run(argv,**kwargs):
+            if argv[0]=="dpkg-query":
+                calls.append((argv[-1],kwargs["timeout"]))
+                if argv[-1]==NAMES[1]:
+                    raise subprocess.TimeoutExpired(argv,kwargs["timeout"])
+            return simulated()(argv,**kwargs)
+        with patch.object(p.subprocess,"run",side_effect=run), patch.object(p.time,"monotonic",side_effect=iter([100,100,107,119,119,119,119,119,119])):
+            raw=p.collect(MATRIX,PROFILE,"/tmp")
+        self.assertEqual(calls,[(NAMES[0],20),(NAMES[1],13)])
+        self.assertEqual(raw["runtime"]["packages"],{NAMES[0]:PACKAGES[NAMES[0]]})
+        self.assertEqual(raw["dpkg_package_errors"][NAMES[1]],"command_timeout")
+        self.assertTrue(all(raw["dpkg_package_errors"][n]=="deadline_exhausted" for n in NAMES[2:]))
+
+    def test_deadline_exhausted_without_timeout(self):
+        ticks=iter([100,100,121,121,121,121,121,121,121])
+        with patch.object(p.time,"monotonic",side_effect=ticks), patch.object(p.subprocess,"run",side_effect=simulated()) as run:
+            raw=p.collect(MATRIX,PROFILE,"/tmp")
+        self.assertEqual(len([c for c in run.call_args_list if c.args[0][0]=="dpkg-query"]),1)
+        self.assertEqual(raw["runtime"]["packages"],{NAMES[0]:PACKAGES[NAMES[0]]})
+        self.assertEqual(raw["dpkg_missing_packages"],sorted(NAMES[1:]))
+
+    @unittest.skipUnless(shutil.which("dpkg-query"),"dpkg-query unavailable")
+    def test_real_dpkg_status_database(self):
+        # No package installation, root, or host state mutation.
+        real_run=subprocess.run
+        with tempfile.TemporaryDirectory() as d:
+            rows=[]
+            for n in NAMES:
+                state="deinstall ok config-files" if n==NAMES[0] else "install ok installed"
+                rows.append(f"Package: {n}\nStatus: {state}\nArchitecture: amd64\nVersion: {PACKAGES[n]}\nMaintainer: Test <test@example.invalid>\nDescription: fixture\n")
+            Path(d,"status").write_text("\n".join(rows))
+            def run(argv,**kwargs):
+                if argv[0]=="dpkg-query":
+                    return real_run([argv[0],f"--admindir={d}",*argv[1:]],**kwargs)
+                return simulated()(argv,**kwargs)
+            with patch.object(p.subprocess,"run",side_effect=run):
+                raw=p.collect(MATRIX,PROFILE,"/tmp")
+        self.assertEqual(raw["dpkg_missing_packages"],[NAMES[0]])
+        self.assertEqual(raw["dpkg_package_errors"],{NAMES[0]:"not_installed"})
+        self.assertEqual(raw["runtime"]["packages"],{n:PACKAGES[n] for n in NAMES[1:]})
