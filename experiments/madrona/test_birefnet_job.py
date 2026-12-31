@@ -23,6 +23,19 @@ class BiRefNetSelection(unittest.TestCase):
     def test_reject_incomplete_allocation(self):
         for changed in ({"gpu_memory_gb":8},{"gpu_model":"RTX 4090"},{"gpu_count":2},{"gpu_count":None},{"ram_gb":19},{"disk_free_gb":24},{"price_per_gpu_hour":.31},{"tier":"spot"},{"cuda_driver":"12.6"},{"network_download_mbps":199}):
             self.assertTrue(list(job.rejections(self.node|changed)),changed)
+    def test_billable_large_image_gate(self):
+        offer=self.node|{"gpu_driver":"615.71.09"}
+        default=[{"docker_image":"daturaai/pytorch","docker_image_tag":job.TAG,"pre_pull":False}]
+        with patch.object(job,"api",return_value=default):
+            receipt={};job.verify_birefnet_image(offer,"fake",receipt)
+            self.assertEqual(receipt["image_preflight"]["billable_image_pull_bytes"],0)
+        nondefault=[{"docker_image":"daturaai/pytorch","docker_image_tag":"cuda13","pre_pull":False}]
+        good={"is_cached_template":True,"docker_image_size":6491891139,"estimated_seconds":20,"is_slow_machine":False}
+        with patch.object(job,"api",side_effect=[nondefault,good]):
+            receipt={};job.verify_birefnet_image(offer,"fake",receipt);self.assertEqual(receipt["image_preflight"]["mode"],"provider_reports_cached_template")
+        for change in ({"is_cached_template":False},{"estimated_seconds":None},{"docker_image_size":None},{"is_slow_machine":True},{"estimated_seconds":121}):
+            with patch.object(job,"api",side_effect=[nondefault,good|change]),self.assertRaisesRegex(RuntimeError,"not verified cached"):
+                job.verify_birefnet_image(offer,"fake",{})
     def test_native_alternative_is_not_allocation_proof(self):
         a,b=("00000000-0000-4000-8000-000000000001","00000000-0000-4000-8000-000000000002")
         feed={"count":2,"nodes":[self.node|{"id":a},self.node|{"id":b,"tier":"spot"}]}
