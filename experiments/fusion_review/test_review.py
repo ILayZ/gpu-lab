@@ -130,6 +130,41 @@ class GuardTests(unittest.TestCase):
             self.assertEqual(err.exception.code,403)
         finally:
             server.shutdown();server.server_close()
+    def test_length_partial_answer_and_no_reasoning_capture(self):
+        parts,stats=[],{}
+        for line in MockUpstream("length").lines(request_body()):
+            parse_sse(line,stats,parts)
+            if line.strip()==b"data: [DONE]":stats["done"]=True
+        self.assertEqual(parts,["MOCK_REVIEW_OK"])
+        self.assertEqual(stats["finish_reason"],"length")
+        self.assertFalse(complete(stats))
+        parse_sse(b'data: {"choices":[{"delta":{"reasoning":"not answer"}}]}',stats,parts)
+        self.assertEqual(parts,["MOCK_REVIEW_OK"])
+    def test_http_status_safe(self):
+        class HttpError:
+            def __init__(self,status):self.status=status
+            def lines(self,payload,stats):
+                raise urllib.error.HTTPError("https://example.invalid",self.status,"sensitive message",{},None)
+        for status in (402,404):
+            guard=Guard(MODEL,PROMPT,HttpError(status))
+            server=http.server.ThreadingHTTPServer(("127.0.0.1",0),guard.handler())
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            try:
+                url=f"http://127.0.0.1:{server.server_port}/api/v1/chat/completions"
+                req=urllib.request.Request(url,data=json.dumps(request_body()).encode(),headers={"Content-Type":"application/json","Authorization":"Bearer "+guard.placeholder})
+                with self.assertRaises(urllib.error.HTTPError):
+                    urllib.request.urlopen(req,timeout=3)
+                # The handler records these before returning the safe error.
+                self.assertEqual(guard.stats["stage"],"upstream_connect")
+                self.assertEqual(guard.stats["http_status"],status)
+                self.assertTrue(guard.stats["upstream_failed"])
+                self.assertNotIn("sensitive message",str(guard.stats))
+            finally:
+                server.shutdown();server.server_close()
+    def test_reasoning_only_documented_models(self):
+        self.assertEqual(payload_for(MODELS["deepseek"],PROMPT)["reasoning"],{"effort":"medium"})
+        self.assertEqual(payload_for(MODELS["qwen"],PROMPT)["reasoning"],{"effort":"low"})
+        self.assertNotIn("reasoning",payload_for(MODELS["glm"],PROMPT))
     def test_cli_tool_or_partial_output_refused(self):
         valid=[{"type":"text","part":{"text":"MOCK_REVIEW_OK"}},{"type":"step_finish","part":{"reason":"stop"}}]
         self.assertEqual(extract(valid,True),"MOCK_REVIEW_OK")
