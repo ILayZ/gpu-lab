@@ -59,19 +59,31 @@ def verify_tariff():
     return rate
 
 def api(key,path,method="GET",body=None):
-    require(path.startswith("/volumes") and "://" not in path,"unexpected API scope")
-    # Explicit volume-only allowlist; no pod rent, payment or keys.
+    require("://" not in path,"unexpected API scope")
+    # Volume control plane plus read-only account-wide attachment verification.
+    # No pod rent, pod delete, payment or keys.
     path_only=path.split("?",1)[0]
-    require(bool(re.fullmatch(r"/volumes(?:/[0-9a-f-]{36}(?:/(?:files|uploads|current-stats))?)?",path_only)),"unexpected API endpoint")
-    require(method=="GET" or method=="POST" and (path_only=="/volumes" or path_only.endswith("/uploads")) or method=="DELETE" and bool(re.fullmatch(r"/volumes/[0-9a-f-]{36}",path_only)), "unexpected volume method")
+    if path_only=="/pods":
+        require(path=="/pods" and method=="GET" and body is None,"pod listing only")
+    else:
+        require(bool(re.fullmatch(r"/volumes(?:/[0-9a-f-]{36}(?:/(?:files|uploads|current-stats))?)?",path_only)),"unexpected API endpoint")
+        require(method=="GET" or method=="POST" and (path_only=="/volumes" or path_only.endswith("/uploads")) or method=="DELETE" and bool(re.fullmatch(r"/volumes/[0-9a-f-]{36}",path_only)), "unexpected volume method")
+    if method=="GET":
+        deadline=time.monotonic()+50
+        return retry_transient(lambda:api_once(key,path,method,body),lambda:require(time.monotonic()<deadline,"read deadline"))
+    return api_once(key,path,method,body)
+
+def api_once(key,path,method,body):
     req=urllib.request.Request(BASE+path,method=method,headers={"X-API-Key":key,"Content-Type":"application/json"},data=json.dumps(body).encode() if body is not None else None)
     try:
-        with API_OPENER.open(req,timeout=30) as resp:
+        with API_OPENER.open(req,timeout=15 if method=="GET" else 30) as resp:
             raw=resp.read(2*1024*1024+1)
             require(len(raw)<=2*1024*1024,"API response oversized")
             return json.loads(raw) if raw else None
     except urllib.error.HTTPError as e:raise HTTPFailure(e.code,"volume API") from None
-    except (urllib.error.URLError,TimeoutError):raise RuntimeError("volume API transport error") from None
+    except (urllib.error.URLError,TimeoutError,ConnectionError,http.client.IncompleteRead):
+        if method=="GET":raise TransientTransport("volume API read transport error") from None
+        raise RuntimeError("volume API mutation outcome unconfirmed") from None
 
 def signed_request(url,data,method):
     require(https_url(url),"unsafe presign")
@@ -161,8 +173,19 @@ def presign_guard(plan,deadline):
 def bounded_put(plan,deadline,url,data):
     return retry_transient(lambda:put(url,data),lambda:presign_guard(plan,deadline))
 
-def require_detached(row):
+def require_detached(key,row):
     require("pod" in row and row["pod"] is None,"volume attachment not verified absent")
+    # Provider supports simultaneous mounts; the singular volume.pod field
+    # is insufficient on its own. Account-visible complete pod list required.
+    vid=canonical_uuid(row["id"])
+    pods=api(key,"/pods")
+    require(isinstance(pods,list),"account-wide pod attachment listing missing")
+    for pod in pods:
+        require(isinstance(pod,dict) and isinstance(pod.get("id"),str) and "volume" in pod,"incomplete pod attachment evidence")
+        vol=pod["volume"]
+        require(vol is None or isinstance(vol,dict) and isinstance(vol.get("id"),str),"invalid pod volume")
+        if vol is not None:require(canonical_uuid(vol["id"])!=vid,"volume attached to another pod")
+
 def check_file(key,vid,path,size,absent=False):
     prefix=path.rsplit("/",1)[0]+"/"
     for attempt in range(1 if absent else 3):
@@ -175,8 +198,8 @@ def check_file(key,vid,path,size,absent=False):
 def delete_owned(key,rec,expired=False):
     row=poll_owned(key,rec)
     if row is None:return "unconfirmed"
-    require_detached(row)
     if expired:require(now()>=parse_time(row["created_at"])+dt.timedelta(days=7),"not expired")
+    require_detached(key,row)
     vid=canonical_uuid(row["id"]);api(key,f"/volumes/{vid}","DELETE")
     consecutive=0
     for _ in range(6):
@@ -202,7 +225,7 @@ def stage(key,run):
         result=api(key,"/volumes","POST",{"name":VOLUME_NAME,"description":rec["description"]})
         require(isinstance(result,dict) and result.get("name")==VOLUME_NAME and result.get("description")==rec["description"],"invalid create receipt")
         rec["volume_id"]=canonical_uuid(result["id"]);write_receipt(rec);row=poll_owned(key,rec);require(row is not None,"created volume not listed")
-        require_detached(row);require(verify_tariff()==rate,"tariff changed before upload");rec["created_at"]=row["created_at"];rec["expires_at"]=(parse_time(row["created_at"])+dt.timedelta(days=7)).isoformat();rec["state"]="uploading";rec["objects"]=[];write_receipt(rec)
+        require_detached(key,row);require(verify_tariff()==rate,"tariff changed before upload");rec["created_at"]=row["created_at"];rec["expires_at"]=(parse_time(row["created_at"])+dt.timedelta(days=7)).isoformat();rec["state"]="uploading";rec["objects"]=[];write_receipt(rec)
         deadline=time.monotonic()+45*60;vid=rec["volume_id"]
         for o in rows:
             require(time.monotonic()<deadline,"upload deadline");check_file(key,vid,o.path,o.size,absent=True)

@@ -67,9 +67,16 @@ new volumes vs legacy AWS. Create only fresh named volume, never reuse old
 volume; verify current account eligibility and published terms before dispatch;
 never top up automatically. Streaming part memory
 bounded to 512MiB (+ bounded copies) and 45-minute preparation deadline.
-No retry of creation, no second pilot; on failed/ambiguous upload the always
+Control-plane GET listings (including exact file verification) retry transient
+transport/429/5xx at most three times; POST and DELETE never retry. No retry
+of creation, no second pilot; on failed/ambiguous upload the always
 cleanup reconciles exact unique name+description+UUID+creation time, deletes
 only unattached owned volume, and confirms absence twice after deletion.
+Provider allows simultaneous mounts, so do not trust singular volume.pod
+null alone: check the complete account-visible GET /pods list for exact
+volume ID, fail closed on unknown records. All staging, consumer rentals and
+purge must use the same serialized group; do not attach manually during
+cleanup.
 Poll delayed create listing six times; absence after ambiguous create is
 UNCONFIRMED and fails cleanup, not a proof of no volume. Artifact is a redacted
 volume UUID/name/source run/deadline receipt, no signed URLs/keys. If failed
