@@ -1,0 +1,173 @@
+{
+  "schema_version": 1,
+  "profiles": {
+    "madrona-escape-room-cuda-sm89-v1": {
+      "state": "historical_reference",
+      "purpose": "Single RTX 4090 escape-room benchmark, not FNAF or a gameplay model.",
+      "release": {
+        "code_sha": "5135c8dc497b58f7b99087bba35f7f4ea9aa6134",
+        "image": "daturaai/pytorch@sha256:a9df49132bd7bc9b39a4df4a77c3f33f02deac626927f3ffd7a92de186523e3a",
+        "provider_template_tag": "daturaai/pytorch:2.11.0-py3.12-cuda12.8-devel-ubuntu24.04-dind-lium1",
+        "image_digest": "sha256:a9df49132bd7bc9b39a4df4a77c3f33f02deac626927f3ffd7a92de186523e3a",
+        "source_pins": {
+          "application": "21f674951c68888045c824b5b981e158975f9e90",
+          "engine": "b46e6ab782cfd06956c35cb2ae42351a3fb5f38c"
+        },
+        "source_git_blobs": {
+          "experiments/madrona/run.sh": "b0c92e4231d554bf06ef790943644faa55e746e5",
+          "experiments/madrona/nvrtc_probe.py": "8cb034d199c80cd9e8f06ac8968a836b1c1bfa84",
+          "experiments/madrona/bench.py": "63b1be92da936a20cb158373e31d89b952d2bd15"
+        },
+        "runtime": {
+          "python_major_minor": "3.12",
+          "torch": "2.11.0+cu128",
+          "torch_cuda": "12.8",
+          "cuda_toolkit": "12.8",
+          "nvcc": "12.8.93",
+          "nvrtc_api": "12.8",
+          "nvjitlink_api": "12.8",
+          "packages": {
+            "cuda-nvcc-12-8": "12.8.93-1",
+            "libnvjitlink-12-8": "12.8.93-1",
+            "libnvjitlink-dev-12-8": "12.8.93-1",
+            "cuda-nvrtc-12-8": "12.8.93-1",
+            "cuda-nvrtc-dev-12-8": "12.8.93-1",
+            "cuda-driver-dev-12-8": "12.8.90-1",
+            "cuda-cudart-dev-12-8": "12.8.90-1",
+            "cuda-cccl-12-8": "12.8.90-1"
+          },
+          "python_pins": {
+            "cmake": "3.31.6",
+            "tomli": "2.2.1",
+            "pyproject-metadata": "0.9.1",
+            "packaging": "24.2",
+            "scikit-build-core": "0.11.6"
+          },
+          "kernel_arch": "sm_89",
+          "fast_flags": [
+            "-G"
+          ],
+          "lto_flags": [
+            "-dopt=on",
+            "--extra-device-vectorization",
+            "-lineinfo",
+            "-dlto"
+          ],
+          "expected_nvrtc_tus": 21,
+          "blocked_toolkit_prefixes": [
+            "12.6"
+          ],
+          "toolkit_root": "/usr/local/cuda-12.8"
+        },
+        "data_model": {
+          "kind": "original synthetic procedurally generated worlds",
+          "external_model_required": false,
+          "license": "MIT upstream example; verify pinned submodules before new use",
+          "download_plan": "Pinned source and packages; no pretrained model."
+        },
+        "dependency_lock_status": "partial_historical",
+        "dependency_lock_sha256": null
+      },
+      "hardware": {
+        "provider": "lium",
+        "vendor": "NVIDIA",
+        "model": "RTX 4090",
+        "count": 1,
+        "gpu_memory_mib_min": 24000,
+        "gpu_free_mib_min": 10240,
+        "host_ram_total_mib_min": 24000,
+        "host_ram_available_mib_min": 20000,
+        "free_disk_bytes_min": 80000000000,
+        "vcpus_min": 4,
+        "network_mbps_min": 100,
+        "architecture": "x86_64",
+        "os_id": "ubuntu",
+        "os_version": "24.04",
+        "sm": "sm_89",
+        "interconnect": "not_required",
+        "driver_min": "570.124.06",
+        "driver_cuda_max_min": "12.8",
+        "container_kind": "linux_container",
+        "required_capabilities": [
+          "cuda",
+          "nvml"
+        ],
+        "required_devices": [
+          "/dev/nvidiactl",
+          "/dev/nvidia-uvm"
+        ],
+        "allowed_tiers": [
+          "secure",
+          "spot"
+        ],
+        "whole_pod_rate_usd_max": "0.30",
+        "total_usd_max": "0.30",
+        "ttl_seconds_max": 3600
+      },
+      "historical_evidence": {
+        "recorded_at": "2026-12-30T17:34:27Z",
+        "independent_review": "https://github.com/ILayZ/lumine2-fnaf/pull/21#issuecomment-8228663482",
+        "reviewed_head": "c633f41b9b3d232acde0d5c4a940067e2ef7b522",
+        "build_ci": "https://github.com/ILayZ/lumine2-fnaf/actions/runs/52799948082",
+        "gpu_ci": "https://github.com/ILayZ/lumine2-fnaf/actions/runs/52802390603",
+        "gpu_artifact": "https://github.com/ILayZ/lumine2-fnaf/actions/runs/52802390603/artifacts/18263750225",
+        "gpu_artifact_sha256": "e62405f2b9e72d62e6201adc7ac2d9a9f9ab58c42121cb3f478506806f9ef349",
+        "gpu_driver": "620.70.06",
+        "actual_image_digest": null,
+        "peak_vram_mib": 8103,
+        "failed_cuda": "12.6.85 NVRTC / 12.6.77 CCCL/runtime",
+        "failure_reference": "https://github.com/NVIDIA/cccl/issues/2440",
+        "driver_floor_reference": "https://docs.nvidia.com/cuda/archive/12.8.1/cuda-toolkit-release-notes/index.html"
+      },
+      "unresolved": [
+        "exact actually deployed OCI digest was not exposed by provider during historical GPU run",
+        "full dependency lock/hash and reproducible image build not yet verified",
+        "new preflight runtime collection/adaptor and independent review needed",
+        "proposed free-memory guardrails were not measured as start-time historical prerequisites"
+      ],
+      "validator": "madrona_v1"
+    },
+    "aloma-rtx4090-v1": {
+      "state": "unknown",
+      "purpose": "Historical GPU result only; full dependency/model manifest not yet admitted.",
+      "historical_evidence": {
+        "gpu_ci": "https://github.com/ILayZ/lumine2-fnaf/actions/runs/52816103580",
+        "gpu_driver": "595.99.02",
+        "runtime": "Torch 2.11+cu128",
+        "actual_image_digest": null
+      },
+      "unresolved": [
+        "re-read exact model and runtime pins #24/#25",
+        "verified deployed OCI digest and complete lock"
+      ]
+    },
+    "qwen4-llamacpp-v1": {
+      "state": "unknown",
+      "purpose": "Queue #26; exact revision and runtime from separate branch pending; no hardware proof.",
+      "unresolved": [
+        "independent exact PR and pinned image/model/runtime",
+        "runtime device/VRAM/RAM/download proof"
+      ]
+    },
+    "graphics-smoke-v1": {
+      "state": "unknown",
+      "purpose": "CPU/llvmpipe results explicitly not NVIDIA hardware proof; #28.",
+      "historical_evidence": {
+        "free_ci": "https://github.com/ILayZ/lumine2-fnaf/actions/runs/52823946675",
+        "hardware_verified": false
+      },
+      "unresolved": [
+        "exact reviewed runtime and image",
+        "provider-proven Vulkan/GLX/display capability and actual own-window functional proof"
+      ]
+    },
+    "lumine2-interactive-v1": {
+      "state": "unknown",
+      "purpose": "Separate interactive latency requirements and existing requested driver >=580/CUDA13.",
+      "unresolved": [
+        "confirm exact SASH image/runtime/model pins",
+        "geographic RTT, actual health check and separate authorization"
+      ]
+    }
+  }
+}
