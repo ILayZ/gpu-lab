@@ -1,4 +1,4 @@
-import datetime as dt, hashlib, io, json, os, tempfile, unittest, time
+import datetime as dt, hashlib, io, json, os, tempfile, unittest, time, urllib.error
 from cache import Object,manifest
 from pathlib import Path
 from unittest.mock import patch
@@ -26,9 +26,9 @@ class StageTests(unittest.TestCase):
         api.assert_not_called()
     def test_expired_exact_delete(self):
         created=(s.now()-dt.timedelta(days=7,seconds=1)).isoformat();row=record(created=created)
-        with patch.object(s,"listing",side_effect=[[row],[row],[],[]]),patch.object(s,"api") as api,patch.object(s.time,"sleep"):
+        with patch.object(s,"listing",side_effect=[[row],[row],[],[]]),patch.object(s,"api",return_value=[]) as api,patch.object(s.time,"sleep"):
             r=s.purge("fake",VID,"123");self.assertEqual(r["cleanup"],"verified_absent")
-        api.assert_called_once_with("fake",f"/volumes/{VID}","DELETE")
+        self.assertEqual([c.args for c in api.call_args_list],[("fake","/pods"),("fake",f"/volumes/{VID}","DELETE")])
     def test_attached_volume_not_deleted(self):
         row=record(created=(s.now()-dt.timedelta(days=8)).isoformat())|{"pod":{"id":"something"}}
         with patch.object(s,"listing",return_value=[row]),patch.object(s,"api") as api,self.assertRaises(ValueError):s.purge("fake",VID,"123")
@@ -49,6 +49,7 @@ class StageTests(unittest.TestCase):
         def fake_api(key,path,method="GET",body=None):
             api_calls.append((method,path))
             if path=="/volumes" and method=="POST":return row
+            if path=="/pods" and method=="GET":return []
             if path.endswith("/uploads"):
                 return {"path":body["path"],"part_size_bytes":body["size_bytes"],"part_urls":["https://storage.example/item"],"complete_url":None,"expires_at":(s.now()+dt.timedelta(hours=1)).isoformat()}
             raise AssertionError("unexpected provider request")
@@ -114,4 +115,23 @@ class StageTests(unittest.TestCase):
                 if rate==.000014:self.assertEqual(s.verify_tariff(),rate)
                 else:
                     with self.assertRaises(ValueError):s.verify_tariff()
+    def test_api_get_retries_but_mutation_never_retries(self):
+        for path in ("/volumes",f"/volumes/{VID}/files?prefix=x/","/pods"):
+            with patch.object(s,"api_once",side_effect=[s.HTTPFailure(502,"GET"),s.TransientTransport("reset"),[]]) as once,patch.object(s.time,"sleep"):
+                self.assertEqual(s.api("fake",path),[]);self.assertEqual(once.call_count,3)
+        for path,method in [("/volumes","POST"),(f"/volumes/{VID}","DELETE"),(f"/volumes/{VID}/uploads","POST")]:
+            with patch.object(s,"api_once",side_effect=s.HTTPFailure(502,"mutation")) as once,patch.object(s.time,"sleep"),self.assertRaises(s.HTTPFailure):
+                s.api("fake",path,method)
+            self.assertEqual(once.call_count,1)
+        with patch.object(s.API_OPENER,"open",side_effect=urllib.error.URLError("reset")) as op,patch.object(s.time,"sleep"),self.assertRaises(s.TransientTransport):
+            s.api("fake","/volumes")
+        self.assertEqual(op.call_count,3)
+    def test_multi_attachment_cross_check(self):
+        row=record(created=(s.now()-dt.timedelta(days=8)).isoformat())
+        for pods in ([{"id":"other","volume":{"id":VID}}],[{"id":"unknown"}],None):
+            with patch.object(s,"listing",return_value=[row]),patch.object(s,"api",return_value=pods) as api,self.assertRaises(ValueError):
+                s.purge("fake",VID,"123")
+            api.assert_called_once_with("fake","/pods")
+        with patch.object(s,"api_once") as once,self.assertRaises(ValueError):s.api("fake","/pods","DELETE")
+        once.assert_not_called()
 if __name__=="__main__":unittest.main()

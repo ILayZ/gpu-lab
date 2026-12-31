@@ -42,7 +42,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.action == 'stage' && inputs.confirmation == 'stage Qwen4 cache 7d max $0.08 no GPU' && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
     environment: lium-lumine2
     concurrency:
-      group: gpulab-model-cache-pilot
+      group: madrona-grenoble-rental
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 55
@@ -76,7 +76,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.action == 'purge' && inputs.confirmation == format('delete Qwen4 cache {0} source run {1}', inputs.volume_id, inputs.source_run) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
     environment: lium-lumine2
     concurrency:
-      group: gpulab-model-cache-pilot
+      group: madrona-grenoble-rental
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 5
