@@ -35,6 +35,7 @@ MIN_DOWN = 100
 TARGET_MINUTES = 60
 TARGET_TIER = None
 BIREFNET_GPU = None
+BIREFNET_COLD_BYTES = 1565535100
 BIREFNET_RESULTS = {"install.log", "gpu.csv", "resources.json", "v2-lite.json", "v1.json", "isnet.json"}
 # Explicit SKU allowlist: Ampere, Ada, Blackwell with >=12 GiB catalogue VRAM.
 BIREFNET_MODELS = {"RTX 3060", "RTX 3080", "RTX 3080 Ti", "RTX 3090", "RTX 3090 Ti", "RTX 4060 Ti", "RTX 4070", "RTX 4070 SUPER", "RTX 4070 Ti", "RTX 4070 Ti SUPER", "RTX 4080", "RTX 4080 SUPER", "RTX 4090", "RTX A2000", "RTX A4000", "RTX A4500", "RTX A5000", "RTX A6000", "L4", "A10", "A10G", "A40", "A100"}
@@ -334,6 +335,12 @@ def rejections(n):
         yield "network"
     if n.get("tier") not in ("secure", "spot") or TARGET_TIER not in (None, n["tier"]):
         yield "tier"
+    if WORKLOAD == "birefnet":
+        rate=n.get("network_download_mbps")
+        # Stop on unknown rate, >2 GB or >2 min at 60% advertised throughput;
+        # 20% of 15m is 180s, so the 120s limit dominates.
+        if BIREFNET_COLD_BYTES>2_000_000_000 or not at_least(rate,1) or BIREFNET_COLD_BYTES*8/(rate*1_000_000*.60)>min(120,TARGET_MINUTES*60*.20):
+            yield "cold_transfer_budget"
     if not valid_price(n.get("price_per_gpu_hour")):
         yield "price"
 
@@ -1576,9 +1583,16 @@ def configure_birefnet():
     if gpu not in BIREFNET_MODELS or tier not in ("secure", "spot"):
         raise SystemExit("explicit BiRefNet GPU SKU and tier required")
     WORKLOAD, POD_PREFIX, BIREFNET_GPU = "birefnet", "birefnet-bench-", gpu
-    PACKAGE_FILES, RUN_MODE = ("run.sh","preflight-cuda.sh","requirements-cpu.txt","fetch.py","synthetic_bench.py","test_bench.py","validate.py","resources.py"), "cuda"
+    PACKAGE_FILES, RUN_MODE = ("run.sh","preflight-cuda.sh","requirements-cpu.txt","fetch.py","synthetic_bench.py","test_bench.py","validate.py","resources.py","fetch_wheels.py","wheels.json"), "cuda"
     HERE = HERE.parent / "birefnet"
     RESULTS, REMOTE = HERE / "results", "/tmp/birefnet-bench"
+    # Verify both static exact manifests before any provider API or key.
+    spec=importlib.util.spec_from_file_location("birefnet_fetch",HERE/"fetch.py")
+    src=importlib.util.module_from_spec(spec);spec.loader.exec_module(src)
+    spec=importlib.util.spec_from_file_location("birefnet_wheels",HERE/"fetch_wheels.py")
+    wheels=importlib.util.module_from_spec(spec);spec.loader.exec_module(wheels)
+    if sum(x[2] for x in src.ITEMS)+sum(x["bytes"] for x in wheels.preflight())!=BIREFNET_COLD_BYTES:
+        raise SystemExit("unknown or changed cold transfer plan")
     MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN = .30, 20, 16, 25, 200
     TARGET_MINUTES, TARGET_TIER, MAX_RENT_ATTEMPTS = 15, tier, 1
     CONFIRM = f"rent BiRefNet {gpu} {tier} 15m target 1h max $0.30"
