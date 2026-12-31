@@ -91,18 +91,19 @@ class QwenSelection(unittest.TestCase):
 
     def test_provider_quote_is_explained_without_identifiers(self):
         a,b,c,d=(f'00000000-0000-4000-8000-{i:012d}' for i in range(4))
+        tmp=tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup); path=Path(tmp.name)/'receipt.json'
         feed={'count':3,'nodes':[self.node|{'id':a},self.node|{'id':b,'tier':'spot'},self.node|{'id':c,'gpu_count':2}]}
         def reply(node,*more):
             return {'success':True,'dry_run':True,'pod_id':None,'selected_executor':{'id':node},'price_per_hour':.3,
                     'alternatives_considered':[{'id':x,'price_per_hour':.3} for x in more]}
         with patch.object(job,'api',side_effect=[feed,reply(b,c,d),[]]),patch('builtins.print') as out,self.assertRaisesRegex(RuntimeError,'no provider-confirmed'):
-            receipt={}; job.select_live_offer('pub','123',1,set(),'key',receipt,Path(os.devnull))
+            receipt={}; job.select_live_offer('pub','123',1,set(),'key',receipt,path)
         self.assertEqual(receipt['native_summary'],{'catalogue_matches':1,'provider_offers':3,'usable':0,
             'rejected_by':{'disk_share':1,'not_in_catalogue':1,'ram_share':1,'tier':1},'provider_choice':['tier']})
         text=' '.join(str(x) for call in out.call_args_list for x in call.args)
         self.assertIn('Provider quote summary:',text); self.assertNotIn('00000000-0000',text)
         with patch.object(job,'api',side_effect=[feed,reply(b,a),[]]),patch.object(job,'native_summary',side_effect=KeyError),patch('builtins.print'):
-            self.assertEqual(job.select_live_offer('pub','123',1,set(),'key',{},Path(os.devnull))['id'],a)
+            self.assertEqual(job.select_live_offer('pub','123',1,set(),'key',{},path)['id'],a)
 
     def test_summary_agrees_with_selection(self):
         variants=[{},{'gpu_memory_gb':48},{'available_now':False},{'available_gpu_count':0},{'min_rentable_gpu_count':2},
