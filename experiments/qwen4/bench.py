@@ -123,9 +123,11 @@ def event(name, **fields):
     """Timeline entry: events.jsonl for the controller, stdout for remote.log."""
     row={'event':name,'unix_time':round(time.time(),3),'run_s':round(time.monotonic()-STARTED,3),**fields}
     line=json.dumps(row,allow_nan=False)
-    RESULTS.mkdir(exist_ok=True)
-    with (RESULTS/'events.jsonl').open('a') as f: f.write(line+'\n')
-    print(line,flush=True)
+    print(line,flush=True)  # first: this copy survives a full pod disk
+    try:
+        with (RESULTS/'events.jsonl').open('a') as f: f.write(line+'\n')
+    except OSError as err: print('events.jsonl:',type(err).__name__,flush=True)
+    if name=='stage': ENTERED.append(fields['stage'])
 
 
 def stage(name, **fields):
@@ -191,7 +193,7 @@ def server_tail(limit=3000):
 def recorded():
     """Sample from the first second; always leave a final event with the reason."""
     global STARTED
-    STARTED=time.monotonic()
+    STARTED=time.monotonic(); ENTERED.clear()
     RESULTS.mkdir(exist_ok=True); WORK.mkdir(exist_ok=True)
     stop=threading.Event(); thread=threading.Thread(target=record_samples,args=(stop,),daemon=True)
     def terminated(*_): raise RuntimeError('terminated by the controller time limit')
@@ -204,13 +206,18 @@ def recorded():
     finally:
         signal.signal(signal.SIGTERM,previous)
         stop.set(); WAKE.set(); thread.join(timeout=8)
-        try: event('samples',stages=sample_summary())
+        try:
+            summary=sample_summary()
+            # A slow nvidia-smi can outlive a short stage: report it, do not fail.
+            event('samples',stages=summary,unsampled_stages=[s for s in ENTERED if s not in summary])
         except (OSError,ValueError,KeyError) as err: event('samples_unavailable',error=type(err).__name__)
         event('failed',**failure) if failure else event('finished')
 
 
 STARTED=time.monotonic()
 STAGE='start'
+ENTERED=[]
+STAGES=['hardware','install','probe','download','load','inference']
 WAKE=threading.Event()
 SERVER_PID=None
 
@@ -348,10 +355,9 @@ def validate_directory(dest):
     version=(dest/'versions.txt').read_text();require(PINS['llama_commit'][:7] in version and PINS['model_revision'] in version and sha(HERE/'pins.json') in version,'version receipt mismatch')
     with (dest/'gpu.csv').open() as f:
         rows=list(csv.DictReader(f))
-    require({'download','load','inference'}<={r['stage'] for r in rows},'missing samples of a stage')
-    require(any(r['gpu_memory_mib'] for r in rows if r['stage']=='inference'),'missing GPU samples')
+    require(any(r['gpu_memory_mib'] for r in rows),'missing GPU samples')
     events=[json.loads(x) for x in (dest/'events.jsonl').read_text().splitlines()]
-    require(events and events[-1]['event']=='finished' and sum(e['event']=='answer' for e in events)==len(report['rows']),'incomplete timeline')
+    require([e['stage'] for e in events if e['event']=='stage']==STAGES and events[-1]['event']=='finished' and sum(e['event']=='answer' for e in events)==len(report['rows']),'incomplete timeline')
     return report
 
 

@@ -93,7 +93,7 @@ class Telemetry(unittest.TestCase):
             samples=self.events()[-2]['stages']['download']
             self.assertEqual((samples['gpu_memory_mib'],samples['gpu_util_percent']),(20000,90))
 
-    def test_complete_run_satisfies_the_controller_validator(self):
+    def complete_run(self,metrics):
         gb=1024**3
         hardware={'gpu':'NVIDIA GeForce RTX 4090','vram_mib':24564,'vram_free_mib':24100,'driver':'580.1','ram_bytes':58*gb,'available_bytes':55*gb,'disk_bytes':200*10**9,'cpus':16}
         def answer(task,repeat):
@@ -106,16 +106,38 @@ class Telemetry(unittest.TestCase):
         def fetched(url,path,digest,seconds,size=None): time.sleep(.05); return 1.0
         with patch.multiple(bench,resources=lambda:hardware,install_binary=lambda mode,s:('llama',{},bench.PINS['llama_commit']),probe_transfer=lambda:1e8,
                             fetch=fetched,wait_ready=lambda proc,end:time.sleep(.05),gpu_offload=lambda text:(40,20000.0),complete=answer,
-                            gpu_metrics=lambda:['90','20000','300','60','2700']),\
+                            gpu_metrics=metrics),\
                 patch.object(bench.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'CUDA0: RTX 4090','')),patch.object(bench.subprocess,'Popen',return_value=Server()):
             with bench.recorded(): bench.run(3000)
+
+    def test_slow_sampler_cannot_fail_a_complete_run(self):
+        # One nvidia-smi call outlives several stages; WAKE coalesces them.
+        calls=[]
+        def slow():
+            calls.append(1); time.sleep(.6 if len(calls)==1 else 0); return ['90','20000','300','60','2700']
+        self.complete_run(slow)
+        with (bench.RESULTS/'gpu.csv').open() as f: seen={r['stage'] for r in csv.DictReader(f)}
+        self.assertNotIn('download',seen)
+        self.assertEqual(bench.validate_directory(bench.RESULTS)['passed'],8)
+        self.assertIn('download',self.events()[-2]['unsampled_stages'])
+
+    def test_reason_reaches_stdout_when_the_disk_is_full(self):
+        with patch.object(bench.Path,'open',side_effect=OSError(28,'No space left')),patch('builtins.print') as out:
+            bench.event('failed',message='why')
+        self.assertIn('why',out.call_args_list[0].args[0])
+
+    def test_complete_run_satisfies_the_controller_validator(self):
+        self.complete_run(lambda:['90','20000','300','60','2700'])
         self.assertEqual(bench.validate_directory(bench.RESULTS)['passed'],8)
         events=self.events()
         self.assertEqual([e['stage'] for e in events if e['event']=='stage'],['hardware','install','probe','download','load','inference'])
         self.assertTrue(all(a['run_s']<=b['run_s'] for a,b in zip(events,events[1:])))
         self.assertEqual({e['elapsed_s'] for e in events if e['event']=='answer'},{1})
         with (bench.RESULTS/'gpu.csv').open() as f: self.assertIn('inference',{r['stage'] for r in csv.DictReader(f)})
-        path=bench.RESULTS/'events.jsonl'; path.write_text('\n'.join(path.read_text().splitlines()[:-1])+'\n')
+        path=bench.RESULTS/'events.jsonl'; whole=path.read_text()
+        path.write_text(whole.replace('"stage": "probe"','"stage": "other"'))
+        with self.assertRaisesRegex(RuntimeError,'incomplete timeline'): bench.validate_directory(bench.RESULTS)
+        path.write_text(whole); path.write_text('\n'.join(path.read_text().splitlines()[:-1])+'\n')
         with self.assertRaisesRegex(RuntimeError,'incomplete timeline'): bench.validate_directory(bench.RESULTS)
 
 
