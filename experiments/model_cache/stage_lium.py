@@ -34,9 +34,19 @@ class HFRedirect(urllib.request.HTTPRedirectHandler):
 API_OPENER=urllib.request.build_opener(NoRedirect())
 HF_OPENER=urllib.request.build_opener(HFRedirect())
 class HTTPFailure(RuntimeError):
-    def __init__(self,status,stage):
-        super().__init__(f"{stage}: HTTP {status}");self.status=status
+    def __init__(self,status,stage,reason=None):
+        super().__init__(f"{stage}: HTTP {status}"+(f" ({reason})" if reason else ""));self.status=status;self.reason=reason
 class TransientTransport(RuntimeError):pass
+# Exact public texts only; any other provider text is never recorded.
+KNOWN_DETAILS={"Not Found":"route_missing","Volume not found":"volume_not_found"}
+def known_detail(e):
+    """Tell a missing route from a missing volume without echoing the body."""
+    try:detail=json.loads(e.read(65536)).get("detail")
+    except Exception:return "unclassified"
+    return KNOWN_DETAILS.get(detail,"unclassified") if isinstance(detail,str) else "unclassified"
+def endpoint(method,path):
+    """The request without its query and volume ID, safe for a public log."""
+    return f"{method} "+re.sub(r"/[0-9a-f-]{36}(?=/|$)","/{id}",path.split("?",1)[0])
 
 def retry_transient(do,guard):
     """Retry only identical range GET/part PUT, never control-plane mutations."""
@@ -80,7 +90,7 @@ def api_once(key,path,method,body):
             raw=resp.read(2*1024*1024+1)
             require(len(raw)<=2*1024*1024,"API response oversized")
             return json.loads(raw) if raw else None
-    except urllib.error.HTTPError as e:raise HTTPFailure(e.code,"volume API") from None
+    except urllib.error.HTTPError as e:raise HTTPFailure(e.code,"volume API "+endpoint(method,path),known_detail(e)) from None
     except (urllib.error.URLError,TimeoutError,ConnectionError,http.client.IncompleteRead):
         if method=="GET":raise TransientTransport("volume API read transport error") from None
         raise RuntimeError("volume API mutation outcome unconfirmed") from None
@@ -186,6 +196,27 @@ def require_detached(key,row):
         require(vol is None or isinstance(vol,dict) and isinstance(vol.get("id"),str),"invalid pod volume")
         if vol is not None:require(canonical_uuid(vol["id"])!=vid,"volume attached to another pod")
 
+READY_S=60
+def wait_ready(key,rec,path):
+    """Read-only wait until the new volume answers file listings.
+
+    Run 52963457725 got 404 within three seconds of creation. Only here, only
+    for the volume that stays in our listing, a 404 means "not yet". A missing
+    route never becomes ready, and nothing is uploaded before a real 200.
+    """
+    started=time.monotonic();rec["ready_polls"]=0
+    while True:
+        rec["ready_polls"]+=1
+        try:
+            d=api(key,f"/volumes/{rec['volume_id']}/files?"+urllib.parse.urlencode({"prefix":path.rsplit("/",1)[0]+"/","limit":1000}))
+            require(isinstance(d,dict) and isinstance(d.get("files"),list),"incomplete listing")
+            return
+        except HTTPFailure as e:
+            if e.status!=404 or e.reason=="route_missing" or time.monotonic()-started>=READY_S:raise
+            require(find_owned(key,rec) is not None,"created volume left the listing")
+        finally:rec["ready_wait_s"]=round(time.monotonic()-started,1);write_receipt(rec)
+        time.sleep(3)
+
 def check_file(key,vid,path,size,absent=False):
     prefix=path.rsplit("/",1)[0]+"/"
     for attempt in range(1 if absent else 3):
@@ -227,6 +258,7 @@ def stage(key,run):
         rec["volume_id"]=canonical_uuid(result["id"]);write_receipt(rec);row=poll_owned(key,rec);require(row is not None,"created volume not listed")
         require_detached(key,row);require(verify_tariff()==rate,"tariff changed before upload");rec["created_at"]=row["created_at"];rec["expires_at"]=(parse_time(row["created_at"])+dt.timedelta(days=7)).isoformat();rec["state"]="uploading";rec["objects"]=[];write_receipt(rec)
         deadline=time.monotonic()+45*60;vid=rec["volume_id"]
+        wait_ready(key,rec,rows[0].path)
         for o in rows:
             require(time.monotonic()<deadline,"upload deadline");check_file(key,vid,o.path,o.size,absent=True)
             plan=api(key,f"/volumes/{vid}/uploads","POST",{"path":o.path,"size_bytes":o.size})
@@ -243,16 +275,22 @@ def stage(key,run):
         bounded_put(plan,deadline,plan["part_urls"][0],body);check_file(key,vid,path,len(body))
         rec["manifest_path"]=path;rec["manifest_sha256"]=hashlib.sha256(body).hexdigest();rec["total_bytes"]=TOTAL+len(body);rec["state"]="ready";write_receipt(rec)
         return rec
-    except BaseException:
-        rec["state"]="failed";write_receipt(rec);raise
+    except BaseException as e:
+        rec["failed_in"]=rec["state"];rec["state"]="failed";rec["error"]=safe_error(e);write_receipt(rec);raise
+
+def safe_error(e):
+    # HTTPFailure is built from our own words; other messages stay private.
+    return str(e) if isinstance(e,HTTPFailure) else type(e).__name__
 
 def cleanup_failed(key,run):
     if not RECEIPT.is_file():return
     rec=json.loads(RECEIPT.read_text());require(rec.get("source_run")==run and rec.get("name")==VOLUME_NAME and rec.get("description")==f"GPU Lab Qwen4 cache pilot run {run} expires after 7 days","receipt scope mismatch")
     if rec.get("state")=="ready":return
     try:rec["cleanup"]=delete_owned(key,rec)
-    except Exception:
-        rec["cleanup"]="unconfirmed";write_receipt(rec);raise
+    except Exception as e:
+        rec["cleanup"]="unconfirmed";rec["cleanup_error"]=safe_error(e);write_receipt(rec)
+        print(f"Volume {VOLUME_NAME} may still exist and cost money: the owner must delete it in the Lium dashboard",file=sys.stderr)
+        raise
     write_receipt(rec)
     require(rec["cleanup"]=="verified_absent","volume creation/deletion unconfirmed; watchdog must verify")
 

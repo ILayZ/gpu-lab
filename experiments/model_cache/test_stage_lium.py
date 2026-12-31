@@ -1,4 +1,4 @@
-import datetime as dt, hashlib, io, json, os, tempfile, unittest, time, urllib.error
+import contextlib, datetime as dt, hashlib, io, json, os, tempfile, unittest, time, urllib.error
 from cache import Object,manifest
 from pathlib import Path
 from unittest.mock import patch
@@ -50,6 +50,7 @@ class StageTests(unittest.TestCase):
             api_calls.append((method,path))
             if path=="/volumes" and method=="POST":return row
             if path=="/pods" and method=="GET":return []
+            if "/files?" in path and method=="GET":return {"files":[]}
             if path.endswith("/uploads"):
                 return {"path":body["path"],"part_size_bytes":body["size_bytes"],"part_urls":["https://storage.example/item"],"complete_url":None,"expires_at":(s.now()+dt.timedelta(hours=1)).isoformat()}
             raise AssertionError("unexpected provider request")
@@ -134,4 +135,50 @@ class StageTests(unittest.TestCase):
             api.assert_called_once_with("fake","/pods")
         with patch.object(s,"api_once") as once,self.assertRaises(ValueError):s.api("fake","/pods","DELETE")
         once.assert_not_called()
+    def http(self,replies):
+        """Answers by method and path at the HTTP level; an int is an error status."""
+        calls=[]
+        def open_(req,timeout):
+            path=req.full_url[len(s.BASE):];calls.append((req.method,path.split("?")[0].replace(VID,"ID")))
+            reply=replies(req.method,path)
+            if isinstance(reply,tuple):raise urllib.error.HTTPError(req.full_url,reply[0],"",{},io.BytesIO(reply[1]))
+            r=io.BytesIO(json.dumps(reply).encode());r.status=200;return r
+        return calls,open_
+    def run_stage(self,files,delete=None):
+        """stage() then cleanup_failed() with a fake clock; files answers GET .../files."""
+        blob=b"x"*10;obj=Object("example/model","a"*40,"a.gguf",10,hashlib.sha256(blob).hexdigest());state={"rows":[],"t":0.0}
+        def replies(method,path):
+            if path=="/volumes" and method=="GET":return state["rows"]
+            if path=="/volumes":state["rows"]=[record()];return state["rows"][0]
+            if path=="/pods":return []
+            if "/files?" in path:return files(state["t"])
+            if method=="DELETE":
+                if delete:return delete
+                state["rows"]=[];return {}
+            return (503,b"SECRET upload text")
+        calls,open_=self.http(replies)
+        def sleep(n):state["t"]+=n
+        with tempfile.TemporaryDirectory() as d,contextlib.redirect_stderr(io.StringIO()) as err:
+            p=Path(d)/"r.json"
+            with patch.object(s,"RECEIPT",p),patch.object(s,"scoped_pins",return_value=([obj],manifest([obj]))),patch.object(s,"verify_tariff",return_value=.000014),patch.object(s.API_OPENER,"open",side_effect=open_),patch.object(s.time,"sleep",side_effect=sleep),patch.object(s.time,"monotonic",side_effect=lambda:state["t"]):
+                with self.assertRaises(s.HTTPFailure):s.stage("fake","123")
+                try:s.cleanup_failed("fake","123")
+                except s.HTTPFailure:pass
+            text=p.read_text();self.assertNotIn("SECRET",text+err.getvalue());return json.loads(text),calls,err.getvalue()
+    def test_new_volume_may_answer_404_until_ready(self):
+        # Ready after ten seconds: exactly one upload request follows.
+        rec,calls,_=self.run_stage(lambda t:{"files":[]} if t>=10 else (404,b'{"detail":"Volume not found"}'))
+        self.assertEqual((rec["failed_in"],rec["error"]),("uploading","volume API POST /volumes/{id}/uploads: HTTP 503 (unclassified)"))
+        self.assertEqual((rec["ready_polls"],rec["ready_wait_s"]),(5,12.0));self.assertEqual(calls.count(("POST","/volumes/ID/uploads")),1);self.assertEqual(calls.count(("POST","/volumes")),1)
+        self.assertEqual(rec["cleanup"],"verified_absent")
+    def test_permanent_404_missing_route_and_403_never_upload(self):
+        for reply,polls,error in [((404,b'{"detail":"Volume not found"}'),21,"404 (volume_not_found)"),((404,b"<html>SECRET</html>"),21,"404 (unclassified)"),((404,b'{"detail":"Not Found"}'),1,"404 (route_missing)"),((403,b'{"detail":"SECRET key name"}'),1,"403 (unclassified)")]:
+            with self.subTest(error=error):
+                rec,calls,_=self.run_stage(lambda t:reply)
+                self.assertEqual(rec["error"],"volume API GET /volumes/{id}/files: HTTP "+error);self.assertEqual(rec["ready_polls"],polls)
+                self.assertNotIn(("POST","/volumes/ID/uploads"),calls);self.assertEqual(rec["cleanup"],"verified_absent")
+    def test_refused_deletion_names_the_request_and_asks_the_owner(self):
+        rec,calls,err=self.run_stage(lambda t:(403,b"{}"),delete=(403,b"SECRET"))
+        self.assertEqual((rec["cleanup"],rec["cleanup_error"]),("unconfirmed","volume API DELETE /volumes/{id}: HTTP 403 (unclassified)"))
+        self.assertEqual(calls.count(("DELETE","/volumes/ID")),1);self.assertIn("owner must delete it",err)
 if __name__=="__main__":unittest.main()

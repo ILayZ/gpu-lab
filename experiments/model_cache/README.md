@@ -74,9 +74,20 @@ cleanup reconciles exact unique name+description+UUID+creation time, deletes
 only unattached owned volume, and confirms absence twice after deletion.
 Provider allows simultaneous mounts, so do not trust singular volume.pod
 null alone: check the complete account-visible GET /pods list for exact
-volume ID, fail closed on unknown records. All staging, consumer rentals and
+volume ID, fail closed on unknown records. The CI key sees only its own
+pods, so with that key this is not an account-wide proof. All staging, consumer rentals and
 purge must use the same serialized group; do not attach manually during
 cleanup.
+After creation `wait_ready` polls only GET /volumes/{id}/files, every 3 seconds
+for at most 60, until it answers 200. Only there a 404 means "not yet", and only
+while the volume stays in our listing; a missing route, 403 or a 404 anywhere
+else fails at once. Uploads start once, after that 200. The receipt records
+`failed_in`, `error` and `cleanup_error` as method, path without ID, status and
+one of `route_missing`, `volume_not_found`, `unclassified`; provider text is
+never copied. Why run 52963457725 got its 404 is not known yet: this wait tests
+one explanation. Its 403 is explained: deleting a volume needs a key with the
+Manage scope, which the CI key does not have, so after a failure the owner must
+delete the volume in the dashboard until a separate decision about keys.
 Poll delayed create listing six times; absence after ambiguous create is
 UNCONFIRMED and fails cleanup, not a proof of no volume. Artifact is a redacted
 volume UUID/name/source run/deadline receipt, no signed URLs/keys. If failed
