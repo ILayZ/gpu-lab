@@ -1,0 +1,109 @@
+name: Synthetic graphics CPU smoke
+on:
+  push:
+    branches:
+      - dot/gp102-graphics-smoke
+    paths:
+      - 'experiments/graphics_smoke/**'
+      - '.github/workflows/graphics-smoke.yml'
+  pull_request:
+    paths:
+      - 'experiments/graphics_smoke/**'
+      - '.github/workflows/graphics-smoke.yml'
+permissions:
+  contents: read
+jobs:
+  graphics-software:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install software graphics on ephemeral CPU runner
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libx11-dev libgl-dev libglx-dev libvulkan-dev mesa-vulkan-drivers libgl1-mesa-dri xvfb xauth glslang-tools
+      - name: Unit tests and partial receipt preservation
+        working-directory: experiments/graphics_smoke
+        run: python3 -m unittest -v test_smoke
+      - name: Real headless Vulkan, optional X11 and rejected hardware mode
+        working-directory: experiments/graphics_smoke
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          env -u DISPLAY -u XAUTHORITY python3 run.py --software-ci --out results/headless
+          xvfb-run -a -s '-screen 0 640x480x24' python3 run.py --isolated-display --software-ci --out results/software
+          if env -u DISPLAY -u XAUTHORITY python3 run.py --isolated-display --software-ci --out results/partial; then
+            echo 'Unexpected X11 success without display' >&2; exit 1
+          fi
+          if env -u DISPLAY -u XAUTHORITY python3 run.py --out results/rejected-hardware; then
+            echo 'Unexpected hardware success on CPU-only runner' >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          software = json.loads(Path("results/software/report.json").read_text())
+          rejected = json.loads(Path("results/rejected-hardware/report.json").read_text())
+          headless = json.loads(Path("results/headless/report.json").read_text())
+          partial = json.loads(Path("results/partial/report.json").read_text())
+          assert headless["status"] == "complete" and not headless["hardware_verified"]
+          assert headless["vulkan"]["vulkan_triangle_verified"] and headless["window"]["status"] == "skipped"
+          assert software["status"] == "complete" and software["hardware_verified"] is False
+          assert software["window"]["renderer_mode"] == "software" and not software["window"]["hardware_verified"]
+          assert partial["status"] == "partial" and partial["vulkan"]["vulkan_triangle_verified"]
+          assert partial["window"]["status"] == "blocked" and not partial["hardware_verified"]
+          assert rejected["status"] == "blocked" and rejected["hardware_verified"] is False
+          print("Actual CPU diagnostic complete; hardware mode rejected.")
+          PY
+      - name: Duplicate Mesa ICD enumeration and rejected-mode diagnostics
+        working-directory: experiments/graphics_smoke
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          icd=$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print -quit)
+          test -n "$icd"
+          # Private copies only, never modify the system ICD directories.
+          cp "$icd" "$tmp/lvp-a.json"
+          cp "$icd" "$tmp/lvp-b.json"
+          cc -std=c11 -O2 -Wall -Wextra -Werror vk_probe.c -o "$tmp/probe" -lvulkan
+          glslangValidator -V triangle.vert -o "$tmp/vert.spv"
+          glslangValidator -V triangle.frag -o "$tmp/frag.spv"
+          mkdir -p results/duplicate-icd results/wrong-mode
+          (
+            cd results/duplicate-icd
+            VK_DRIVER_FILES="$tmp/lvp-a.json:$tmp/lvp-b.json" "$tmp/probe" software_ci "$tmp/vert.spv" "$tmp/frag.spv" >events.jsonl
+          )
+          (
+            cd results/wrong-mode
+            set +e
+            VK_DRIVER_FILES="$tmp/lvp-a.json:$tmp/lvp-b.json" "$tmp/probe" hardware "$tmp/vert.spv" "$tmp/frag.spv" >events.jsonl
+            rc=$?
+            set -e
+            test "$rc" = 2
+          )
+          python3 - <<'PY'
+          from pathlib import Path
+          from run import events_from, validate_vulkan
+          duplicate = Path("results/duplicate-icd")
+          ev = events_from((duplicate/"events.jsonl").read_bytes())
+          inv = next(e for e in ev if e["event"] == "enumeration")
+          assert inv["matched"] == 1 and inv["missing_uuid"] == 0
+          assert len({x["device_uuid"] for x in inv["devices"] if x["eligible"]}) == 1
+          assert not validate_vulkan(ev, "software_ci", duplicate)["hardware_verified"]
+          print(f"Native Mesa manifest test: {len(inv['devices'])} rows, one unique eligible UUID")
+          denied = events_from(Path("results/wrong-mode/events.jsonl").read_bytes())
+          inv = next(e for e in denied if e["event"] == "enumeration")
+          assert inv["matched"] == 0 and inv["devices"]
+          assert all(x["name"] and x["device_type"] == 4 and type(x["vendor_id"]) is int and not x["eligible"] for x in inv["devices"])
+          assert not Path("results/wrong-mode/vulkan.ppm").exists()
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: graphics-smoke-cpu
+          path: experiments/graphics_smoke/results/
+          if-no-files-found: ignore
+          retention-days: 7
