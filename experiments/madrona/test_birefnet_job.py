@@ -1,0 +1,56 @@
+import os, unittest, tempfile, json, importlib.util
+from pathlib import Path
+from unittest.mock import patch
+import lium_job as job
+import test_job
+
+class BiRefNetSelection(unittest.TestCase):
+    def setUp(self):
+        names=("WORKLOAD","POD_PREFIX","PACKAGE_FILES","RUN_MODE","HERE","RESULTS","REMOTE","CONFIRM","QUOTE_CONFIRM","MAX_RENT_ATTEMPTS","MAX_PRICE","MIN_RAM","MIN_ALLOC_RAM","MIN_DISK","MIN_DOWN","TARGET_MINUTES","TARGET_TIER","BIREFNET_GPU")
+        restore=patch.multiple(job,**{n:getattr(job,n) for n in names})
+        restore.start();self.addCleanup(restore.stop)
+        with patch.dict(os.environ,{"BIREFNET_GPU":"RTX 3060","BIREFNET_TIER":"secure"},clear=True):job.configure_birefnet()
+        self.node=test_job.SafetyTests().node()|{"gpu_model":"RTX 3060","gpu_memory_gb":12,"gpu_count":1,"tier":"secure","price_per_gpu_hour":.15,"ram_gb":32,"disk_free_gb":40,"network_download_mbps":200}
+    def test_exact_envelope(self):
+        self.assertEqual(list(job.rejections(self.node)),[])
+        self.assertEqual(job.MAX_RENT_ATTEMPTS,1);self.assertEqual(job.TARGET_MINUTES,15)
+        self.assertEqual(job.MAX_PRICE,.30)
+        p=job.dryrun_payload("pub","123");self.assertIs(p["dry_run"],True);self.assertEqual(p["gpu_type"],"RTX 3060")
+        self.assertEqual(p["min_vram_gb"],12);self.assertEqual(p["termination_hours"],1)
+        self.assertEqual(p["min_ram_gb"],16);self.assertFalse(p["enable_backups"])
+        offer=job.candidate_offers({"count":1,"nodes":[self.node]})[0]
+        self.assertEqual(job.provision_payload("pub","123",offer)["termination_hours"],1)
+    def test_reject_incomplete_allocation(self):
+        for changed in ({"gpu_memory_gb":8},{"gpu_model":"RTX 4090"},{"gpu_count":2},{"gpu_count":None},{"ram_gb":19},{"disk_free_gb":24},{"price_per_gpu_hour":.31},{"tier":"spot"},{"cuda_driver":"12.6"},{"network_download_mbps":199}):
+            self.assertTrue(list(job.rejections(self.node|changed)),changed)
+    def test_native_alternative_is_not_allocation_proof(self):
+        a,b=("00000000-0000-4000-8000-000000000001","00000000-0000-4000-8000-000000000002")
+        feed={"count":2,"nodes":[self.node|{"id":a},self.node|{"id":b,"tier":"spot"}]}
+        reply={"success":True,"dry_run":True,"pod_id":None,"selected_executor":{"id":b},"price_per_hour":.15,
+               "alternatives_considered":[{"id":a,"price_per_hour":.15}]}
+        with patch.object(job,"api",side_effect=[feed,reply,[]]), self.assertRaisesRegex(RuntimeError,"no provider-confirmed exact GPU"):
+            job.select_live_offer("pub","123",1,set(),"key")
+    def test_validator_rejects_cpu_and_wrong_input(self):
+        spec=importlib.util.spec_from_file_location("validator", job.HERE/"validate.py")
+        v=importlib.util.module_from_spec(spec);spec.loader.exec_module(v)
+        with tempfile.TemporaryDirectory() as t:
+            d=Path(t)
+            hw={"passed":True,"cuda_probe":True,"expected_gpu":"RTX 3060","actual_gpu":"NVIDIA GeForce RTX 3060","cuda":"12.8","torch":"2.11.0+cu128","compute_capability":[8,6],"actual_ram_bytes":32*1024**3,"available_ram_bytes":24*1024**3,"free_disk_bytes":40_000_000_000,"vram_mib":12288,"free_vram_mib":11800}
+            (d/"resources.json").write_text(json.dumps(hw));(d/"gpu.csv").write_text("sample")
+            rows=[{"case":i,"round":j,"iou":.9,"mae":.1,"boundary_f1_2px":.8,"e2e_s":.2} for i in range(6) for j in range(3)]
+            for model,digest in v.PINS.items():
+                engine={"engine":"ONNX Runtime 1.26.0","providers":["CUDAExecutionProvider"],"kernel_provider_counts":{"CUDAExecutionProvider":42}} if model=="v2-lite" else {"engine":"PyTorch 2.11.0+cu128","device":"cuda","gpu_name":"NVIDIA GeForce RTX 3060","peak_allocated_bytes":100000}
+                r={"model":model,"device":"cuda","sha256":digest,"input_hashes":v.HASHES,"cases":6,"warmups":3,"rounds":3,"rows":rows,"engine":engine}
+                (d/(model+".json")).write_text(json.dumps(r))
+            v.validate(d,"RTX 3060")
+            p=d/"v2-lite.json";r=json.loads(p.read_text());r["device"]="cpu";p.write_text(json.dumps(r))
+            with self.assertRaises(ValueError):v.validate(d,"RTX 3060")
+            r["device"]="cuda";r["input_hashes"]=[];p.write_text(json.dumps(r))
+            with self.assertRaises(ValueError):v.validate(d,"RTX 3060")
+    def test_protected_dispatch_scope(self):
+        env={"CONFIRM":job.CONFIRM,"GITHUB_REPOSITORY":"ILayZ/gpu-lab","GITHUB_REF":"refs/heads/main","GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"321","GITHUB_WORKFLOW_REF":"ILayZ/gpu-lab/.github/workflows/birefnet-gpu.yml@refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_ACTOR":"ILayZ","GITHUB_TRIGGERING_ACTOR":"ILayZ","LIUM_API_KEY":"fake"}
+        with patch.dict(os.environ,env,clear=True):self.assertEqual(job.checked_context(),("321","fake"))
+        for k,bad in (("GITHUB_REF","refs/heads/dev"),("GITHUB_WORKFLOW_REF","ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main"),("GITHUB_RUN_ATTEMPT","2"),("CONFIRM","wrong")):
+            with patch.dict(os.environ,env|{k:bad},clear=True),self.assertRaises(SystemExit):job.checked_context()
+
+if __name__=="__main__":unittest.main()
