@@ -651,7 +651,7 @@ def provision_payload(pubkey, run_id, offer):
     if not valid_price(offer.get("selected_price")):
         raise ValueError("quote exceeds the rental cap")
     # Lium permits increases up to $0.01 above expected price. Clamp the
-    # expected price to $0.29 so even that tolerance cannot exceed $0.30.
+    # expected price to cap - $0.01 so even that tolerance cannot exceed the cap.
     return {"pod_name": pod_name(run_id), "user_public_key": pubkey,
             "template_id": TEMPLATE, "gpu_count": 1, "termination_hours": 1,
             "enable_jupyter": False, "enable_backups": False,
@@ -1433,10 +1433,10 @@ def configure_qwen():
     PACKAGE_FILES, RUN_MODE = ("run.sh", "bench.py", "pins.json", "tasks.json"), "cuda"
     HERE = HERE.parent / "qwen4"
     RESULTS, REMOTE = HERE / "results", "/tmp/qwen4-bench"
-    MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN = .30, 55, 54, 100, 300
+    MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN = .35, 55, 54, 100, 300
     TARGET_MINUTES, TARGET_TIER, MAX_RENT_ATTEMPTS = int(minutes), tier, 1
-    CONFIRM = f"rent Qwen4 RTX4090 {tier} {minutes}m target 1h max $0.30"
-    QUOTE_CONFIRM = f"quote only Qwen4 RTX4090 {tier} {minutes}m target max $0.30"
+    CONFIRM = f"rent Qwen4 RTX4090 {tier} {minutes}m target 1h max $0.35"
+    QUOTE_CONFIRM = f"quote only Qwen4 RTX4090 {tier} {minutes}m target max $0.35"
 
 
 def interrupted(*_):
