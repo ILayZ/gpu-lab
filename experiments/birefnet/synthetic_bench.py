@@ -78,11 +78,15 @@ def load(model,device,threads):
         import onnxruntime as ort
         so=ort.SessionOptions();so.intra_op_num_threads=threads;so.inter_op_num_threads=1
         if device=="cuda":
+            import torch
+            if not torch.cuda.is_available():raise RuntimeError("CUDA unavailable")
             if "CUDAExecutionProvider" not in ort.get_available_providers():raise RuntimeError("CUDA EP unavailable")
+            ort.preload_dlls(cuda=True,cudnn=True,msvc=False)
             so.add_session_config_entry("session.disable_cpu_ep_fallback","1")
             providers=[("CUDAExecutionProvider",{"use_tf32":"0"})]
         else:providers=["CPUExecutionProvider"]
         session=ort.InferenceSession(str(path),sess_options=so,providers=providers)
+        session.disable_fallback()
         if session.get_providers()[0]!=("CUDAExecutionProvider" if device=="cuda" else "CPUExecutionProvider"):raise RuntimeError("backend mismatch")
         def predict(a):return sigmoid(session.run(None,{session.get_inputs()[0].name:a})[0][0,0])
         return predict,{"engine":"ONNX Runtime "+ort.__version__,"providers":session.get_providers()}
