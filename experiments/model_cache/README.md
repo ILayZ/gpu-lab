@@ -43,3 +43,37 @@ retention. CPU upload can run in a protected GitHub workflow without a GPU
 with pinned weights, fixed seven-day expiry receipt and no local disk
 requirement for the 28GB largest shard. A/B warm GPU staging target <=5min,
 compare to actual prior cold receipt and bill; actual bandwidth unknown.
+
+## Candidate CPU-only live staging adapter (owner approved seven-day pilot)
+
+Owner 31 Dec 11:17 CET explicitly approved ONE new Qwen4 cache volume
+for seven days, $0.08 storage cap, no GPU. Still requires exact independent
+review + owner-approved merge. The main-only protected `model-cache-stage.yml`
+uses the existing Lium environment, first owner dispatch, no new key, never
+a pod or payment endpoint. No paid operation on pull_request. Exact public
+model revision 3491e7cd686ae33d406931faf76db98fc6cb9c06 was checked on HF metadata
+(public, ungated, Apache-2.0) and all three source ranges returned exact 206.
+CPU runner requests HF ranges per provider part and PUTs signed URLs without
+passing a key, validates S3 completion and all object listings, commits the
+manifest last. Maximum object size 32,897,838,496 bytes plus a bounded
+manifest ≤65KB. Current documented new volume price $0.000014/GB-hour:
+≤$0.0774/7 days. Verify new volume tariff in actual account before staging;
+do not use old AWS volume, never top up automatically. Streaming part memory
+bounded to 512MiB (+ bounded copies) and 45-minute preparation deadline.
+No retry of creation, no second pilot; on failed/ambiguous upload the always
+cleanup reconciles exact unique name+description+UUID+creation time, deletes
+only unattached owned volume, and confirms absence. Artifact is a redacted
+volume UUID/name/source run/deadline receipt, no signed URLs/keys. If failed
+with possible volume, resolve account state, do not repeat.
+
+The storage lease has no documented provider TTL. Before dispatch arrange a
+durable external check: monitor exact new volume, upon success schedule exact
+purge at created_at+7 days (retry verified same-ID cleanup up to budget buffer,
+alert early on any blocker). The purge workflow requires exact receipt UUID
+and source run, verifies ownership, expiry and unattached status; no broad
+cleanup, no prefix-only deletion and no deletion if attached. Do not retain
+beyond expiry unless explicitly extended. Final storage costs may settle later.
+Do not start if no verified cleanup capability. Actual transfer speed and
+provider transfer wire semantics still unverified until real CPU upload; no GPU
+test authorized by this approval. Cache-only pod materialization and pre-rent
+uncached artifact/time threshold manifest remain separate integration work.
