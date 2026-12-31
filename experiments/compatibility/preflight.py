@@ -18,6 +18,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 import uuid
 
 HERE = Path(__file__).resolve().parent
@@ -469,18 +470,21 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def command(argv, errors, name):
+def command(argv, errors, name, *, timeout=20):
     """Fixed, read-only command surface; no shell, network, install or host edits."""
     try:
         # Keep standard executable/library locations; pass no API secrets.
         env = {k: os.environ[k] for k in ("PATH","LANG","LC_ALL","HOME","LD_LIBRARY_PATH","CUDA_VISIBLE_DEVICES")
                if k in os.environ}
-        process=subprocess.run(argv,env=env,capture_output=True,timeout=20,check=False)
+        process=subprocess.run(argv,env=env,capture_output=True,timeout=timeout,check=False)
         if process.returncode or len(process.stdout)>LIMIT:
             errors[name]="command_failed"
             return None
         return process.stdout.decode("utf-8",errors="strict")
-    except (OSError,ValueError,subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        errors[name]="command_timeout"
+        return None
+    except (OSError,ValueError):
         errors[name]="command_unavailable"
         return None
 
@@ -587,11 +591,34 @@ def collect(matrix, profile, disk_path):
     match=re.search(r"release ([0-9]+\.[0-9]+), V([0-9]+\.[0-9]+\.[0-9]+)",raw["nvcc_output"] or "")
     raw["runtime"]["cuda_toolkit"]=match[1] if match else None
     raw["runtime"]["nvcc"]=match[2] if match else None
-    raw["dpkg_query"]=command(["dpkg-query","-W","-f=${Package}=${Version}\\n",*rt["packages"]],errors,"dpkg_query")
-    try:
-        raw["runtime"]["packages"]=parse_pairs(raw["dpkg_query"])
-    except ValueError:
-        raw["runtime"]["packages"]={}
+    verified={}
+    package_errors={}
+    deadline=time.monotonic()+20
+    timed_out=False
+    for name in rt["packages"]:
+        remaining=deadline-time.monotonic()
+        if timed_out or remaining<=0:
+            package_errors[name]="deadline_exhausted"
+            continue
+        out=command(["dpkg-query","-W","-f=${Package}\\t${Version}\\t${db:Status-Status}\\n",name],
+                    package_errors,name,timeout=remaining)
+        if out is None:
+            timed_out=package_errors[name]=="command_timeout"
+            continue
+        rows=out.splitlines()
+        fields=rows[0].split("\t") if len(rows)==1 else []
+        if len(fields)!=3 or fields[0]!=name or not re.fullmatch(r"[0-9][A-Za-z0-9.+:~\-]*",fields[1]):
+            package_errors[name]="invalid_package_output"
+        elif fields[2]!="installed":
+            package_errors[name]="not_installed"
+        else:
+            verified[name]=fields[1]
+    raw["dpkg_query"]="".join(f"{n}={verified[n]}\n" for n in rt["packages"] if n in verified)
+    raw["runtime"]["packages"]=verified
+    raw["dpkg_missing_packages"]=sorted(n for n in rt["packages"] if n not in verified)
+    raw["dpkg_package_errors"]=package_errors
+    if package_errors:
+        errors["dpkg_query"]="incomplete_package_output"
     raw["runtime"]["python_major_minor"]=f"{sys.version_info.major}.{sys.version_info.minor}"
     raw["runtime"]["python_pins"]={}
     for package in rt["python_pins"]:
