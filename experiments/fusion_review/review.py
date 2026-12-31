@@ -23,6 +23,7 @@ MODELS = {
     "qwen": "qwen/qwen4-35b-a3b",
     "glm": "z-ai/glm-5.3-flash",
 }
+REASONING = {MODELS["deepseek"]: {"effort":"medium"}, MODELS["qwen"]: {"effort":"low"}}
 MAX_OUTPUT = 8192
 MAX_BODY = 128000
 MAX_STREAM = 2 * 1024 * 1024
@@ -52,9 +53,12 @@ def payload_for(model, prompt):
     require(model in MODELS.values(), "unknown model")
     require(0 < len(prompt.encode("utf-8")) <= MAX_PROMPT, "prompt out of bounds")
     # Forward only the exact frozen public prompt, not CLI system/client metadata.
-    return {"model": model, "messages": [{"role":"user", "content":prompt}],
+    payload = {"model": model, "messages": [{"role":"user", "content":prompt}],
             "max_tokens": MAX_OUTPUT, "stream": True,
             "provider": ROUTING, "stream_options": {"include_usage": True}}
+    if model in REASONING:
+        payload["reasoning"] = REASONING[model]
+    return payload
 
 def validate_request(body, model, prompt):
     require(isinstance(body, dict) and body.get("model") == model and body.get("stream") is True,
@@ -75,7 +79,7 @@ def validate_request(body, model, prompt):
     require(any(isinstance(m, dict) and m.get("role") == "user" and message_text(m.get("content")) == prompt
                 for m in messages), "frozen prompt mismatch")
 
-def parse_sse(line, stats):
+def parse_sse(line, stats, text_parts=None):
     if not line.startswith(b"data:") or line.strip() == b"data: [DONE]":
         return
     event = bounded_json(line[5:], MAX_LINE)
@@ -83,6 +87,12 @@ def parse_sse(line, stats):
     for choice in event.get("choices", []):
         delta = choice.get("delta") or {}
         require(not delta.get("tool_calls") and not delta.get("function_call"), "unexpected upstream tools")
+        content = delta.get("content")
+        if text_parts is not None and isinstance(content, str):
+            # Keep only answer text, never reasoning or raw upstream payload.
+            used = sum(len(x.encode("utf-8")) for x in text_parts)
+            if used < 16000:
+                text_parts.append(content.encode("utf-8")[:16000-used].decode("utf-8", errors="ignore"))
         reason = choice.get("finish_reason")
         if reason is not None:
             require(reason in ("stop", "length"), "invalid finish reason")
@@ -125,8 +135,10 @@ class Upstream:
         with self.request("/key") as response:
             validate_key(bounded_json(response.read(8193), 8192)["data"])
 
-    def lines(self, payload):
+    def lines(self, payload, stats=None):
         with self.request("/chat/completions", payload) as response:
+            if stats is not None:
+                stats.update(http_status=response.status, stage="upstream_stream")
             require(response.status == 200 and response.headers.get_content_type() == "text/event-stream",
                     "unexpected upstream response")
             while True:
@@ -137,9 +149,13 @@ class Upstream:
                 yield line
 
 class MockUpstream:
+    def __init__(self, finish_reason='stop'):
+        self.finish_reason = finish_reason
     def check(self):
         pass
-    def lines(self, payload):
+    def lines(self, payload, stats=None):
+        if stats is not None:
+            stats.update(http_status=200, stage="upstream_stream")
         require(payload == payload_for(payload["model"], payload["messages"][0]["content"]), "mock payload drift")
         def frame(choices, usage=None):
             content = {"id":"mock-completion", "object":"chat.completion.chunk", "created":1,
@@ -148,7 +164,7 @@ class MockUpstream:
                 content["usage"] = usage
             return ("data: " + json.dumps(content) + "\n\n").encode()
         yield frame([{"index":0,"delta":{"role":"assistant","content":"MOCK_REVIEW_OK"},"finish_reason":None}])
-        yield frame([{"index":0,"delta":{},"finish_reason":"stop"}])
+        yield frame([{"index":0,"delta":{},"finish_reason":self.finish_reason}])
         yield frame([], {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14, "cost":0})
         yield b"data: [DONE]\n\n"
 
@@ -156,8 +172,9 @@ class Guard:
     def __init__(self, model, prompt, upstream):
         self.model, self.prompt, self.upstream = model, prompt, upstream
         self.used = False
+        self.text_parts = []
         self.lock = threading.Lock()
-        self.stats = {"model":model, "forwarded":False, "budget_estimate_usd":ESTIMATE,
+        self.stats = {"model":model, "forwarded":False, "stage":"cli_start", "reasoning":REASONING.get(model), "budget_estimate_usd":ESTIMATE,
                       "engineering_limit_usd":BUDGET, "max_output_tokens":MAX_OUTPUT}
         self.placeholder = "fusion-local-" + secrets.token_hex(16)
 
@@ -197,12 +214,13 @@ class Guard:
                 start = time.monotonic()
                 try:
                     total = 0
-                    for line in guard.upstream.lines(payload_for(guard.model, guard.prompt)):
+                    guard.stats["stage"] = "upstream_connect"
+                    for line in guard.upstream.lines(payload_for(guard.model, guard.prompt), guard.stats):
                         total += len(line)
                         require(total <= MAX_STREAM and time.monotonic() - start <= 100, "stream bound")
                         if line.strip() == b"data: [DONE]":
                             guard.stats["done"] = True
-                        parse_sse(line, guard.stats)
+                        parse_sse(line, guard.stats, guard.text_parts)
                         if not started:
                             self.send_response(200)
                             self.send_header("Content-Type","text/event-stream")
@@ -211,7 +229,12 @@ class Guard:
                         self.wfile.write(line)
                         self.wfile.flush()
                     require(complete(guard.stats), "incomplete upstream usage or response")
-                except BaseException:
+                except urllib.error.HTTPError as error:
+                    guard.stats.update(http_status=error.code, upstream_failed=True)
+                    if not started:
+                        self.reject(502)
+                    self.close_connection = True
+                except Exception:
                     guard.stats["upstream_failed"] = True
                     if not started:
                         self.reject(502)
@@ -230,6 +253,9 @@ def config(model, port):
               "models":{model:{"name":model,"limit":{"context":131072,"output":MAX_OUTPUT}}}}},
             "permissions":[{"action":"*","resource":"*","effect":"deny"}]}
 
+def sanitize(body):
+    return re.sub(r"(sk-or-[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9_-]+)", "[redacted]", body)
+
 def extract(events, mock):
     require(isinstance(events, list) and events, "no CLI events")
     require(all(isinstance(e, dict) and e.get("type") not in ("error","tool_use","tool_call") for e in events),
@@ -241,12 +267,12 @@ def extract(events, mock):
     if mock:
         require(body == "MOCK_REVIEW_OK", "mock CLI output mismatch")
     # Artifact only: no workflow output, log command, automatic comment or agent trigger.
-    return re.sub(r"(sk-or-[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9_-]+)", "[redacted]", body)
+    return sanitize(body)
 
-def run(binary, name, prompt, out, mock, key=""):
+def run(binary, name, prompt, out, mock, key="", mock_length=False):
     model = MODELS[name]
     require(mock or bool(key), "protected key unavailable")
-    upstream = MockUpstream() if mock else Upstream(key)
+    upstream = MockUpstream("length" if mock_length else "stop") if mock else Upstream(key)
     guard = Guard(model, prompt, upstream)
     out.mkdir(parents=True, exist_ok=False)
     receipt = {"model":model, "mock":mock, "prompt_sha256":hashlib.sha256(prompt.encode()).hexdigest(),
@@ -271,17 +297,24 @@ def run(binary, name, prompt, out, mock, key=""):
                               "--agent","plan","--title","Fusion read-only review","--model","openrouter/"+model,
                               "--format","json",prompt], cwd=work, env=env, stdout=stdout, stderr=stderr,
                               timeout=125, check=False)
+                if complete(guard.stats) and not guard.stats.get("upstream_failed"):
+                    guard.stats["stage"] = "cli_validate"
                 require(result.returncode == 0 and guard.used and complete(guard.stats)
                         and not guard.stats.get("upstream_failed"), "CLI or upstream incomplete")
                 require((root/"events").stat().st_size <= MAX_STREAM,"CLI events too large")
                 events = [json.loads(line) for line in (root/"events").read_text().splitlines() if line.strip()]
                 (out/"review.txt").write_text(extract(events,mock), encoding="utf-8")
                 receipt["status"] = "complete"
+                guard.stats["stage"] = "complete"
             finally:
                 server.shutdown()
                 server.server_close()
     except Exception as exc:
         receipt["failure_type"] = type(exc).__name__
+        partial = sanitize("".join(guard.text_parts)).strip()
+        if partial:
+            (out/"review.partial.txt").write_text(partial, encoding="utf-8")
+            receipt["status"] = "partial"
         raise
     finally:
         (out/"receipt.json").write_text(json.dumps(receipt,sort_keys=True,indent=2),encoding="utf-8")
@@ -292,8 +325,10 @@ if __name__ == "__main__":
     parser.add_argument("--prompt", type=Path, required=True)
     parser.add_argument("--out",type=Path,required=True)
     parser.add_argument("--mock",action="store_true")
+    parser.add_argument("--mock-length",action="store_true")
     args = parser.parse_args()
     try:
+        require(not args.mock_length or args.mock, "length fixture only available in mock mode")
         require(args.prompt.stat().st_size <= MAX_PROMPT,"prompt size")
         prompt = args.prompt.read_text(encoding="utf-8")
         key = os.environ.pop("OPENROUTER_FUSION_API_KEY", "")
@@ -301,9 +336,16 @@ if __name__ == "__main__":
         require(args.mock or bool(key), "protected key unavailable")
         # Reserve all three independent engineering allocations before any call.
         if not args.mock:
-            Upstream(key).check()
+            try:
+                Upstream(key).check()
+            except Exception as error:
+                receipt = {"status":"failed", "stage":"key_check", "failure_type":type(error).__name__}
+                if isinstance(error, urllib.error.HTTPError):
+                    receipt["http_status"] = error.code
+                (args.out/"preflight.json").write_text(json.dumps(receipt), encoding="utf-8")
+                raise
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            futures = {pool.submit(run, args.binary, name, prompt, args.out/name, args.mock, key):name
+            futures = {pool.submit(run, args.binary, name, prompt, args.out/name, args.mock, key, args.mock_length):name
                        for name in MODELS}
             failures = []
             for future, name in futures.items():
