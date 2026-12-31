@@ -114,3 +114,15 @@ otherwise fail closed without rent, rather than charge for a 6.49GB pull.
 Provider cached indication is not a permanent guarantee; physical boot
 deadline still enforced. If no qualifying cached node, validate the actual
 default CUDA13 image separately instead of relaxing owner threshold.
+
+## Secure exact-node quote (candidate follow-up)
+The native dry run 52955024931 selected a node below 200 Mbps even though
+min_download_mbps=200 was requested, while one catalogue node qualified.
+For Secure BiRefNet only, use the documented authenticated read-only
+GET /executors/{id}/quote?hours=1&gpu_count=1&template_id=... for up to
+three qualifying nodes, check exact identity/count/one-hour compute lines
+and total, pod RAM and both disk allocations, then exact cached template
+preflight and fresh named rental with existing price/TTL/cleanup guards.
+Quote is not a reservation or guarantee of availability. Fail closed on
+missing proof, no fallback to slower nodes or tiers. Spot uses old native
+path. No actual provider call or new paid run authorized by this PR.
