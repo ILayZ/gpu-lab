@@ -506,6 +506,34 @@ def refuse_dry_run_pod(key, name, receipt=None, path=None):
         raise RuntimeError("dry run created a pod; do not rent")
 
 
+def verify_birefnet_image(offer, key, receipt):
+    """The tested CUDA12.8 image is >2GB: reject an unknown billable cold pull.
+    Default-image API is keyed by exact full GPU name and driver; nondefault
+    image must have provider-reported cached template. That is an estimate,
+    not a durability guarantee; actual boot remains bounded.
+    """
+    gpu=offer["gpu_model"]
+    full=("NVIDIA GeForce " if gpu.startswith("RTX ") and not gpu.startswith("RTX A") else "NVIDIA ")+gpu
+    driver=offer.get("gpu_driver")
+    if not isinstance(driver,str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.?[0-9]*",driver):
+        raise RuntimeError("unknown driver for default image check")
+    q=urllib.parse.urlencode({"gpu_model":full,"driver_version":driver})
+    defaults=api("/executors/default-docker-image?"+q,key=key)
+    if not isinstance(defaults,list) or not defaults or not all(isinstance(x,dict) for x in defaults):
+        raise RuntimeError("default image unverified; no rent")
+    default=any(x.get("docker_image")=="daturaai/pytorch" and x.get("docker_image_tag")==TAG and x.get("pre_pull") is False for x in defaults)
+    if default:
+        info={"mode":"default_fast_deploy","billable_image_pull_bytes":0}
+    else:
+        q=urllib.parse.urlencode({"template_id":TEMPLATE,"executor_id":offer["id"]})
+        estimate=api("/executors/deployment-estimate?"+q,key=key)
+        if not isinstance(estimate,dict) or estimate.get("is_cached_template") is not True or estimate.get("docker_image_size")!=6491891139 or not finite_number(estimate.get("estimated_seconds")) or not 0<=estimate["estimated_seconds"]<=120 or estimate.get("is_slow_machine") is not False:
+            if receipt is not None:receipt["image_preflight"]={"mode":"nondefault_cache_not_verified","billable_image_pull_bytes":6491891139}
+            raise RuntimeError("nondefault 6.49GB template not verified cached; no rent")
+        info={"mode":"provider_reports_cached_template","image_bytes":6491891139,"deployment_estimated_s":estimate["estimated_seconds"],"cache_guarantee":False}
+    if receipt is not None:receipt["image_preflight"]=info
+    print("BiRefNet image preflight:",json.dumps(info,allow_nan=False),flush=True)
+
 def select_live_offer(pubkey, run_id, attempt, excluded, key, receipt=None, receipt_path=None, explain=False):
     # Native dry run confirms real pod-sized resources and server-side live
     # feasibility; cross-check exact model/24 GB/driver with public catalogue.
@@ -550,7 +578,9 @@ def select_live_offer(pubkey, run_id, attempt, excluded, key, receipt=None, rece
                   "selected_price": quotes[n["id"]]} for n in matching if n["id"] in quotes]
     if not confirmed:
         raise RuntimeError("no provider-confirmed exact GPU offer; no rent" if WORKLOAD == "birefnet" else "no provider-confirmed exact 4090 offer; no rent")
-    return min(confirmed, key=offer_order)
+    chosen=min(confirmed, key=offer_order)
+    if WORKLOAD == "birefnet":verify_birefnet_image(chosen,key,receipt)
+    return chosen
 
 
 def validate_template(rows):
