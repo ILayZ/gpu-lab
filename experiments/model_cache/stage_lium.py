@@ -68,7 +68,8 @@ def verify_tariff():
     require((Decimal(TOTAL+65536)/Decimal(10**9))*Decimal(str(rate))*168<=Decimal("0.08"),"storage cap")
     return rate
 
-def api(key,path,method="GET",body=None):
+def api(key,path,method="GET",body=None,until=None):
+    """until: shared monotonic deadline of the caller, for reads only."""
     require("://" not in path,"unexpected API scope")
     # Volume control plane plus read-only account-wide attachment verification.
     # No pod rent, pod delete, payment or keys.
@@ -79,14 +80,15 @@ def api(key,path,method="GET",body=None):
         require(bool(re.fullmatch(r"/volumes(?:/[0-9a-f-]{36}(?:/(?:files|uploads|current-stats))?)?",path_only)),"unexpected API endpoint")
         require(method=="GET" or method=="POST" and (path_only=="/volumes" or path_only.endswith("/uploads")) or method=="DELETE" and bool(re.fullmatch(r"/volumes/[0-9a-f-]{36}",path_only)), "unexpected volume method")
     if method=="GET":
-        deadline=time.monotonic()+50
-        return retry_transient(lambda:api_once(key,path,method,body),lambda:require(time.monotonic()<deadline,"read deadline"))
+        deadline=time.monotonic()+50 if until is None else min(until,time.monotonic()+50)
+        return retry_transient(lambda:api_once(key,path,method,body,min(15,max(.1,deadline-time.monotonic()))),lambda:require(time.monotonic()<deadline,"read deadline"))
+    require(until is None,"deadline is for reads only")
     return api_once(key,path,method,body)
 
-def api_once(key,path,method,body):
+def api_once(key,path,method,body,timeout=30):
     req=urllib.request.Request(BASE+path,method=method,headers={"X-API-Key":key,"Content-Type":"application/json"},data=json.dumps(body).encode() if body is not None else None)
     try:
-        with API_OPENER.open(req,timeout=15 if method=="GET" else 30) as resp:
+        with API_OPENER.open(req,timeout=timeout) as resp:
             raw=resp.read(2*1024*1024+1)
             require(len(raw)<=2*1024*1024,"API response oversized")
             return json.loads(raw) if raw else None
@@ -152,15 +154,15 @@ class RangeReader:
         b=self.buf[self.offset:self.offset+amount];self.offset+=amount;self.pos+=amount
         return b
 
-def listing(key,vid):
-    rows=api(key,"/volumes")
+def listing(key,vid,until=None):
+    rows=api(key,"/volumes",until=until)
     require(isinstance(rows,list) and all(isinstance(x,dict) and isinstance(x.get("name"),str) and isinstance(x.get("id"),str) for x in rows),"invalid volume listing")
     return rows if vid is None else [x for x in rows if x["id"]==vid]
 def write_receipt(data,path=None):
     path=RECEIPT if path is None else path
     t=path.with_suffix(".tmp");t.write_text(json.dumps(data,indent=2));t.replace(path)
-def find_owned(key,rec):
-    rows=[x for x in listing(key,None) if x["name"]==VOLUME_NAME]
+def find_owned(key,rec,until=None):
+    rows=[x for x in listing(key,None,until) if x["name"]==VOLUME_NAME]
     require(len(rows)<=1,"duplicate volume name; inspect account")
     if not rows:return None
     row=rows[0];vid=canonical_uuid(row["id"])
@@ -203,17 +205,19 @@ def wait_ready(key,rec,path):
     Run 52963457725 got 404 within three seconds of creation. Only here, only
     for the volume that stays in our listing, a 404 means "not yet". A missing
     route never becomes ready, and nothing is uploaded before a real 200.
+    One deadline covers every request, retry, listing and pause.
     """
-    started=time.monotonic();rec["ready_polls"]=0
+    started=time.monotonic();until=started+READY_S;rec["ready_polls"]=0
     while True:
         rec["ready_polls"]+=1
         try:
-            d=api(key,f"/volumes/{rec['volume_id']}/files?"+urllib.parse.urlencode({"prefix":path.rsplit("/",1)[0]+"/","limit":1000}))
+            d=api(key,f"/volumes/{rec['volume_id']}/files?"+urllib.parse.urlencode({"prefix":path.rsplit("/",1)[0]+"/","limit":1000}),until=until)
             require(isinstance(d,dict) and isinstance(d.get("files"),list),"incomplete listing")
+            require(time.monotonic()<until,"volume ready too late, nothing uploaded")
             return
         except HTTPFailure as e:
-            if e.status!=404 or e.reason=="route_missing" or time.monotonic()-started>=READY_S:raise
-            require(find_owned(key,rec) is not None,"created volume left the listing")
+            if e.status!=404 or e.reason=="route_missing" or time.monotonic()+3>=until:raise
+            require(find_owned(key,rec,until) is not None,"created volume left the listing")
         finally:rec["ready_wait_s"]=round(time.monotonic()-started,1);write_receipt(rec)
         time.sleep(3)
 
@@ -226,10 +230,18 @@ def check_file(key,vid,path,size,absent=False):
         if (not matches if absent else len(matches)==1 and matches[0].get("size")==size):return
         if not absent and attempt<2:time.sleep(2)
     raise ValueError("unexpected object size/presence")
+# The CI key sees only its own pods, so require_detached cannot prove that no
+# other pod of the account uses the volume. Only a reviewed change that adds a
+# verified account-visible read credential may turn this on.
+ACCOUNT_WIDE_PROOF=False
+class ManualDeletion(RuntimeError):
+    def __init__(self):super().__init__("no account-wide attachment proof; the owner deletes the volume in the dashboard")
+
 def delete_owned(key,rec,expired=False):
     row=poll_owned(key,rec)
     if row is None:return "unconfirmed"
     if expired:require(now()>=parse_time(row["created_at"])+dt.timedelta(days=7),"not expired")
+    if not ACCOUNT_WIDE_PROOF:raise ManualDeletion()
     require_detached(key,row)
     vid=canonical_uuid(row["id"]);api(key,f"/volumes/{vid}","DELETE")
     consecutive=0
@@ -279,8 +291,8 @@ def stage(key,run):
         rec["failed_in"]=rec["state"];rec["state"]="failed";rec["error"]=safe_error(e);write_receipt(rec);raise
 
 def safe_error(e):
-    # HTTPFailure is built from our own words; other messages stay private.
-    return str(e) if isinstance(e,HTTPFailure) else type(e).__name__
+    # These two are built from our own words; other messages stay private.
+    return str(e) if isinstance(e,(HTTPFailure,ManualDeletion)) else type(e).__name__
 
 def cleanup_failed(key,run):
     if not RECEIPT.is_file():return
@@ -328,5 +340,5 @@ if __name__=="__main__":
         else: r=purge(key,vid,a.source_run);write_receipt(r);print(r["cleanup"])
     except Exception as e:
         # Never print presigned URLs/keys or remote error body.
-        print("Cache job failed:",type(e).__name__,str(e) if isinstance(e,HTTPFailure) else "check bounded receipt",file=sys.stderr)
+        print("Cache job failed:",type(e).__name__,str(e) if isinstance(e,(HTTPFailure,ManualDeletion)) else "check bounded receipt",file=sys.stderr)
         sys.exit(1)

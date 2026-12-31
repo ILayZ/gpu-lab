@@ -79,12 +79,22 @@ pods, so with that key this is not an account-wide proof. All staging, consumer 
 purge must use the same serialized group; do not attach manually during
 cleanup.
 After creation `wait_ready` polls only GET /volumes/{id}/files, every 3 seconds
-for at most 60, until it answers 200. Only there a 404 means "not yet", and only
+for at most 60, until it answers 200. That one deadline covers every request,
+retry, listing and pause; a 200 after it does not start an upload. Only there a 404 means "not yet", and only
 while the volume stays in our listing; a missing route, 403 or a 404 anywhere
 else fails at once. Uploads start once, after that 200. The receipt records
 `failed_in`, `error` and `cleanup_error` as method, path without ID, status and
 one of `route_missing`, `volume_not_found`, `unclassified`; provider text is
-never copied. Why run 52963457725 got its 404 is not known yet: this wait tests
+never copied.
+
+**No automatic deletion for now.** `ACCOUNT_WIDE_PROOF` is off: the CI key sees
+only its own pods and lacks the Manage scope, so cleanup and purge stop before
+DELETE, record `unconfirmed` and ask the owner to delete the volume in the
+dashboard. Running purge afterwards confirms that the volume is gone. Older
+text here about automatic removal applies only once a reviewed change adds a
+verified account-visible read credential.
+
+ Why run 52963457725 got its 404 is not known yet: this wait tests
 one explanation. Its 403 is explained: deleting a volume needs a key with the
 Manage scope, which the CI key does not have, so after a failure the owner must
 delete the volume in the dashboard until a separate decision about keys.

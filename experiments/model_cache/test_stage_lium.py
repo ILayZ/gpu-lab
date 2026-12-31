@@ -24,11 +24,13 @@ class StageTests(unittest.TestCase):
         row=record()
         with patch.object(s,"listing",return_value=[row]),patch.object(s,"api") as api,self.assertRaises(ValueError):s.purge("fake",VID,"123")
         api.assert_not_called()
+    @patch.object(s,"ACCOUNT_WIDE_PROOF",True)
     def test_expired_exact_delete(self):
         created=(s.now()-dt.timedelta(days=7,seconds=1)).isoformat();row=record(created=created)
         with patch.object(s,"listing",side_effect=[[row],[row],[],[]]),patch.object(s,"api",return_value=[]) as api,patch.object(s.time,"sleep"):
             r=s.purge("fake",VID,"123");self.assertEqual(r["cleanup"],"verified_absent")
         self.assertEqual([c.args for c in api.call_args_list],[("fake","/pods"),("fake",f"/volumes/{VID}","DELETE")])
+    @patch.object(s,"ACCOUNT_WIDE_PROOF",True)
     def test_attached_volume_not_deleted(self):
         row=record(created=(s.now()-dt.timedelta(days=8)).isoformat())|{"pod":{"id":"something"}}
         with patch.object(s,"listing",return_value=[row]),patch.object(s,"api") as api,self.assertRaises(ValueError):s.purge("fake",VID,"123")
@@ -46,7 +48,7 @@ class StageTests(unittest.TestCase):
         blob=b"test-public-weight"
         obj=Object("example/model","a"*40,"a.gguf",len(blob),hashlib.sha256(blob).hexdigest())
         m=manifest([obj]);row=record();uploaded=[];api_calls=[]
-        def fake_api(key,path,method="GET",body=None):
+        def fake_api(key,path,method="GET",body=None,until=None):
             api_calls.append((method,path))
             if path=="/volumes" and method=="POST":return row
             if path=="/pods" and method=="GET":return []
@@ -127,6 +129,7 @@ class StageTests(unittest.TestCase):
         with patch.object(s.API_OPENER,"open",side_effect=urllib.error.URLError("reset")) as op,patch.object(s.time,"sleep"),self.assertRaises(s.TransientTransport):
             s.api("fake","/volumes")
         self.assertEqual(op.call_count,3)
+    @patch.object(s,"ACCOUNT_WIDE_PROOF",True)
     def test_multi_attachment_cross_check(self):
         row=record(created=(s.now()-dt.timedelta(days=8)).isoformat())
         for pods in ([{"id":"other","volume":{"id":VID}}],[{"id":"unknown"}],None):
@@ -144,14 +147,16 @@ class StageTests(unittest.TestCase):
             if isinstance(reply,tuple):raise urllib.error.HTTPError(req.full_url,reply[0],"",{},io.BytesIO(reply[1]))
             r=io.BytesIO(json.dumps(reply).encode());r.status=200;return r
         return calls,open_
-    def run_stage(self,files,delete=None):
+    def run_stage(self,files,delete=None,volumes=None,proof=True,error=s.HTTPFailure):
         """stage() then cleanup_failed() with a fake clock; files answers GET .../files."""
         blob=b"x"*10;obj=Object("example/model","a"*40,"a.gguf",10,hashlib.sha256(blob).hexdigest());state={"rows":[],"t":0.0}
         def replies(method,path):
-            if path=="/volumes" and method=="GET":return state["rows"]
+            if path=="/volumes" and method=="GET":
+                if volumes:volumes(state)
+                return state["rows"]
             if path=="/volumes":state["rows"]=[record()];return state["rows"][0]
             if path=="/pods":return []
-            if "/files?" in path:return files(state["t"])
+            if "/files?" in path:return files(state["t"],state) if files.__code__.co_argcount>1 else files(state["t"])
             if method=="DELETE":
                 if delete:return delete
                 state["rows"]=[];return {}
@@ -160,10 +165,10 @@ class StageTests(unittest.TestCase):
         def sleep(n):state["t"]+=n
         with tempfile.TemporaryDirectory() as d,contextlib.redirect_stderr(io.StringIO()) as err:
             p=Path(d)/"r.json"
-            with patch.object(s,"RECEIPT",p),patch.object(s,"scoped_pins",return_value=([obj],manifest([obj]))),patch.object(s,"verify_tariff",return_value=.000014),patch.object(s.API_OPENER,"open",side_effect=open_),patch.object(s.time,"sleep",side_effect=sleep),patch.object(s.time,"monotonic",side_effect=lambda:state["t"]):
-                with self.assertRaises(s.HTTPFailure):s.stage("fake","123")
+            with patch.object(s,"RECEIPT",p),patch.object(s,"scoped_pins",return_value=([obj],manifest([obj]))),patch.object(s,"verify_tariff",return_value=.000014),patch.object(s,"ACCOUNT_WIDE_PROOF",proof),patch.object(s.API_OPENER,"open",side_effect=open_),patch.object(s.time,"sleep",side_effect=sleep),patch.object(s.time,"monotonic",side_effect=lambda:state["t"]):
+                with self.assertRaises(error):s.stage("fake","123")
                 try:s.cleanup_failed("fake","123")
-                except s.HTTPFailure:pass
+                except (s.HTTPFailure,s.ManualDeletion):pass
             text=p.read_text();self.assertNotIn("SECRET",text+err.getvalue());return json.loads(text),calls,err.getvalue()
     def test_new_volume_may_answer_404_until_ready(self):
         # Ready after ten seconds: exactly one upload request follows.
@@ -172,7 +177,7 @@ class StageTests(unittest.TestCase):
         self.assertEqual((rec["ready_polls"],rec["ready_wait_s"]),(5,12.0));self.assertEqual(calls.count(("POST","/volumes/ID/uploads")),1);self.assertEqual(calls.count(("POST","/volumes")),1)
         self.assertEqual(rec["cleanup"],"verified_absent")
     def test_permanent_404_missing_route_and_403_never_upload(self):
-        for reply,polls,error in [((404,b'{"detail":"Volume not found"}'),21,"404 (volume_not_found)"),((404,b"<html>SECRET</html>"),21,"404 (unclassified)"),((404,b'{"detail":"Not Found"}'),1,"404 (route_missing)"),((403,b'{"detail":"SECRET key name"}'),1,"403 (unclassified)")]:
+        for reply,polls,error in [((404,b'{"detail":"Volume not found"}'),20,"404 (volume_not_found)"),((404,b"<html>SECRET</html>"),20,"404 (unclassified)"),((404,b'{"detail":"Not Found"}'),1,"404 (route_missing)"),((403,b'{"detail":"SECRET key name"}'),1,"403 (unclassified)")]:
             with self.subTest(error=error):
                 rec,calls,_=self.run_stage(lambda t:reply)
                 self.assertEqual(rec["error"],"volume API GET /volumes/{id}/files: HTTP "+error);self.assertEqual(rec["ready_polls"],polls)
@@ -181,4 +186,35 @@ class StageTests(unittest.TestCase):
         rec,calls,err=self.run_stage(lambda t:(403,b"{}"),delete=(403,b"SECRET"))
         self.assertEqual((rec["cleanup"],rec["cleanup_error"]),("unconfirmed","volume API DELETE /volumes/{id}: HTTP 403 (unclassified)"))
         self.assertEqual(calls.count(("DELETE","/volumes/ID")),1);self.assertIn("owner must delete it",err)
+    def test_one_deadline_covers_requests_listings_and_success(self):
+        upload=("POST","/volumes/ID/uploads")
+        def late(t,state):state["t"]+=61;return {"files":[]}
+        rec,calls,_=self.run_stage(late,error=ValueError)
+        self.assertNotIn(upload,calls);self.assertEqual((rec["error"],rec["ready_polls"]),("ValueError",1))
+        # A 404, then a volume listing that eats the rest of the minute.
+        def slow(state):
+            if state.get("asked"):state["t"]+=58
+        def missing(t,state):state["asked"]=True;return (404,b'{"detail":"Volume not found"}')
+        rec,calls,_=self.run_stage(missing,volumes=slow,error=(s.HTTPFailure,ValueError))
+        self.assertNotIn(upload,calls);self.assertLessEqual(rec["ready_polls"],2)
+        # Server errors: the inner retries stop at the same deadline.
+        def broken(t,state):state["t"]+=25;return (502,b"")
+        rec,calls,_=self.run_stage(broken,error=(s.HTTPFailure,ValueError))
+        self.assertNotIn(upload,calls);self.assertLessEqual(rec["ready_wait_s"],80)
+    def test_read_timeout_never_exceeds_the_remaining_time(self):
+        seen=[]
+        def once(key,path,method,body,timeout=30):seen.append(timeout);return []
+        with patch.object(s,"api_once",side_effect=once),patch.object(s.time,"monotonic",return_value=100.0):
+            s.api("fake","/volumes",until=104.0);s.api("fake","/volumes");s.api("fake","/volumes","POST",{})
+            with self.assertRaises(ValueError):s.api("fake","/volumes",until=99.0)
+            with self.assertRaises(ValueError):s.api("fake","/volumes","POST",{},until=200.0)
+        self.assertEqual(seen,[4.0,15,30])
+    def test_no_automatic_deletion_without_account_wide_proof(self):
+        self.assertFalse(s.ACCOUNT_WIDE_PROOF)
+        rec,calls,err=self.run_stage(lambda t:(403,b"{}"),proof=False)
+        self.assertNotIn(("DELETE","/volumes/ID"),calls);self.assertEqual(rec["cleanup"],"unconfirmed");self.assertIn("owner deletes",rec["cleanup_error"]);self.assertIn("owner must delete it",err)
+        row=record(created=(s.now()-dt.timedelta(days=8)).isoformat())
+        with patch.object(s,"listing",return_value=[row]),patch.object(s,"api") as api,self.assertRaises(s.ManualDeletion):s.purge("fake",VID,"123")
+        api.assert_not_called()
+        with patch.object(s,"listing",return_value=[]),patch.object(s.time,"sleep"):self.assertEqual(s.purge("fake",VID,"123")["cleanup"],"absent_after_repeated_listings")
 if __name__=="__main__":unittest.main()
