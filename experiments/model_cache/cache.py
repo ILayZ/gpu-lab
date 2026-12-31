@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 
 CHUNK=4*1024*1024
-MAX_PART=128*1024*1024
+MAX_PART=512*1024*1024
 MAX_OBJECT=1<<40
 MAX_PILOT_BYTES=33_000_000_000
 
