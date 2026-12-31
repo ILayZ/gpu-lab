@@ -545,6 +545,15 @@ def secure_birefnet_node_quote(matching,key,receipt):
         raise RuntimeError("secure BiRefNet only")
     confirmed=[]
     diagnostics=[]
+    fixed_reasons={
+        "exact quote identity unverified","exact quote cost unverified","quote lines missing",
+        "compute line unverified","unexpected additional charges","exact quote resources unverified",
+        "unknown driver for default image check","default image unverified; no rent",
+        "6.49GB template not verified cached; no rent",
+    }
+    def record_diagnostics():
+        if receipt is not None:receipt["exact_node_quote_candidates"]=diagnostics
+        print("Exact read-only node quote candidates:",json.dumps(diagnostics,allow_nan=False),flush=True)
     for n in matching[:3]:
         node=canonical_uuid(n.get("id"))
         if node is None or n.get("tier")!="secure" or list(rejections(n)):
@@ -578,10 +587,17 @@ def secure_birefnet_node_quote(matching,key,receipt):
             verify_birefnet_image(candidate,key,temp)
             confirmed.append((candidate,temp["image_preflight"],{"mode":"exact_node_get","hours":1,"gpu_count":1,"total_usd":total,"allocated_ram_gb":allocation["ram_gb"],"allocated_local_volume_gb":allocation["local_volume_gb"],"allocated_storage_gb":allocation["storage_gb"],"reservation":False}))
             diagnostics.append({"node":node,"status":"usable","rate":rate})
-        except (RuntimeError,LiumAPIError,ValueError,TypeError,KeyError) as err:
-            # No remote response strings/keys emitted.
-            diagnostics.append({"node":node,"status":"rejected","phase":phase,"reason":type(err).__name__})
-    if receipt is not None:receipt["exact_node_quote_candidates"]=diagnostics
+        except LiumAPIError as err:
+            # diagnostic() retains only the sanitized provider status/code/ID.
+            diagnostics.append({"node":node,"status":"rejected","phase":phase,"reason":"provider HTTP refusal",**err.diagnostic()})
+            if err.status in (401,403):
+                record_diagnostics()
+                raise
+        except (RuntimeError,ValueError,TypeError,KeyError,urllib.error.URLError,TimeoutError) as err:
+            # Only known local constant messages; never remote response text.
+            reason=str(err) if type(err) is RuntimeError and str(err) in fixed_reasons else type(err).__name__
+            diagnostics.append({"node":node,"status":"rejected","phase":phase,"reason":reason})
+    record_diagnostics()
     if not confirmed:raise RuntimeError("no exact secure GPU quote with verified allocation and cached image; no rent")
     chosen,cache,info=min(confirmed,key=lambda x:offer_order(x[0]))
     if receipt is not None:receipt.update(image_preflight=cache,exact_node_quote=info)

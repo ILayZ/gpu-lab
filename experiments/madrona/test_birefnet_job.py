@@ -80,6 +80,26 @@ exit 0
             self.assertEqual(api.call_count,2)
         with patch.object(job,"api",side_effect=[feed,q,default,good|{"is_cached_template":False}]),self.assertRaisesRegex(RuntimeError,"no exact secure GPU quote"):
             job.select_live_offer("pub","123",1,set(),"key",{})
+    def test_direct_quote_redacted_failure_diagnostics(self):
+        a,b="00000000-0000-4000-8000-000000000001","00000000-0000-4000-8000-000000000002"
+        feed={"count":2,"nodes":[self.node|{"id":a,"gpu_driver":"615.71.09"},self.node|{"id":b,"gpu_driver":"615.71.09"}]}
+        for status in (401,403):
+            receipt={}
+            with patch.object(job,"api",side_effect=[feed,job.LiumAPIError(status,"GET")]) as api,patch("builtins.print") as out,self.assertRaises(job.LiumAPIError):
+                job.select_live_offer("pub","123",1,set(),"key",receipt)
+            self.assertEqual(api.call_count,2);self.assertEqual(receipt["exact_node_quote_candidates"][0]["http_status"],status)
+            self.assertTrue(any("Exact read-only node quote candidates" in str(x) for x in out.call_args_list))
+        receipt={}
+        with patch.object(job,"api",side_effect=[feed,job.LiumAPIError(404,"GET"),job.LiumAPIError(503,"GET")]) as api,patch("builtins.print") as out,self.assertRaisesRegex(RuntimeError,"no exact secure"):
+            job.select_live_offer("pub","123",1,set(),"key",receipt)
+        self.assertEqual([x["http_status"] for x in receipt["exact_node_quote_candidates"]],[404,503])
+        self.assertEqual(api.call_count,3);self.assertTrue(any("Exact read-only node quote candidates" in str(x) for x in out.call_args_list))
+        for err,expected in [(RuntimeError("remote PRIVATE_TEXT"),"RuntimeError"),(RuntimeError("compute line unverified"),"compute line unverified")]:
+            receipt={}
+            with patch.object(job,"api",side_effect=[feed,err,err]),patch("builtins.print") as out,self.assertRaisesRegex(RuntimeError,"no exact secure"):
+                job.select_live_offer("pub","123",1,set(),"key",receipt)
+            self.assertEqual(receipt["exact_node_quote_candidates"][0]["reason"],expected)
+            self.assertNotIn("PRIVATE_TEXT",str(out.call_args_list))
     def test_validator_rejects_cpu_and_wrong_input(self):
         spec=importlib.util.spec_from_file_location("validator", job.HERE/"validate.py")
         v=importlib.util.module_from_spec(spec);spec.loader.exec_module(v)
