@@ -1,4 +1,4 @@
-import os, unittest, tempfile, json, importlib.util
+import os, unittest, tempfile, json, importlib.util, shutil, subprocess
 from pathlib import Path
 from unittest.mock import patch
 import lium_job as job
@@ -26,16 +26,36 @@ class BiRefNetSelection(unittest.TestCase):
     def test_billable_large_image_gate(self):
         offer=self.node|{"gpu_driver":"615.71.09"}
         default=[{"docker_image":"daturaai/pytorch","docker_image_tag":job.TAG,"pre_pull":False}]
-        with patch.object(job,"api",return_value=default):
-            receipt={};job.verify_birefnet_image(offer,"fake",receipt)
-            self.assertEqual(receipt["image_preflight"]["billable_image_pull_bytes"],0)
         nondefault=[{"docker_image":"daturaai/pytorch","docker_image_tag":"cuda13","pre_pull":False}]
         good={"is_cached_template":True,"docker_image_size":6491891139,"estimated_seconds":20,"is_slow_machine":False}
-        with patch.object(job,"api",side_effect=[nondefault,good]):
-            receipt={};job.verify_birefnet_image(offer,"fake",receipt);self.assertEqual(receipt["image_preflight"]["mode"],"provider_reports_cached_template")
-        for change in ({"is_cached_template":False},{"estimated_seconds":None},{"docker_image_size":None},{"is_slow_machine":True},{"estimated_seconds":121}):
-            with patch.object(job,"api",side_effect=[nondefault,good|change]),self.assertRaisesRegex(RuntimeError,"not verified cached"):
-                job.verify_birefnet_image(offer,"fake",{})
+        for defaults,expected in [(default,True),(nondefault,False)]:
+            with patch.object(job,"api",side_effect=[defaults,good]) as api:
+                receipt={};job.verify_birefnet_image(offer,"fake",receipt)
+                self.assertEqual(api.call_count,2)
+                self.assertEqual(receipt["image_preflight"]["mode"],"provider_reports_cached_template")
+                self.assertIs(receipt["image_preflight"]["matches_default"],expected)
+                self.assertNotIn("billable_image_pull_bytes",receipt["image_preflight"])
+            for change in ({"is_cached_template":False},{"estimated_seconds":None},{"docker_image_size":None},{"is_slow_machine":True},{"estimated_seconds":121}):
+                with patch.object(job,"api",side_effect=[defaults,good|change]),self.assertRaisesRegex(RuntimeError,"not verified cached"):
+                    job.verify_birefnet_image(offer,"fake",{})
+    def test_runner_continues_after_model_failure(self):
+        with tempfile.TemporaryDirectory() as t:
+            d=Path(t);shutil.copy(job.HERE/"run.sh",d/"run.sh")
+            (d/"preflight-cuda.sh").write_text("#!/bin/sh\nexit 0\n")
+            fake=d/"python";fake.write_text("""#!/bin/sh
+[ "$1" != -u ] || shift
+if [ "$1" = synthetic_bench.py ]; then
+  echo "$3" >> calls
+  [ "$3" != v2-lite ] || exit 17
+fi
+exit 0
+""")
+            fake.chmod(0o755)
+            smi=d/"nvidia-smi";smi.write_text("#!/bin/sh\necho sample\n");smi.chmod(0o755)
+            result=subprocess.run(["bash",str(d/"run.sh"),"cuda","RTX 3060"],env=os.environ|{"PATH":str(d)+":"+os.environ["PATH"]},capture_output=True,timeout=10)
+            self.assertNotEqual(result.returncode,0)
+            self.assertEqual((d/"calls").read_text().splitlines(),["v2-lite","v1","isnet"])
+            self.assertIn(b"model=v2-lite exit=17",result.stdout)
     def test_native_alternative_is_not_allocation_proof(self):
         a,b=("00000000-0000-4000-8000-000000000001","00000000-0000-4000-8000-000000000002")
         feed={"count":2,"nodes":[self.node|{"id":a},self.node|{"id":b,"tier":"spot"}]}
@@ -52,13 +72,17 @@ class BiRefNetSelection(unittest.TestCase):
             (d/"resources.json").write_text(json.dumps(hw));(d/"gpu.csv").write_text("sample")
             rows=[{"case":i,"round":j,"iou":.9,"mae":.1,"boundary_f1_2px":.8,"e2e_s":.2} for i in range(6) for j in range(3)]
             for model,digest in v.PINS.items():
-                engine={"engine":"ONNX Runtime 1.26.0","providers":["CUDAExecutionProvider"],"kernel_provider_counts":{"CUDAExecutionProvider":42}} if model=="v2-lite" else {"engine":"PyTorch 2.11.0+cu128","device":"cuda","gpu_name":"NVIDIA GeForce RTX 3060","peak_allocated_bytes":100000}
-                r={"model":model,"device":"cuda","sha256":digest,"input_hashes":v.HASHES,"cases":6,"warmups":3,"rounds":3,"rows":rows,"engine":engine}
+                engine={"engine":"ONNX Runtime 1.26.0","providers":["CUDAExecutionProvider"],"kernel_provider_counts":{"CUDAExecutionProvider":42},"timing_profiling_enabled":False,"profile_forwards":1,"cpu_heavy_ops":[]} if model=="v2-lite" else {"engine":"PyTorch 2.11.0+cu128","device":"cuda","gpu_name":"NVIDIA GeForce RTX 3060","peak_allocated_bytes":100000}
+                r={"status":"passed","failure":None,"model":model,"device":"cuda","sha256":digest,"input_hashes":v.HASHES,"cases":6,"warmups":3,"rounds":3,"rows":rows,"engine":engine}
                 (d/(model+".json")).write_text(json.dumps(r))
             v.validate(d,"RTX 3060")
             p=d/"v2-lite.json";r=json.loads(p.read_text());r["device"]="cpu";p.write_text(json.dumps(r))
             with self.assertRaises(ValueError):v.validate(d,"RTX 3060")
             r["device"]="cuda";r["input_hashes"]=[];p.write_text(json.dumps(r))
+            with self.assertRaises(ValueError):v.validate(d,"RTX 3060")
+            r["input_hashes"]=v.HASHES;r["status"]="failed";p.write_text(json.dumps(r))
+            with self.assertRaises(ValueError):v.validate(d,"RTX 3060")
+            r["status"]="passed";r["engine"]["cpu_heavy_ops"]=["MatMul"];p.write_text(json.dumps(r))
             with self.assertRaises(ValueError):v.validate(d,"RTX 3060")
     def test_protected_dispatch_scope(self):
         env={"CONFIRM":job.CONFIRM,"GITHUB_REPOSITORY":"ILayZ/gpu-lab","GITHUB_REF":"refs/heads/main","GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"321","GITHUB_WORKFLOW_REF":"ILayZ/gpu-lab/.github/workflows/birefnet-gpu.yml@refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_ACTOR":"ILayZ","GITHUB_TRIGGERING_ACTOR":"ILayZ","LIUM_API_KEY":"fake"}

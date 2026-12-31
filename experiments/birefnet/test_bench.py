@@ -1,4 +1,7 @@
-import unittest, hashlib
+import unittest, hashlib, json, tempfile, sys, types
+from pathlib import Path
+from unittest.mock import patch, Mock
+import synthetic_bench as bench
 import numpy as np
 from synthetic_bench import make_case, metrics, norm
 class TestSynthetic(unittest.TestCase):
@@ -24,4 +27,42 @@ class TestSynthetic(unittest.TestCase):
         a,_=make_case(0)
         for k in ["v2-lite","v1","isnet"]:
             x=norm(a,k);self.assertEqual(x.shape,(1,3,1024,1024));self.assertEqual(x.dtype,np.float32)
+    def test_failed_placement_preserves_timing_receipt(self):
+        engine={"cpu_heavy_ops":["MatMul"]}
+        def finish():raise RuntimeError("CPU heavy fallback")
+        with tempfile.TemporaryDirectory() as t, patch.object(bench,"load",return_value=(lambda a:np.zeros((1024,1024),np.float32),engine,finish)):
+            p=Path(t)/"failed.json"
+            with self.assertRaisesRegex(RuntimeError,"CPU heavy fallback"):bench.run("v2-lite","cuda",1,1,1,1,p)
+            r=json.loads(p.read_text())
+            self.assertEqual(r["status"],"failed");self.assertEqual(r["failure"]["stage"],"placement_validation")
+            self.assertEqual(len(r["rows"]),1);self.assertEqual(r["engine"]["cpu_heavy_ops"],["MatMul"])
+            self.assertGreater(r["p50_s"],0)
+    def test_ort_profile_is_separate_from_timing(self):
+        sessions=[]
+        with tempfile.TemporaryDirectory() as t:
+            profile=Path(t)/"profile.json"
+            profile.write_text(json.dumps([{"cat":"Node","name":"conv_kernel_time","args":{"provider":"CUDAExecutionProvider","op_name":"Conv"}}]))
+            class Session:
+                def __init__(self,path,sess_options,providers):
+                    self.profile=sess_options.enable_profiling;self.calls=0;sessions.append(self)
+                def disable_fallback(self):pass
+                def get_providers(self):return ["CUDAExecutionProvider","CPUExecutionProvider"]
+                def get_inputs(self):return [types.SimpleNamespace(name="input")]
+                def run(self,*args):self.calls+=1;return [np.zeros((1,1,1024,1024),np.float32)]
+                def end_profiling(self):return str(profile)
+            ort=types.SimpleNamespace(SessionOptions=types.SimpleNamespace,InferenceSession=Session,
+                __version__="1.26.0",get_available_providers=lambda:["CUDAExecutionProvider"],preload_dlls=Mock())
+            torch=types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda:True))
+            with patch.dict(sys.modules,{"onnxruntime":ort,"torch":torch}),patch.object(bench,"sha",return_value=bench.WEIGHTS["v2-lite"][1]):
+                p=Path(t)/"ok.json";bench.run("v2-lite","cuda",1,1,2,2,p)
+            r=json.loads(p.read_text())
+            self.assertEqual([(x.profile,x.calls) for x in sessions],[(False,4),(True,1)])
+            self.assertFalse(r["engine"]["timing_profiling_enabled"]);self.assertEqual(r["engine"]["profile_forwards"],1)
+            self.assertEqual(r["status"],"passed");self.assertFalse(profile.exists())
+    def test_load_failure_receipt(self):
+        with tempfile.TemporaryDirectory() as t, patch.object(bench,"load",side_effect=RuntimeError("bad weight")):
+            p=Path(t)/"failed.json"
+            with self.assertRaisesRegex(RuntimeError,"bad weight"):bench.run("v1","cuda",1,1,1,1,p)
+            r=json.loads(p.read_text())
+            self.assertEqual(r["failure"]["stage"],"load");self.assertEqual(r["rows"],[])
 if __name__=="__main__":unittest.main()

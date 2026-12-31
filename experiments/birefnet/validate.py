@@ -23,10 +23,10 @@ def validate(dest,gpu):
         require(finite(hw.get(field),lo,10**18),"resource lower bound")
     for model,digest in PINS.items():
         r=json.loads((d/(model+".json")).read_text())
-        require(r.get("model")==model and r.get("device")=="cuda" and r.get("sha256")==digest and r.get("input_hashes")==HASHES and r.get("cases")==6 and r.get("warmups")==3 and r.get("rounds")==3,"wrong run")
+        require(r.get("status")=="passed" and r.get("failure") is None and r.get("model")==model and r.get("device")=="cuda" and r.get("sha256")==digest and r.get("input_hashes")==HASHES and r.get("cases")==6 and r.get("warmups")==3 and r.get("rounds")==3,"wrong run")
         eng=r.get("engine",{})
         if model=="v2-lite":
-            require(eng.get("engine")=="ONNX Runtime 1.26.0" and eng.get("providers",[])[0:1]==["CUDAExecutionProvider"] and finite(eng.get("kernel_provider_counts",{}).get("CUDAExecutionProvider"),1,10**9),"ORT GPU proof missing")
+            require(eng.get("engine")=="ONNX Runtime 1.26.0" and eng.get("providers",[])[0:1]==["CUDAExecutionProvider"] and eng.get("timing_profiling_enabled") is False and eng.get("profile_forwards")==1 and eng.get("cpu_heavy_ops")==[] and finite(eng.get("kernel_provider_counts",{}).get("CUDAExecutionProvider"),1,10**9),"ORT GPU proof missing")
         else:
             require(eng.get("engine")=="PyTorch 2.11.0+cu128" and eng.get("device")=="cuda" and normalized(eng.get("gpu_name",""))==gpu and finite(eng.get("peak_allocated_bytes"),1,10**12),"torch GPU proof missing")
         rows=r.get("rows",[])

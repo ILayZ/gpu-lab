@@ -76,28 +76,36 @@ def load(model,device,threads):
     if sha(path)!=WEIGHTS[model][1]:raise ValueError("checkpoint hash mismatch")
     if model=="v2-lite":
         import onnxruntime as ort
-        so=ort.SessionOptions();so.intra_op_num_threads=threads;so.inter_op_num_threads=1
         if device=="cuda":
             import torch
             if not torch.cuda.is_available():raise RuntimeError("CUDA unavailable")
             if "CUDAExecutionProvider" not in ort.get_available_providers():raise RuntimeError("CUDA EP unavailable")
             ort.preload_dlls(cuda=True,cudnn=True,msvc=False)
-            # Some shape/index operators are intentionally assigned CPU by ORT.
-            # Refuse run-time fallback and verify actual kernel placement below.
-            so.enable_profiling=True
-            so.profile_file_prefix=str(ROOT/"ort-profile")
             providers=[("CUDAExecutionProvider",{"use_tf32":"0"}),"CPUExecutionProvider"]
         else:providers=["CPUExecutionProvider"]
-        session=ort.InferenceSession(str(path),sess_options=so,providers=providers)
-        session.disable_fallback()
-        if session.get_providers()[0]!=("CUDAExecutionProvider" if device=="cuda" else "CPUExecutionProvider"):raise RuntimeError("backend mismatch")
+        def make_session(profile=False):
+            so=ort.SessionOptions();so.intra_op_num_threads=threads;so.inter_op_num_threads=1
+            so.enable_profiling=profile
+            if profile:so.profile_file_prefix=str(ROOT/"ort-profile")
+            sess=ort.InferenceSession(str(path),sess_options=so,providers=providers)
+            sess.disable_fallback()
+            if sess.get_providers()[0]!=("CUDAExecutionProvider" if device=="cuda" else "CPUExecutionProvider"):raise RuntimeError("backend mismatch")
+            return sess
+        session=make_session()
         def predict(a):return sigmoid(session.run(None,{session.get_inputs()[0].name:a})[0][0,0])
-        details={"engine":"ONNX Runtime "+ort.__version__,"providers":session.get_providers()}
+        details={"engine":"ONNX Runtime "+ort.__version__,"providers":session.get_providers(),"timing_profiling_enabled":False}
         def finish():
+            nonlocal session
             if device!="cuda":return
-            path=Path(session.end_profiling())
+            # Release the timed session before creating the diagnostic session.
+            # Only one untimed forward is profiled, never a latency sample.
+            session=None
+            session=make_session(profile=True)
+            profile_path=None
             try:
-                events=json.loads(path.read_text())
+                try:predict(norm(make_case(0)[0],model))
+                finally:profile_path=Path(session.end_profiling())
+                events=json.loads(profile_path.read_text())
                 counts={}
                 cpu_heavy=[]
                 for e in events:
@@ -106,9 +114,11 @@ def load(model,device,threads):
                     if provider not in ("CUDAExecutionProvider","CPUExecutionProvider"):raise ValueError("unrecognized node placement")
                     counts[provider]=counts.get(provider,0)+1
                     if provider=="CPUExecutionProvider" and op in {"Conv","FusedConv","ConvTranspose","MatMul","Gemm","Attention","MultiHeadAttention","FusedMatMul","MatMulInteger","QLinearConv"}:cpu_heavy.append(op)
+                details.update(kernel_provider_counts=counts,cpu_heavy_ops=sorted(set(cpu_heavy)),profile_forwards=1)
                 if counts.get("CUDAExecutionProvider",0)<1 or cpu_heavy:raise RuntimeError("no CUDA kernels or CPU heavy kernel fallback")
-                details["kernel_provider_counts"]=counts
-            finally:path.unlink(missing_ok=True)
+            finally:
+                session=None
+                if profile_path is not None:profile_path.unlink(missing_ok=True)
         return predict,details,finish
     import torch
     torch.set_num_threads(threads)
@@ -147,22 +157,31 @@ def load(model,device,threads):
             if details["peak_allocated_bytes"]<=0:raise RuntimeError("no GPU allocation")
     return predict,details,finish
 def run(model,device,cases,threads,warmups,rounds,out):
-    start=time.monotonic();predict,engine,finish=load(model,device,threads);load_sec=time.monotonic()-start
-    inputs=[make_case(i) for i in range(cases)]
-    for _ in range(warmups):predict(norm(inputs[0][0],model))
-    hashes=[hashlib.sha256(rgb.tobytes()+gt.tobytes()).hexdigest() for rgb,gt in inputs]
-    rows=[]
-    for r in range(rounds):
-        for i,(rgb,gt) in enumerate(inputs):
-            t=time.perf_counter();prob=predict(norm(rgb,model));elapsed=time.perf_counter()-t
-            row={"case":i,"round":r,"e2e_s":elapsed,**metrics(prob,gt)}
-            print(json.dumps(row),flush=True);rows.append(row)
-    finish()
-    report={"scope":"original synthetic diagnostic; not DIS5K or paper reproduction","model":model,"engine":engine,"device":device,"threads":threads,"load_s":load_sec,"peak_rss_mib":resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,"sha256":WEIGHTS[model][1],"warmups":warmups,"rounds":rounds,"cases":cases,"rows":rows,"input_hashes":hashes}
-    report["means"]={k:float(np.mean([x[k] for x in rows])) for k in ("iou","mae","boundary_f1_2px")}
-    report["p50_s"],report["p95_s"]=map(float,np.percentile([x["e2e_s"] for x in rows],[50,95]))
+    start=time.monotonic();engine={};rows=[];hashes=[];load_sec=None;failure=None;stage="load"
+    try:
+        predict,engine,finish=load(model,device,threads);load_sec=time.monotonic()-start
+        stage="inputs"
+        inputs=[make_case(i) for i in range(cases)]
+        hashes=[hashlib.sha256(rgb.tobytes()+gt.tobytes()).hexdigest() for rgb,gt in inputs]
+        stage="warmup"
+        for _ in range(warmups):predict(norm(inputs[0][0],model))
+        stage="timed_inference"
+        for r in range(rounds):
+            for i,(rgb,gt) in enumerate(inputs):
+                t=time.perf_counter();prob=predict(norm(rgb,model));elapsed=time.perf_counter()-t
+                row={"case":i,"round":r,"e2e_s":elapsed,**metrics(prob,gt)}
+                print(json.dumps(row),flush=True);rows.append(row)
+        stage="placement_validation"
+        finish()
+    except Exception as exc:
+        failure={"stage":stage,"type":type(exc).__name__,"reason":str(exc)[:1000]}
+    report={"scope":"original synthetic diagnostic; not DIS5K or paper reproduction","model":model,"engine":engine,"device":device,"threads":threads,"load_s":load_sec,"peak_rss_mib":resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,"sha256":WEIGHTS[model][1],"warmups":warmups,"rounds":rounds,"cases":cases,"rows":rows,"input_hashes":hashes,"status":"failed" if failure else "passed","failure":failure}
+    if rows:
+        report["means"]={k:float(np.mean([x[k] for x in rows])) for k in ("iou","mae","boundary_f1_2px")}
+        report["p50_s"],report["p95_s"]=map(float,np.percentile([x["e2e_s"] for x in rows],[50,95]))
     target=Path(out);tmp=target.with_suffix(target.suffix+".tmp")
-    tmp.write_text(json.dumps(report,indent=2));os.replace(tmp,target)
+    tmp.write_text(json.dumps(report,indent=2,allow_nan=False));os.replace(tmp,target)
+    if failure:raise RuntimeError(f"{model} {failure['stage']}: {failure['reason']}")
 if __name__=="__main__":
     p=argparse.ArgumentParser();p.add_argument("--model",choices=WEIGHTS,required=True);p.add_argument("--device",choices=["cpu","cuda"],default="cpu");p.add_argument("--cases",type=int,choices=range(1,7),default=6);p.add_argument("--threads",type=int,default=4);p.add_argument("--warmups",type=int,default=1);p.add_argument("--rounds",type=int,default=1);p.add_argument("--out",required=True);a=p.parse_args()
     run(a.model,a.device,a.cases,a.threads,a.warmups,a.rounds,a.out)
