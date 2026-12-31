@@ -587,11 +587,30 @@ def collect(matrix, profile, disk_path):
     match=re.search(r"release ([0-9]+\.[0-9]+), V([0-9]+\.[0-9]+\.[0-9]+)",raw["nvcc_output"] or "")
     raw["runtime"]["cuda_toolkit"]=match[1] if match else None
     raw["runtime"]["nvcc"]=match[2] if match else None
-    raw["dpkg_query"]=command(["dpkg-query","-W","-f=${Package}=${Version}\\n",*rt["packages"]],errors,"dpkg_query")
-    try:
-        raw["runtime"]["packages"]=parse_pairs(raw["dpkg_query"])
-    except ValueError:
-        raw["runtime"]["packages"]={}
+    errors.pop("dpkg_query", None)
+    verified = {}
+    missing = []
+    for name in rt["packages"]:
+        text = command(["dpkg-query","-W","-f=${Package}=${Version}\\n",name],errors,"dpkg_query")
+        if text is None:
+            missing.append(name)
+            continue
+        try:
+            pairs = parse_pairs(text)
+        except ValueError:
+            errors["dpkg_query"]="invalid_package_output"
+            missing.append(name)
+            continue
+        if set(pairs) != {name}:
+            errors["dpkg_query"]="invalid_package_output"
+            missing.append(name)
+            continue
+        verified[name] = pairs[name]
+    raw["dpkg_query"]="".join(f"{name}={version}\n" for name,version in verified.items())
+    raw["runtime"]["packages"]=verified
+    raw["dpkg_missing_packages"]=sorted(missing)
+    if missing:
+        errors.setdefault("dpkg_query","incomplete_package_output")
     raw["runtime"]["python_major_minor"]=f"{sys.version_info.major}.{sys.version_info.minor}"
     raw["runtime"]["python_pins"]={}
     for package in rt["python_pins"]:
