@@ -17,6 +17,8 @@ def artifact(name, kind, size, source="cold"):
 def manifest(*artifacts, target=900, rate=1000):
     return dict(inventory_complete=True, inventory_lock_sha256=SHA, cold_fallback_disabled=True,
                 scope=SCOPE, target_seconds=target, artifacts=list(artifacts),
+                reserve_seconds={"load": 30, "inference": 20, "cleanup": 10},
+                provider_free_deadline_seconds=180,
                 not_applicable=["image", "dependency"],
                 measured_mbps={s: dict(mbps=rate, receipt="test-fixture", scope=SCOPE)
                                for s in ["cold","volume","local","provider_free"]})
@@ -72,6 +74,43 @@ class Tests(unittest.TestCase):
         m["target_seconds"] = 400
         self.assertFalse(evaluate(m)["allow_paid_pod"])
 
+    def test_volume_first_bounded_trial(self):
+        m = manifest(artifact("model","weight",32_897_838_496,"volume"))
+        del m["measured_mbps"]["volume"]
+        self.assertFalse(evaluate(m)["allow_paid_pod"])
+        m["volume_trial"] = dict(mode="first_measurement",hard_cap_seconds=600,cleanup_on_timeout=True)
+        r = evaluate(m)
+        self.assertTrue(r["allow_paid_pod"])
+        self.assertIsNone(r["paid_transfer_seconds"])
+        self.assertEqual(r["paid_transfer_budget_seconds"],600)
+        self.assertEqual(r["reserve_seconds"],60)
+        m["volume_trial"]["hard_cap_seconds"] = 841
+        self.assertFalse(evaluate(m)["allow_paid_pod"])
+        m["volume_trial"]["hard_cap_seconds"] = 600
+        m["volume_trial"]["cleanup_on_timeout"] = False
+        self.assertFalse(evaluate(m)["allow_paid_pod"])
+        m["volume_trial"]["cleanup_on_timeout"] = True
+        m["artifacts"][0]["proof"]["verified"] = False
+        self.assertFalse(evaluate(m)["allow_paid_pod"])
+
+    def test_volume_trial_never_bypasses_cold_gate(self):
+        m = manifest(artifact("model","weight",32_897_838_496,"volume"),
+                     artifact("wheel","dependency",200))
+        m["not_applicable"] = ["image"]
+        del m["measured_mbps"]["volume"]
+        del m["measured_mbps"]["cold"]
+        m["volume_trial"] = dict(mode="first_measurement",hard_cap_seconds=600,cleanup_on_timeout=True)
+        self.assertIn("cold:measured_throughput_unknown",evaluate(m)["reasons"])
+        m["measured_mbps"]["cold"] = dict(mbps=1000,receipt="test-fixture",scope=SCOPE)
+        m["measured_mbps"]["volume"] = dict(mbps=1000,receipt="wrong",scope="other")
+        self.assertIn("volume:invalid_throughput_evidence",evaluate(m)["reasons"])
+
+    def test_volume_measured_nearly_consumes_target(self):
+        m = manifest(artifact("model","weight",32_897_838_496,"volume"),rate=500)
+        self.assertIn("paid_transfer_plus_reserve_exceeds_target",evaluate(m)["reasons"])
+        del m["reserve_seconds"]
+        self.assertFalse(evaluate(m)["allow_paid_pod"])
+
     def test_unverified_cache_blocks(self):
         m = manifest(artifact("model","weight",32_897_838_496,"volume"))
         m["artifacts"][0]["proof"]["bytes"] = 1
@@ -87,9 +126,23 @@ class Tests(unittest.TestCase):
         m["artifacts"][1]["proof"]["prebilling_confirmed"] = False
         self.assertFalse(evaluate(m)["allow_paid_pod"])
 
+    def test_free_boot_unknown_rate_requires_deadline_and_proof(self):
+        m = manifest(artifact("model","weight",100),artifact("image","image",4_000_000_000,"provider_free"))
+        m["not_applicable"] = ["dependency"]
+        del m["measured_mbps"]["provider_free"]
+        r = evaluate(m)
+        self.assertTrue(r["allow_paid_pod"])
+        self.assertIsNone(r["seconds_by_source"]["provider_free"])
+        self.assertEqual(r["paid_transfer_budget_seconds"],1)
+        del m["provider_free_deadline_seconds"]
+        self.assertFalse(evaluate(m)["allow_paid_pod"])
+        m["provider_free_deadline_seconds"] = 180
+        m["artifacts"][1]["proof"]["prebilling_confirmed"] = False
+        self.assertFalse(evaluate(m)["allow_paid_pod"])
+
     def test_unknowns_fail_closed(self):
         base = manifest(artifact("model","weight",100))
-        for key in ["inventory_complete","inventory_lock_sha256","cold_fallback_disabled","target_seconds","scope","measured_mbps","artifacts","not_applicable"]:
+        for key in ["inventory_complete","inventory_lock_sha256","cold_fallback_disabled","target_seconds","reserve_seconds","scope","measured_mbps","artifacts","not_applicable"]:
             m = copy.deepcopy(base)
             del m[key]
             self.assertFalse(evaluate(m)["allow_paid_pod"], key)
