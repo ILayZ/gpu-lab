@@ -45,3 +45,17 @@ jobs:
           path: experiments/birefnet/result.json
           if-no-files-found: ignore
           retention-days: 7
+  cuda-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+      - name: Verify the exact CUDA12.8 image and ORT 1.26 GPU wheel without renting
+        env:
+          IMAGE: daturaai/pytorch@sha256:a9df49132bd7bc9b39a4df4a77c3f33f02deac626927f3ffd7a92de186523e3a
+        run: |
+          docker pull "$IMAGE"
+          docker run --rm --entrypoint /bin/bash -v "$PWD/experiments/birefnet:/src:ro" "$IMAGE" -c 'set -e; cp -R /src /tmp/birefnet; bash /tmp/birefnet/preflight-cuda.sh'
