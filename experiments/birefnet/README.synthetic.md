@@ -36,8 +36,8 @@ comparison of architecture latency. IoU, MAE and boundary-F1 with
 include input preprocessing, forward and output transfer, not metric
 calculation; one warmup + six timed images. CPU smoke is not GPU proof.
 
-The explicit CUDA backend in synthetic_bench is not yet a paid GPU
-workflow. CUDA EP must be real and reject CPU fallback; runtime, driver,
+The explicit CUDA backend was first rehearsed without paid GPU
+execution. CUDA EP must be real and reject runtime fallback; runtime, driver,
 device, VRAM and full resident disk/RAM must be verified before spending.
 Use common reviewed CUDA 12.8 image when compatible; ONNXRuntime >=1.27
 PyPI GPU defaults to CUDA 13, so don't blindly install matching CPU
@@ -46,8 +46,8 @@ Current generic GPU Lab controller is mock-only; legacy live jobs are
 workload-specific, reserves full hour. Don't call ALoMa/Qwen/Madrona jobs
 with this workload or claim a hard 15-minute bill before provider supports
 a hard deadline. Proposed price <= $0.30/h, 15 minutes max ($0.075) must
-be enforceable before launch; no paid entrypoint in this PR. No merges or
-rentals authorized by this branch.
+be reviewed before launch; the subsequently added candidate live entrypoint
+is documented below. No merges or rentals authorized by this branch alone.
 
 Candidate CUDA image preflight: exact earlier ALoMa CUDA12.8 image
 daturaai/pytorch@sha256:a9df49132bd7bc9b39a4df4a77c3f33f02deac626927f3ffd7a92de186523e3a.
@@ -57,3 +57,30 @@ ORT 1.26.0 CPU successfully ran case 0 (IoU 0.996862, identical to
 CUDA-image job installs and verifies the exact wheel and CUDA provider
 shared libraries, then actual CPU one-case rehearsals of all 3 models in
 that image. No GPU proof is claimed, no rental workflow present.
+
+## Candidate live adapter: owner-approved ONE run, 15-minute target
+The existing hardened Lium controller is reused with new explicit SKU/tier,
+single named rent, 12 GB advertised VRAM, ~16 GiB actual RAM and 20 GB
+free disk, >=200 Mbps download, CUDA12.8 compatible Ampere/Ada only.
+Public whole-node RAM/free disk checked per GPU and the native quote must
+confirm the **selected** executor (not unvalidated alternatives). The
+operator first chooses the cheapest suitable advertised model/tier globally
+and obtains a free native quote on reviewed main; no geography restriction.
+Paid job re-resolves quote, binds exact node, no repeat paid attempt.
+At rent-time provider TTL minimum 1h; cap $0.30/h with cent tolerance
+guard; schedule removal at 14 min from POST, workload deadline 12 min
+and boot <=5 min, unconditional cleanup and separate always cleanup.
+Estimated target spend <=$0.075, technical one-hour reserve $0.30;
+actual invoice remains authoritative. No backup/volume/migration/ports.
+The exact protected main workflow requires owner dispatch, first attempt,
+explicit GPU SKU/tier and confirmation. Owner's budget is per task, not
+blanket authorization. Free quote and account/daily spend check before paid
+dispatch; never assume shared daily $1 is permission. No auto-rent.
+Actual resources (GPU name / VRAM, count / CUDA device probe, cgroup RAM,
+disk) checked before download, pinned image and wheels verified again,
+3 warmups/3 repetitions over same 6 images each. ORT on CUDA permits
+planned CPU shape/index ops but disables run-time fallback and profiles
+kernel placement, rejects CPU heavy compute and missing CUDA kernels;
+Torch captures actual GPU allocations. Reports and GPU samples validated
+and snapshotted under existing controller. Exact CUDA image/actual physical
+run remain separate: CI cannot prove the device path.
