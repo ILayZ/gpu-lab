@@ -54,15 +54,24 @@ a pod or payment endpoint. No paid operation on pull_request. Exact public
 model revision 3491e7cd686ae33d406931faf76db98fc6cb9c06 was checked on HF metadata
 (public, ungated, Apache-2.0) and all three source ranges returned exact 206.
 CPU runner requests HF ranges per provider part and PUTs signed URLs without
-passing a key, validates S3 completion and all object listings, commits the
-manifest last. Maximum object size 32,897,838,496 bytes plus a bounded
+passing a key (explicit application/octet-stream); retries only identical GET
+range or PUT part on transport failure/429/5xx, at most three attempts, with
+expiry/deadline checked before each part/attempt. No retry of complete or
+create. Validates S3 completion and listings, commits the manifest last. Maximum object size 32,897,838,496 bytes plus a bounded
 manifest ≤65KB. Current documented new volume price $0.000014/GB-hour:
-≤$0.0774/7 days. Verify new volume tariff in actual account before staging;
-do not use old AWS volume, never top up automatically. Streaming part memory
+≤$0.0774/7 days. The public provider API GET /v1/shared-config returns
+volume_gb_hour_price_usd=0.000014 (verified 31 Dec); code requires this exact
+rate and the bound before create and again before upload. The OpenAPI
+VolumeResponse contains no backend/tariff field; official docs distinguish
+new volumes vs legacy AWS. Create only fresh named volume, never reuse old
+volume; verify current account eligibility and published terms before dispatch;
+never top up automatically. Streaming part memory
 bounded to 512MiB (+ bounded copies) and 45-minute preparation deadline.
 No retry of creation, no second pilot; on failed/ambiguous upload the always
 cleanup reconciles exact unique name+description+UUID+creation time, deletes
-only unattached owned volume, and confirms absence. Artifact is a redacted
+only unattached owned volume, and confirms absence twice after deletion.
+Poll delayed create listing six times; absence after ambiguous create is
+UNCONFIRMED and fails cleanup, not a proof of no volume. Artifact is a redacted
 volume UUID/name/source run/deadline receipt, no signed URLs/keys. If failed
 with possible volume, resolve account state, do not repeat.
 

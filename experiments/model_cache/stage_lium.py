@@ -1,6 +1,7 @@
 """Protected CPU-only Qwen4 cache pilot. Never rents a pod or creates a key."""
 from __future__ import annotations
-import argparse, datetime as dt, hashlib, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request, uuid
+import argparse, datetime as dt, hashlib, http.client, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request, uuid
+from decimal import Decimal
 from pathlib import Path
 from xml.etree import ElementTree as ET
 from cache import read_plan, manifest, verified_upload, upload_plan, require, CHUNK, https_url
@@ -35,6 +36,27 @@ HF_OPENER=urllib.request.build_opener(HFRedirect())
 class HTTPFailure(RuntimeError):
     def __init__(self,status,stage):
         super().__init__(f"{stage}: HTTP {status}");self.status=status
+class TransientTransport(RuntimeError):pass
+
+def retry_transient(do,guard):
+    """Retry only identical range GET/part PUT, never control-plane mutations."""
+    for i in range(3):
+        guard()
+        try:return do()
+        except (HTTPFailure,TransientTransport) as e:
+            if isinstance(e,HTTPFailure) and e.status!=429 and not 500<=e.status<=599:raise
+            if i==2:raise
+            time.sleep(i+1)
+
+def verify_tariff():
+    # Public provider config; send neither the account key nor any user data.
+    with API_OPENER.open(BASE+"/v1/shared-config",timeout=15) as r:
+        data=r.read(1024*1024+1)
+    require(len(data)<=1024*1024,"shared config oversized")
+    rate=json.loads(data).get("volume_gb_hour_price_usd")
+    require(type(rate) in (float,int) and Decimal(str(rate))==Decimal("0.000014"),"new-volume tariff not verified")
+    require((Decimal(TOTAL+65536)/Decimal(10**9))*Decimal(str(rate))*168<=Decimal("0.08"),"storage cap")
+    return rate
 
 def api(key,path,method="GET",body=None):
     require(path.startswith("/volumes") and "://" not in path,"unexpected API scope")
@@ -54,13 +76,13 @@ def api(key,path,method="GET",body=None):
 def signed_request(url,data,method):
     require(https_url(url),"unsafe presign")
     headers={"Content-Length":str(len(data))}
-    if method=="POST":headers["Content-Type"]="application/xml"
+    headers["Content-Type"]="application/xml" if method=="POST" else "application/octet-stream"
     try:
         with API_OPENER.open(urllib.request.Request(url,data=data,method=method,headers=headers),timeout=120) as r:
             require(200<=r.status<300,"object write refused")
             return r.headers.get("ETag"),r.read(65537)
     except urllib.error.HTTPError as e:raise HTTPFailure(e.code,"signed object request") from None
-    except (urllib.error.URLError,TimeoutError):raise RuntimeError("signed object transport error") from None
+    except (urllib.error.URLError,TimeoutError,ConnectionError,http.client.IncompleteRead):raise TransientTransport("signed object transport error") from None
 def put(url,b):
     etag,raw=signed_request(url,b,"PUT")
     require(len(raw)<=65536,"unexpected PUT body")
@@ -74,11 +96,16 @@ def complete(url,body):
 
 class RangeReader:
     """One bounded HF range per upload part; no full shard on local disk."""
-    def __init__(self,obj,part,deadline):
+    def __init__(self,obj,part,deadline,plan=None):
         self.obj,self.part,self.deadline=obj,part,deadline
+        self.plan=plan
         self.pos=0;self.offset=0;self.buf=b""
-    def _fetch(self):
+    def guard(self):
         require(time.monotonic()<self.deadline,"CPU upload deadline")
+        if self.plan is not None:presign_guard(self.plan,self.deadline)
+    def _fetch(self):retry_transient(self._fetch_once,self.guard)
+    def _fetch_once(self):
+        self.guard()
         start=self.pos;end=min(self.obj.size,start+self.part)-1
         require(end>=start and hf_url(self.obj.url),"invalid source range")
         q=urllib.request.Request(self.obj.url,headers={"Range":f"bytes={start}-{end}","Accept-Encoding":"identity"})
@@ -89,10 +116,12 @@ class RangeReader:
                 require(r.headers.get("Content-Encoding","identity")=="identity","encoded range")
                 while len(out)<end-start+1:
                     require(time.monotonic()<self.deadline,"CPU upload deadline")
-                    b=r.read(min(CHUNK,end-start+1-len(out)));require(b,"truncated range");out.extend(b)
+                    b=r.read(min(CHUNK,end-start+1-len(out)))
+                    if not b:raise TransientTransport("truncated range")
+                    out.extend(b)
                 require(r.read(1)==b"","oversized range")
         except urllib.error.HTTPError as e:raise HTTPFailure(e.code,"HF range") from None
-        except (urllib.error.URLError,TimeoutError):raise RuntimeError("HF range transport error") from None
+        except (urllib.error.URLError,TimeoutError,ConnectionError,http.client.IncompleteRead):raise TransientTransport("HF range transport error") from None
         self.buf=bytes(out);self.offset=0
     def read(self,n):
         if self.pos==self.obj.size:return b""
@@ -118,6 +147,20 @@ def find_owned(key,rec):
     created=parse_time(row["created_at"])
     require(abs((created-parse_time(rec["requested_at"])).total_seconds())<=300,"volume creation time mismatch")
     return row
+def poll_owned(key,rec):
+    for i in range(6):
+        row=find_owned(key,rec)
+        if row is not None:return row
+        if i<5:time.sleep(2)
+    return None
+
+def presign_guard(plan,deadline):
+    require(time.monotonic()<deadline,"upload deadline")
+    require(parse_time(plan["expires_at"])>now(),"expired upload URLs")
+
+def bounded_put(plan,deadline,url,data):
+    return retry_transient(lambda:put(url,data),lambda:presign_guard(plan,deadline))
+
 def require_detached(row):
     require("pod" in row and row["pod"] is None,"volume attachment not verified absent")
 def check_file(key,vid,path,size,absent=False):
@@ -130,13 +173,15 @@ def check_file(key,vid,path,size,absent=False):
         if not absent and attempt<2:time.sleep(2)
     raise ValueError("unexpected object size/presence")
 def delete_owned(key,rec,expired=False):
-    row=find_owned(key,rec)
-    if row is None:return "absent"
+    row=poll_owned(key,rec)
+    if row is None:return "unconfirmed"
     require_detached(row)
     if expired:require(now()>=parse_time(row["created_at"])+dt.timedelta(days=7),"not expired")
     vid=canonical_uuid(row["id"]);api(key,f"/volumes/{vid}","DELETE")
+    consecutive=0
     for _ in range(6):
-        if not listing(key,vid):return "verified_absent"
+        consecutive=consecutive+1 if not listing(key,vid) else 0
+        if consecutive>=2:return "verified_absent"
         time.sleep(2)
     raise RuntimeError("volume deletion unconfirmed")
 
@@ -147,22 +192,23 @@ def scoped_pins():
 
 def stage(key,run):
     rows,m=scoped_pins()
+    rate=verify_tariff()
     require(not any(x["name"]==VOLUME_NAME for x in listing(key,None)),"cache name already exists, no creation")
     rec={"name":VOLUME_NAME,"description":f"GPU Lab Qwen4 cache pilot run {run} expires after 7 days",
-         "requested_at":now().isoformat(),"source_run":run,"max_bytes":TOTAL+65536,"max_cost_usd":.08,"state":"requesting"}
+         "requested_at":now().isoformat(),"source_run":run,"max_bytes":TOTAL+65536,"max_cost_usd":.08,"new_volume_gb_hour_price_usd":rate,"tariff_basis":"new volume per official docs and public shared-config; response has no backend field","state":"requesting"}
     write_receipt(rec)
     # One create POST only. Always cleanup this exact new volume on incomplete upload.
     try:
         result=api(key,"/volumes","POST",{"name":VOLUME_NAME,"description":rec["description"]})
         require(isinstance(result,dict) and result.get("name")==VOLUME_NAME and result.get("description")==rec["description"],"invalid create receipt")
-        rec["volume_id"]=canonical_uuid(result["id"]);row=find_owned(key,rec);require(row is not None,"created volume not listed")
-        require_detached(row);rec["created_at"]=row["created_at"];rec["expires_at"]=(parse_time(row["created_at"])+dt.timedelta(days=7)).isoformat();rec["state"]="uploading";rec["objects"]=[];write_receipt(rec)
+        rec["volume_id"]=canonical_uuid(result["id"]);write_receipt(rec);row=poll_owned(key,rec);require(row is not None,"created volume not listed")
+        require_detached(row);require(verify_tariff()==rate,"tariff changed before upload");rec["created_at"]=row["created_at"];rec["expires_at"]=(parse_time(row["created_at"])+dt.timedelta(days=7)).isoformat();rec["state"]="uploading";rec["objects"]=[];write_receipt(rec)
         deadline=time.monotonic()+45*60;vid=rec["volume_id"]
         for o in rows:
             require(time.monotonic()<deadline,"upload deadline");check_file(key,vid,o.path,o.size,absent=True)
             plan=api(key,f"/volumes/{vid}/uploads","POST",{"path":o.path,"size_bytes":o.size})
             part,_,_=upload_plan(o,plan)
-            t=time.monotonic();receipt=verified_upload(o,RangeReader(o,part,deadline),plan,put=put,complete=complete,deadline=deadline)
+            t=time.monotonic();receipt=verified_upload(o,RangeReader(o,part,deadline,plan),plan,put=lambda url,data:bounded_put(plan,deadline,url,data),complete=lambda url,data:(presign_guard(plan,deadline),complete(url,data)),deadline=deadline)
             receipt["seconds"]=time.monotonic()-t;check_file(key,vid,o.path,o.size);rec["objects"].append(receipt);write_receipt(rec)
             print(f"Verified {o.name}: {o.size} bytes",flush=True)
         path=f"models/{MODEL}/{REV}/manifest.json"
@@ -171,7 +217,7 @@ def stage(key,run):
         check_file(key,vid,path,len(body),absent=True)
         plan=api(key,f"/volumes/{vid}/uploads","POST",{"path":path,"size_bytes":len(body)})
         require(plan.get("path")==path and plan.get("complete_url") is None and isinstance(plan.get("part_urls"),list) and len(plan["part_urls"])==1 and parse_time(plan["expires_at"])>now(),"invalid manifest presign")
-        put(plan["part_urls"][0],body);check_file(key,vid,path,len(body))
+        bounded_put(plan,deadline,plan["part_urls"][0],body);check_file(key,vid,path,len(body))
         rec["manifest_path"]=path;rec["manifest_sha256"]=hashlib.sha256(body).hexdigest();rec["total_bytes"]=TOTAL+len(body);rec["state"]="ready";write_receipt(rec)
         return rec
     except BaseException:
@@ -181,18 +227,26 @@ def cleanup_failed(key,run):
     if not RECEIPT.is_file():return
     rec=json.loads(RECEIPT.read_text());require(rec.get("source_run")==run and rec.get("name")==VOLUME_NAME and rec.get("description")==f"GPU Lab Qwen4 cache pilot run {run} expires after 7 days","receipt scope mismatch")
     if rec.get("state")=="ready":return
-    rec["cleanup"]=delete_owned(key,rec);write_receipt(rec)
+    try:rec["cleanup"]=delete_owned(key,rec)
+    except Exception:
+        rec["cleanup"]="unconfirmed";write_receipt(rec);raise
+    write_receipt(rec)
+    require(rec["cleanup"]=="verified_absent","volume creation/deletion unconfirmed; watchdog must verify")
 
 def purge(key,vid,source_run):
     # No broad scanning or prefix-only deletion; operator supplies exact receipt UUID/run.
     require(re.fullmatch(r"[0-9]+",source_run) is not None,"invalid source run")
-    matches=listing(key,vid)
-    if not matches:return {"volume_id":vid,"cleanup":"absent"}
+    for i in range(3):
+        matches=listing(key,vid)
+        if matches:break
+        if i<2:time.sleep(2)
+    if not matches:return {"volume_id":vid,"cleanup":"absent_after_repeated_listings"}
     require(len(matches)==1,"ambiguous volume UUID")
     row=matches[0]
     rec={"name":VOLUME_NAME,"volume_id":vid,"description":f"GPU Lab Qwen4 cache pilot run {source_run} expires after 7 days","requested_at":row["created_at"]}
     require(row.get("name")==VOLUME_NAME,"wrong volume name")
-    return {"volume_id":vid,"cleanup":delete_owned(key,rec,expired=True)}
+    cleanup=delete_owned(key,rec,expired=True);require(cleanup=="verified_absent","purge unconfirmed")
+    return {"volume_id":vid,"cleanup":cleanup}
 
 def checked_context(action,vid=None,source_run=None):
     env=os.environ

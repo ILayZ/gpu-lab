@@ -96,20 +96,24 @@ def verified_upload(obj, src, response, *, put, complete, deadline):
     sending anything. No network retries or provider creation implied.
     """
     part,urls,finish=upload_plan(obj,response)
+    expires=dt.datetime.fromisoformat(response["expires_at"].replace("Z","+00:00"))
+    def guard():
+        require(time.monotonic()<deadline,"upload deadline")
+        require(dt.datetime.now(dt.timezone.utc)<expires,"expired upload URLs")
     h=hashlib.sha256(); remaining=obj.size; etags=[]
     for i,url in enumerate(urls):
-        require(time.monotonic()<deadline,"upload deadline")
+        guard()
         n=min(part,remaining); b=read_exact(src,n);h.update(b);remaining-=n
         last=i==len(urls)-1
         if last:
             require(remaining==0 and src.read(1)==b"" and h.hexdigest()==obj.digest,"source size/hash mismatch")
-        require(time.monotonic()<deadline,"upload deadline")
+        guard()
         etag=put(url,b)
         if finish:
             require(isinstance(etag,str) and bool(re.fullmatch(r'"[0-9A-Fa-f]{32}(?:-[0-9]+)?"',etag)),"missing/invalid ETag")
             etags.append(etag)
     if finish:
-        require(time.monotonic()<deadline,"upload deadline")
+        guard()
         xml=ET.Element("CompleteMultipartUpload")
         for i,tag in enumerate(etags,1):
             el=ET.SubElement(xml,"Part");ET.SubElement(el,"PartNumber").text=str(i);ET.SubElement(el,"ETag").text=tag

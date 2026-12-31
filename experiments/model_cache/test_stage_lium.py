@@ -1,4 +1,4 @@
-import datetime as dt, hashlib, io, json, os, tempfile, unittest
+import datetime as dt, hashlib, io, json, os, tempfile, unittest, time
 from cache import Object,manifest
 from pathlib import Path
 from unittest.mock import patch
@@ -26,7 +26,7 @@ class StageTests(unittest.TestCase):
         api.assert_not_called()
     def test_expired_exact_delete(self):
         created=(s.now()-dt.timedelta(days=7,seconds=1)).isoformat();row=record(created=created)
-        with patch.object(s,"listing",side_effect=[[row],[row],[]]),patch.object(s,"api") as api:
+        with patch.object(s,"listing",side_effect=[[row],[row],[],[]]),patch.object(s,"api") as api,patch.object(s.time,"sleep"):
             r=s.purge("fake",VID,"123");self.assertEqual(r["cleanup"],"verified_absent")
         api.assert_called_once_with("fake",f"/volumes/{VID}","DELETE")
     def test_attached_volume_not_deleted(self):
@@ -40,7 +40,7 @@ class StageTests(unittest.TestCase):
         with patch.object(s,"signed_request",return_value=(None,b"<Error><Code>Bad</Code></Error>")),self.assertRaises(ValueError):s.complete("https://x",b"x")
         with patch.object(s,"signed_request",return_value=(None,b"<CompleteMultipartUploadResult/>")):s.complete("https://x",b"x")
     def test_preexisting_no_create(self):
-        with patch.object(s,"scoped_pins",return_value=([],{})),patch.object(s,"listing",return_value=[record()]),patch.object(s,"api") as api,self.assertRaises(ValueError):s.stage("fake","123")
+        with patch.object(s,"scoped_pins",return_value=([],{})),patch.object(s,"verify_tariff",return_value=.000014),patch.object(s,"listing",return_value=[record()]),patch.object(s,"api") as api,self.assertRaises(ValueError):s.stage("fake","123")
         api.assert_not_called()
     def test_mock_full_stage_manifest_last(self):
         blob=b"test-public-weight"
@@ -54,7 +54,7 @@ class StageTests(unittest.TestCase):
             raise AssertionError("unexpected provider request")
         with tempfile.TemporaryDirectory() as t:
             p=Path(t)/"r.json"
-            with patch.object(s,"RECEIPT",p),patch.object(s,"scoped_pins",return_value=([obj],m)),patch.object(s,"listing",return_value=[]),patch.object(s,"find_owned",return_value=row),patch.object(s,"api",side_effect=fake_api),patch.object(s,"check_file"),patch.object(s,"RangeReader",return_value=io.BytesIO(blob)),patch.object(s,"put",side_effect=lambda u,b:uploaded.append(b) or '"'+("0"*32)+'"'):
+            with patch.object(s,"RECEIPT",p),patch.object(s,"scoped_pins",return_value=([obj],m)),patch.object(s,"verify_tariff",return_value=.000014),patch.object(s,"listing",return_value=[]),patch.object(s,"find_owned",return_value=row),patch.object(s,"api",side_effect=fake_api),patch.object(s,"check_file"),patch.object(s,"RangeReader",return_value=io.BytesIO(blob)),patch.object(s,"put",side_effect=lambda u,b:uploaded.append(b) or '"'+("0"*32)+'"'):
                 r=s.stage("fake","123")
             self.assertEqual(r["state"],"ready");self.assertEqual(uploaded[0],blob);self.assertEqual(json.loads(uploaded[-1]),m)
             self.assertEqual(sum(p=="/volumes" and k=="POST" for k,p in api_calls),1)
@@ -66,4 +66,52 @@ class StageTests(unittest.TestCase):
             with patch.object(s,"RECEIPT",p),patch.object(s,"delete_owned",return_value="verified_absent") as dele:s.cleanup_failed("fake","123")
             self.assertEqual(json.loads(p.read_text())["cleanup"],"verified_absent")
             dele.assert_called_once()
+    def test_retry_identical_put_and_no_retry_other_status(self):
+        plan={"expires_at":(s.now()+dt.timedelta(hours=1)).isoformat()};deadline=time.monotonic()+60
+        with patch.object(s,"put",side_effect=[s.HTTPFailure(503,"part"),s.TransientTransport("reset"),"etag"]) as put,patch.object(s.time,"sleep"):
+            self.assertEqual(s.bounded_put(plan,deadline,"https://x",b"same"),"etag")
+            self.assertEqual(put.call_count,3)
+            self.assertTrue(all(c.args==("https://x",b"same") for c in put.call_args_list))
+        with patch.object(s,"put",side_effect=s.HTTPFailure(403,"part")) as put,patch.object(s.time,"sleep"),self.assertRaises(s.HTTPFailure):
+            s.bounded_put(plan,deadline,"https://x",b"same")
+        self.assertEqual(put.call_count,1)
+        with patch.object(s,"put") as put,self.assertRaises(ValueError):
+            s.bounded_put({"expires_at":(s.now()-dt.timedelta(seconds=1)).isoformat()},deadline,"https://x",b"same")
+        put.assert_not_called()
+    def test_range_retries_same_position(self):
+        blob=b"test-public-weight";obj=Object("example/model","a"*40,"a.gguf",len(blob),hashlib.sha256(blob).hexdigest())
+        reader=s.RangeReader(obj,len(blob),time.monotonic()+60)
+        def good():reader.buf=blob;reader.offset=0
+        with patch.object(reader,"_fetch_once",side_effect=[s.HTTPFailure(429,"range"),s.TransientTransport("reset"),None]) as attempt,patch.object(s.time,"sleep"):
+            # Have the final attempt fill the buffer like a successful HTTP range.
+            def implementation():
+                if attempt.call_count==1:raise s.HTTPFailure(429,"range")
+                if attempt.call_count==2:raise s.TransientTransport("reset")
+                good()
+            attempt.side_effect=implementation
+            self.assertEqual(reader.read(len(blob)),blob)
+            self.assertEqual(attempt.call_count,3)
+    def test_creation_unconfirmed_not_absent(self):
+        with tempfile.TemporaryDirectory() as t:
+            p=Path(t)/"r.json";r={"state":"failed","source_run":"123","name":s.VOLUME_NAME,"description":record()["description"],"requested_at":s.now().isoformat(),"volume_id":VID}
+            p.write_text(json.dumps(r))
+            with patch.object(s,"RECEIPT",p),patch.object(s,"listing",return_value=[]) as listing,patch.object(s.time,"sleep"),self.assertRaisesRegex(ValueError,"unconfirmed"):
+                s.cleanup_failed("fake","123")
+            self.assertEqual(listing.call_count,6)
+            self.assertEqual(json.loads(p.read_text())["cleanup"],"unconfirmed")
+    def test_poll_delayed_created_volume(self):
+        row=record();rec={"description":row["description"],"requested_at":row["created_at"],"volume_id":VID}
+        with patch.object(s,"listing",side_effect=[[],[],[row]]) as listing,patch.object(s.time,"sleep"):
+            self.assertEqual(s.poll_owned("fake",rec),row);self.assertEqual(listing.call_count,3)
+    def test_tariff_before_creation(self):
+        with patch.object(s,"scoped_pins",return_value=([],{})),patch.object(s,"verify_tariff",side_effect=ValueError("tariff")),patch.object(s,"api") as api, self.assertRaises(ValueError):
+            s.stage("fake","123")
+        api.assert_not_called()
+        for rate in (.000014,.00005,None):
+            import contextlib
+            raw=io.BytesIO(json.dumps({"volume_gb_hour_price_usd":rate}).encode())
+            with patch.object(s.API_OPENER,"open",return_value=contextlib.closing(raw)):
+                if rate==.000014:self.assertEqual(s.verify_tariff(),rate)
+                else:
+                    with self.assertRaises(ValueError):s.verify_tariff()
 if __name__=="__main__":unittest.main()
