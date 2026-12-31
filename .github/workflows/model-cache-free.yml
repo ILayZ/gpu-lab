@@ -1,0 +1,21 @@
+name: Model cache free contract
+on:
+  pull_request:
+    paths:
+      - 'experiments/model_cache/**'
+      - '.github/workflows/model-cache-free.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  free-cache:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          cd experiments/model_cache
+          python3 -m unittest -v test_cache
+          python3 cache.py --pins ../qwen4/pins.json

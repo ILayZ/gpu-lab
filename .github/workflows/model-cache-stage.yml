@@ -1,0 +1,103 @@
+name: Qwen4 model cache staging (CPU only)
+on:
+  pull_request:
+    paths:
+      - 'experiments/model_cache/**'
+      - '.github/workflows/model-cache-stage.yml'
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Stage approved cache or delete expired exact volume
+        type: choice
+        options: [stage, purge]
+        required: true
+      confirmation:
+        description: 'stage Qwen4 cache 7d max $0.08 no GPU OR delete Qwen4 cache VOLUME_UUID source run RUN_ID'
+        type: string
+        required: true
+      volume_id:
+        description: Exact volume UUID from successful staging receipt (purge only)
+        type: string
+        required: false
+      source_run:
+        description: Exact staging run ID (purge only)
+        type: string
+        required: false
+permissions:
+  contents: read
+jobs:
+  free-transport-tests:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          cd experiments/model_cache
+          python3 -m unittest -v test_cache test_stage_lium
+          python3 cache.py --pins ../qwen4/pins.json
+  stage:
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'stage' && inputs.confirmation == 'stage Qwen4 cache 7d max $0.08 no GPU' && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    environment: lium-lumine2
+    concurrency:
+      group: madrona-grenoble-rental
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CONFIRM: ${{ inputs.confirmation }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate before obtaining the key
+        run: cd experiments/model_cache && python3 -m unittest -v test_cache test_stage_lium && python3 cache.py --pins ../qwen4/pins.json
+      - name: Create one volume and stream verified public weights (CPU only)
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+        run: python3 experiments/model_cache/stage_lium.py stage
+        timeout-minutes: 48
+      - name: Remove exact incomplete pilot volume even after failure
+        if: always()
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+        run: python3 experiments/model_cache/stage_lium.py cleanup-failed
+        timeout-minutes: 3
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: model-cache-receipt
+          path: experiments/model_cache/cache-receipt.json
+          if-no-files-found: ignore
+          retention-days: 10
+  purge:
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'purge' && inputs.confirmation == format('delete Qwen4 cache {0} source run {1}', inputs.volume_id, inputs.source_run) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    environment: lium-lumine2
+    concurrency:
+      group: madrona-grenoble-rental
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      CONFIRM: ${{ inputs.confirmation }}
+      VOLUME_ID: ${{ inputs.volume_id }}
+      SOURCE_RUN: ${{ inputs.source_run }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate before obtaining key
+        run: cd experiments/model_cache && python3 -m unittest -v test_cache test_stage_lium
+      - name: Delete only expired exact unattached volume
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+        run: python3 experiments/model_cache/stage_lium.py purge --volume-id "$VOLUME_ID" --source-run "$SOURCE_RUN"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: model-cache-purge-receipt
+          path: experiments/model_cache/cache-receipt.json
+          if-no-files-found: ignore
+          retention-days: 7
