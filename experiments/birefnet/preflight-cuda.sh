@@ -4,20 +4,18 @@ set -euo pipefail
 cd "$(dirname "$0")"
 [[ $# -eq 0 || ( $# -eq 1 && "$1" == "--prepare-only" ) ]] || exit 2
 python - <<'PY'
-import torch,torchvision
+import torch,torchvision,importlib.metadata as md
+assert md.version("requests")=="2.34.2" and md.version("PyYAML")=="6.0.3"
 assert torch.__version__=="2.11.0+cu128",torch.__version__
 assert torchvision.__version__=="0.26.0+cu128",torchvision.__version__
 assert torch.version.cuda=="12.8",torch.version.cuda
 PY
-grep -v '^onnxruntime==' requirements-cpu.txt >/tmp/birefnet-common-requirements.txt
-python -m pip install --no-cache-dir -r /tmp/birefnet-common-requirements.txt
 wheel_dir=$(mktemp -d)
 trap 'rm -rf "$wheel_dir"' EXIT
-python -m pip download --only-binary=:all: --no-deps "onnxruntime-gpu==1.26.0" -d "$wheel_dir"
-wheel="$wheel_dir/onnxruntime_gpu-1.26.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
-printf '%s  %s\n' 3c01119ed4d9449d60367fa8ccffcd02bd3fe736754284e4b198d131f54edad6 "$wheel" | sha256sum -c -
+python fetch_wheels.py "$wheel_dir"
 python -m pip uninstall -y onnxruntime onnxruntime-gpu
-python -m pip install --no-cache-dir "$wheel"
+# All necessary wheels are exact, verified and local. No resolver/network.
+python -m pip install --no-deps --no-index "$wheel_dir"/*.whl
 python - <<'PY'
 import ctypes, pathlib
 import torch, onnxruntime as ort
