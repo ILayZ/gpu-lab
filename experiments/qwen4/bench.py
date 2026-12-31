@@ -23,6 +23,9 @@ RESULTS=HERE/'results'
 WORK=HERE/'work'
 BASE='http://127.0.0.1:18080'
 MAX_RESPONSE=65536
+MAX_REPORT=1024*1024
+MODES=('free','schema')
+REPEATS=2
 
 
 def require(flag, message):
@@ -264,13 +267,14 @@ def server_rehearsal():
         try:
             wait_ready(proc,time.monotonic()+90)
             stage('inference')
-            rows=[complete(task,0) for task in TASKS]
+            rows=[complete(task,mode,0) for mode in MODES for task in TASKS]
             for row in rows: event('answer',**row)
         finally:
             proc.terminate()
             try: proc.wait(timeout=10)
             except subprocess.TimeoutExpired: proc.kill();proc.wait()
             SERVER_PID=None
+    require(all(r['schema_ok'] for r in rows if r['mode']=='schema'),'structured output did not follow its schema')
     text=path.read_text(errors='replace')
     require(re.search(r'offloaded\s+\d+/\d+\s+layers\s+to GPU',text) and re.search(r'CPU\w*\s+model buffer size\s*=',text),'placement lines missing from server log')
     try: gpu_offload(text)
@@ -290,20 +294,63 @@ def read_json(resp):
     raw=resp.read(MAX_RESPONSE+1); require(len(raw)<=MAX_RESPONSE,'oversized response'); return json.loads(raw)
 
 
-def score(task, text):
-    try: actual=json.loads(text.strip())
-    except (ValueError,AttributeError): return False,0
-    expected=task['expected']
-    if type(actual)!=list or len(actual)!=len(expected): return False,0
-    n=sum(type(a) is type(b) and a==b for a,b in zip(actual,expected))
-    return n==len(expected),n
+def answer_schema(task):
+    """Structured output: the server cannot generate anything else."""
+    items={'type':'boolean'} if task['labels']==[True,False] else {'enum':task['labels']}
+    n=len(task['expected'])
+    return {'type':'array','items':items,'minItems':n,'maxItems':n}
 
 
-def complete(task, repeat):
+def is_answer(task, value):
+    kind=type(task['expected'][0])
+    return type(value) is list and len(value)==len(task['expected']) and all(type(x) is kind for x in value)
+
+
+def grade(task, text):
+    """Format and decision are separate questions.
+
+    format_ok: the whole text is an array of the right length and type.
+    schema_ok: it also uses only the allowed labels, as answer_schema() demands.
+    The answer itself is the
+    first such array anywhere in the text, never a later or better one.
+    pass is the strict v1 criterion: both the format and every item are right.
+    """
+    text=text.strip(); found=None; decoder=json.JSONDecoder()
+    try: whole=json.loads(text)
+    except ValueError: whole=None
+    format_ok=is_answer(task,whole); schema_ok=format_ok and all(x in task['labels'] for x in whole)
+    for start in (m.start() for m in re.finditer(r'\[',text)):
+        try: value,_=decoder.raw_decode(text,start)
+        except ValueError: continue
+        if is_answer(task,value): found=value; break
+    correct=0 if found is None else sum(a==b for a,b in zip(found,task['expected']))
+    return {'format_ok':format_ok,'schema_ok':schema_ok,'answer_found':found is not None,'correct':correct,'total':len(task['expected']),'pass':format_ok and correct==len(task['expected'])}
+
+
+def plan():
+    return [(task,mode,repeat) for repeat in range(REPEATS) for mode in MODES for task in TASKS]
+
+
+def summarize(rows):
+    """Per rule and mode; guess_items is what always giving the most common label scores."""
+    out=[]; rules={}
+    for task in TASKS: rules.setdefault((task['set'],task['rule']),[]).append(task)
+    for (group,rule),tasks in rules.items():
+        ids={task['id'] for task in tasks}; labels=[x for task in tasks for x in task['expected']]
+        for mode in MODES:
+            mine=[r for r in rows if r['mode']==mode and r['id'] in ids]
+            out.append({'set':group,'rule':rule,'mode':mode,'answers':len(mine),**{k:sum(r[k] for r in mine) for k in ('format_ok','schema_ok','answer_found','pass')},
+                        'correct_items':sum(r['correct'] for r in mine),'items':sum(r['total'] for r in mine),'guess_items':max(map(labels.count,labels))*REPEATS})
+    return out
+
+
+def complete(task, mode, repeat):
     with call('/apply-template',{'messages':[{'role':'user','content':task['prompt']}], 'chat_template_kwargs':{'enable_thinking':False,'reasoning_effort':'off'}}) as resp:
         prompt=read_json(resp)['prompt']; require(isinstance(prompt,str) and len(prompt)<=16000,'invalid prompt template')
     start=time.monotonic(); first=None; chunks=[]; terminal=None
-    with call('/completion',{'prompt':prompt,'n_predict':128,'temperature':0,'seed':17,'cache_prompt':False,'stream':True,'timings_per_token':True},timeout=90) as resp:
+    body={'prompt':prompt,'n_predict':128,'temperature':0,'seed':17,'cache_prompt':False,'stream':True,'timings_per_token':True}
+    if mode=='schema': body['json_schema']=answer_schema(task)
+    with call('/completion',body,timeout=90) as resp:
         n=0
         for line in resp:
             n+=len(line); require(n<=MAX_RESPONSE,'oversized stream')
@@ -318,23 +365,23 @@ def complete(task, repeat):
     elapsed=time.monotonic()-start
     require(first is not None and terminal is not None and terminal.get('truncated') is not True,'incomplete completion stream')
     text=''.join(chunks); require(len(text)<=4000,'oversized output')
-    t=terminal['timings']; passed,correct=score(task,text)
-    return {'id':task['id'],'repeat':repeat,'response':text,'pass':passed,'correct':correct,'total':len(task['expected']),'ttft_s':first,'elapsed_s':elapsed,'prompt_tokens':t['prompt_n']+t.get('cache_n',0),'cache_tokens':t.get('cache_n',0),'output_tokens':t['predicted_n'],'decode_tps':t['predicted_per_second'],'prompt_tps':t['prompt_per_second']}
+    t=terminal['timings']
+    return {'id':task['id'],'mode':mode,'repeat':repeat,'response':text,**grade(task,text),'ttft_s':first,'elapsed_s':elapsed,'prompt_tokens':t['prompt_n']+t.get('cache_n',0),'cache_tokens':t.get('cache_n',0),'output_tokens':t['predicted_n'],'decode_tps':t['predicted_per_second'],'prompt_tps':t['prompt_per_second']}
 
 
 def validate_report(raw):
-    require(len(raw)<=MAX_RESPONSE,'oversized report')
+    require(len(raw)<=MAX_REPORT,'oversized report')
     r=json.loads(raw); required={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True}
     require(all(r.get(k)==v for k,v in required.items()),'report identity mismatch')
-    rows=r['rows']; require(len(rows)==2*len(TASKS),'incomplete benchmark')
-    for i,row in enumerate(rows):
-        task=TASKS[i%len(TASKS)]; require(row['id']==task['id'] and row['repeat']==i//len(TASKS),'row order mismatch')
-        passed,num=score(task,row['response']); require(type(row['pass']) is bool and row['pass']==passed and type(row['correct']) is int and row['correct']==num and row['total']==len(task['expected']),'score mismatch')
+    rows=r['rows']; wanted=plan(); require(len(rows)==len(wanted),'incomplete benchmark')
+    for row,(task,mode,repeat) in zip(rows,wanted):
+        require((row['id'],row['mode'],row['repeat'])==(task['id'],mode,repeat),'row order mismatch')
+        got=grade(task,row['response']); require(all(type(row[k]) is type(v) and row[k]==v for k,v in got.items()),'score mismatch')
         for k in ('ttft_s','elapsed_s','decode_tps','prompt_tps'):
             require(type(row[k]) in (int,float) and math.isfinite(row[k]) and row[k]>0,'invalid timing')
         require(type(row['cache_tokens']) is int and 0<=row['cache_tokens']<=row['prompt_tokens'],'invalid cache count')
         require(row['ttft_s']<=row['elapsed_s'] and type(row['output_tokens']) is int and 1<=row['output_tokens']<=128 and type(row['prompt_tokens']) is int and 0<row['prompt_tokens']<=4096,'invalid token/latency counts')
-    require(type(r['passed']) is int and r['passed']==sum(row['pass'] for row in rows),'aggregate mismatch')
+    require(type(r['passed']) is int and r['passed']==sum(row['pass'] for row in rows) and r['summary']==summarize(rows),'aggregate mismatch')
     for k in ('download_s','load_s','probe_bytes_per_s'):
         require(type(r[k]) in (int,float) and math.isfinite(r[k]) and r[k]>0,'invalid startup timing')
     require(type(r['gpu_model_mib']) is float and math.isfinite(r['gpu_model_mib']) and r['gpu_model_mib']>0,'no model weights on GPU')
@@ -396,12 +443,12 @@ def run(seconds):
             layers,gpu_mib=gpu_offload((RESULTS/'server.log').read_text(errors='replace'))
             stage('inference',load_s=round(load_s,3),offloaded_layers=layers,gpu_model_mib=gpu_mib)
             rows=[]
-            for repeat in range(2):
-                for task in TASKS:
-                    require(deadline-time.monotonic()>100,'benchmark deadline reached')
-                    rows.append(complete(task,repeat))
-                    event('answer',**rows[-1])  # kept if a later answer fails
-            report={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'download_s':download_s,'load_s':load_s,'probe_bytes_per_s':rate,'offloaded_layers':layers,'gpu_model_mib':gpu_mib,'rows':rows,'passed':sum(x['pass'] for x in rows)}
+            for task,mode,repeat in plan():
+                require(deadline-time.monotonic()>100,'benchmark deadline reached')
+                rows.append(complete(task,mode,repeat))
+                event('answer',**rows[-1])  # kept if a later answer fails
+            report={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'download_s':download_s,'load_s':load_s,'probe_bytes_per_s':rate,'offloaded_layers':layers,'gpu_model_mib':gpu_mib,'rows':rows,'passed':sum(x['pass'] for x in rows),'summary':summarize(rows)}
+            for row in report['summary']: event('score',**row)
             validate_report(json.dumps(report).encode()); atomic_json(RESULTS/'qwen-report.json',report)
         finally:
             proc.terminate()
