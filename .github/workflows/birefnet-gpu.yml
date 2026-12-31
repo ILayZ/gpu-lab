@@ -1,0 +1,106 @@
+name: BiRefNet standalone GPU benchmark
+on:
+  pull_request:
+    paths:
+      - 'experiments/birefnet/**'
+      - 'experiments/madrona/lium_job.py'
+      - 'experiments/madrona/test_birefnet_job.py'
+      - '.github/workflows/birefnet-gpu.yml'
+  workflow_dispatch:
+    inputs:
+      gpu:
+        description: Exact eligible public Lium GPU SKU
+        type: string
+        required: true
+      tier:
+        description: Actual catalogue tier, not Secure-as-Spot
+        type: choice
+        options: [secure, spot]
+        required: true
+      confirmation:
+        description: 'quote only BiRefNet GPU TIER 15m target max $0.30 OR rent BiRefNet GPU TIER 15m target 1h max $0.30'
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  controller-tests:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          cd experiments/madrona
+          python3 -m unittest -v test_job test_aloma_job test_qwen_job test_birefnet_job
+          bash -n ../birefnet/run.sh ../birefnet/preflight-cuda.sh
+  quote-only:
+    if: github.event_name == 'workflow_dispatch' && inputs.confirmation == format('quote only BiRefNet {0} {1} 15m target max $0.30', inputs.gpu, inputs.tier) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    environment: lium-lumine2
+    concurrency:
+      group: madrona-grenoble-rental
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      BIREFNET_GPU: ${{ inputs.gpu }}
+      BIREFNET_TIER: ${{ inputs.tier }}
+      CONFIRM: ${{ inputs.confirmation }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate before obtaining key
+        run: cd experiments/madrona && python3 -m unittest -v test_job test_aloma_job test_qwen_job test_birefnet_job
+      - name: Free native quote only
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+        run: python3 -I experiments/madrona/lium_job.py --birefnet --quote-only
+      - name: Verify absence even after failure
+        if: always()
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+        run: python3 -I experiments/madrona/lium_job.py --birefnet --cleanup-quote-only
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: birefnet-free-quote
+          path: experiments/birefnet/results/quote-only.json
+          if-no-files-found: ignore
+          retention-days: 7
+  single-gpu:
+    if: github.event_name == 'workflow_dispatch' && inputs.confirmation == format('rent BiRefNet {0} {1} 15m target 1h max $0.30', inputs.gpu, inputs.tier) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    environment: lium-lumine2
+    concurrency:
+      group: madrona-grenoble-rental
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      BIREFNET_GPU: ${{ inputs.gpu }}
+      BIREFNET_TIER: ${{ inputs.tier }}
+      CONFIRM: ${{ inputs.confirmation }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate before obtaining key
+        run: cd experiments/madrona && python3 -m unittest -v test_job test_aloma_job test_qwen_job test_birefnet_job
+      - name: One named rent maximum; run and remove
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+        run: python3 -I experiments/madrona/lium_job.py --birefnet
+      - name: Verify exact own pod removed
+        if: always()
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+        run: python3 -I experiments/madrona/lium_job.py --birefnet --cleanup-only
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: birefnet-gpu-results
+          path: experiments/birefnet/results/
+          if-no-files-found: ignore
+          retention-days: 7
