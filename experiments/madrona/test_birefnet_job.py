@@ -61,8 +61,25 @@ exit 0
         feed={"count":2,"nodes":[self.node|{"id":a},self.node|{"id":b,"tier":"spot"}]}
         reply={"success":True,"dry_run":True,"pod_id":None,"selected_executor":{"id":b},"price_per_hour":.15,
                "alternatives_considered":[{"id":a,"price_per_hour":.15}]}
-        with patch.object(job,"api",side_effect=[feed,reply,[]]), self.assertRaisesRegex(RuntimeError,"no provider-confirmed exact GPU"):
+        with patch.object(job,"TARGET_TIER","spot"),patch.object(job,"api",side_effect=[{"count":2,"nodes":[self.node|{"id":a,"tier":"spot"},self.node|{"id":b,"tier":"secure"}]},reply,[]]), self.assertRaisesRegex(RuntimeError,"no provider-confirmed exact GPU"):
             job.select_live_offer("pub","123",1,set(),"key")
+    def test_secure_exact_quote_rejects_bad_allocation_and_cost(self):
+        node="00000000-0000-4000-8000-000000000001"
+        feed={"count":1,"nodes":[self.node|{"id":node,"gpu_driver":"615.71.09"}]}
+        q={"executor_id":node,"gpu_count":1,"hours":1,"price_per_hour":.15,"total_usd":.15,"lines":[{"item":"compute","unit":"hour","rate_usd":.15,"quantity":1,"amount_usd":.15}],"allocation":{"share":1.0,"ram_gb":24,"local_volume_gb":40,"storage_gb":40}}
+        good={"is_cached_template":True,"docker_image_size":6491891139,"estimated_seconds":20,"is_slow_machine":False}
+        default=[{"docker_image":"daturaai/pytorch","docker_image_tag":job.TAG,"pre_pull":False}]
+        with patch.object(job,"api",side_effect=[feed,q,default,good,[]]) as api:
+            receipt={};offer=job.select_live_offer("pub","123",1,set(),"key",receipt)
+            self.assertEqual(offer["id"],node);self.assertEqual(receipt["exact_node_quote"]["total_usd"],.15)
+            self.assertIn(f"/executors/{node}/quote?",api.call_args_list[1].args[0])
+            self.assertTrue(all(len(x.args)==1 for x in api.call_args_list))
+        for changed in ({"executor_id":"00000000-0000-4000-8000-000000000002"},{"gpu_count":2},{"hours":.25},{"total_usd":.31},{"price_per_hour":.31},{"lines":[]},{"allocation":None},{"allocation":q["allocation"]|{"ram_gb":15}},{"allocation":q["allocation"]|{"storage_gb":None}}):
+            with patch.object(job,"api",side_effect=[feed,q|changed]) as api,self.assertRaisesRegex(RuntimeError,"no exact secure GPU quote"):
+                job.select_live_offer("pub","123",1,set(),"key",{})
+            self.assertEqual(api.call_count,2)
+        with patch.object(job,"api",side_effect=[feed,q,default,good|{"is_cached_template":False}]),self.assertRaisesRegex(RuntimeError,"no exact secure GPU quote"):
+            job.select_live_offer("pub","123",1,set(),"key",{})
     def test_validator_rejects_cpu_and_wrong_input(self):
         spec=importlib.util.spec_from_file_location("validator", job.HERE/"validate.py")
         v=importlib.util.module_from_spec(spec);spec.loader.exec_module(v)

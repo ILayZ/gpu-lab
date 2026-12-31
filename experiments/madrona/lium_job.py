@@ -533,6 +533,61 @@ def verify_birefnet_image(offer, key, receipt):
     if receipt is not None:receipt["image_preflight"]=info
     print("BiRefNet image preflight:",json.dumps(info,allow_nan=False),flush=True)
 
+def secure_birefnet_node_quote(matching,key,receipt):
+    """Exact-node pricing GET, not a rent-by-spec alternative selection.
+
+    Official GET /executors/{id}/quote returns the actual per-pod allocation
+    and one-hour line items; it does NOT reserve capacity. Fresh catalogue
+    eligibility, authenticated cache estimate and named rent's own checks all
+    still apply. Limit three free candidates to keep controller time bounded.
+    """
+    if WORKLOAD!="birefnet" or TARGET_TIER!="secure":
+        raise RuntimeError("secure BiRefNet only")
+    confirmed=[]
+    diagnostics=[]
+    for n in matching[:3]:
+        node=canonical_uuid(n.get("id"))
+        if node is None or n.get("tier")!="secure" or list(rejections(n)):
+            raise RuntimeError("invalid secure catalogue node")
+        phase="quote_api"
+        try:
+            q=urllib.parse.urlencode({"hours":1,"gpu_count":1,"template_id":TEMPLATE})
+            quote=api(f"/executors/{node}/quote?"+q,key=key)
+            phase="quote_identity"
+            if not isinstance(quote,dict) or canonical_uuid(quote.get("executor_id"))!=node or type(quote.get("gpu_count")) is not int or quote["gpu_count"]!=1 or not finite_number(quote.get("hours")) or quote["hours"]!=1:
+                raise RuntimeError("exact quote identity unverified")
+            phase="quote_cost"
+            rate,total=quote.get("price_per_hour"),quote.get("total_usd")
+            if not valid_price(rate) or not valid_price(total) or not math.isclose(rate,total,rel_tol=0,abs_tol=1e-8):
+                raise RuntimeError("exact quote cost unverified")
+            lines=quote.get("lines")
+            if not isinstance(lines,list) or not all(isinstance(x,dict) for x in lines):raise RuntimeError("quote lines missing")
+            compute=[x for x in lines if x.get("item")=="compute"]
+            extras=[x for x in lines if x.get("item")!="compute"]
+            if len(compute)!=1 or compute[0].get("unit")!="hour" or not all(finite_number(compute[0].get(k)) for k in ("rate_usd","quantity","amount_usd")) or compute[0]["quantity"]!=1 or not math.isclose(compute[0]["rate_usd"],rate,rel_tol=0,abs_tol=1e-8) or not math.isclose(compute[0]["amount_usd"],total,rel_tol=0,abs_tol=1e-8):
+                raise RuntimeError("compute line unverified")
+            if any(x.get("item") not in ("volume","backup","egress") or not finite_number(x.get("quantity")) or x["quantity"]!=0 or x.get("amount_usd") not in (0,None) for x in extras):
+                raise RuntimeError("unexpected additional charges")
+            phase="quote_allocation"
+            allocation=quote.get("allocation")
+            if not isinstance(allocation,dict) or not at_least(allocation.get("ram_gb"),MIN_ALLOC_RAM) or not at_least(allocation.get("local_volume_gb"),MIN_DISK) or not at_least(allocation.get("storage_gb"),MIN_DISK) or not finite_number(allocation.get("share")) or not math.isclose(allocation["share"],1/n["gpu_count"],rel_tol=1e-6,abs_tol=0):
+                raise RuntimeError("exact quote resources unverified")
+            phase="image_cache"
+            candidate={**n,"catalogue_price":n["selected_price"],"selected_price":rate}
+            temp={}
+            verify_birefnet_image(candidate,key,temp)
+            confirmed.append((candidate,temp["image_preflight"],{"mode":"exact_node_get","hours":1,"gpu_count":1,"total_usd":total,"allocated_ram_gb":allocation["ram_gb"],"allocated_local_volume_gb":allocation["local_volume_gb"],"allocated_storage_gb":allocation["storage_gb"],"reservation":False}))
+            diagnostics.append({"node":node,"status":"usable","rate":rate})
+        except (RuntimeError,LiumAPIError,ValueError,TypeError,KeyError) as err:
+            # No remote response strings/keys emitted.
+            diagnostics.append({"node":node,"status":"rejected","phase":phase,"reason":type(err).__name__})
+    if receipt is not None:receipt["exact_node_quote_candidates"]=diagnostics
+    if not confirmed:raise RuntimeError("no exact secure GPU quote with verified allocation and cached image; no rent")
+    chosen,cache,info=min(confirmed,key=lambda x:offer_order(x[0]))
+    if receipt is not None:receipt.update(image_preflight=cache,exact_node_quote=info)
+    print("Exact read-only node quote:",json.dumps(info,allow_nan=False),flush=True)
+    return chosen
+
 def select_live_offer(pubkey, run_id, attempt, excluded, key, receipt=None, receipt_path=None, explain=False):
     # Native dry run confirms real pod-sized resources and server-side live
     # feasibility; cross-check exact model/24 GB/driver with public catalogue.
@@ -545,6 +600,10 @@ def select_live_offer(pubkey, run_id, attempt, excluded, key, receipt=None, rece
     matching = [n for n in candidates if n["id"] not in excluded]
     if not matching:
         raise RuntimeError("no fresh eligible catalogue offer; no rent")
+    if WORKLOAD=="birefnet" and TARGET_TIER=="secure":
+        chosen=secure_birefnet_node_quote(matching,key,receipt)
+        refuse_dry_run_pod(key,pod_name(run_id),receipt,receipt_path)
+        return chosen
     try:
         # Official SDK deliberately omits Idempotency-Key on a dry run.
         # Default mode also quotes actual Spot nodes at their listed price.
