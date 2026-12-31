@@ -268,7 +268,7 @@ def server_rehearsal():
             try: proc.wait(timeout=10)
             except subprocess.TimeoutExpired: proc.kill();proc.wait()
             SERVER_PID=None
-    require(all(r['format_ok'] for r in rows if r['mode']=='schema'),'structured output did not follow its schema')
+    require(all(r['schema_ok'] for r in rows if r['mode']=='schema'),'structured output did not follow its schema')
     text=path.read_text(errors='replace')
     require(re.search(r'offloaded\s+\d+/\d+\s+layers\s+to GPU',text) and re.search(r'CPU\w*\s+model buffer size\s*=',text),'placement lines missing from server log')
     try: gpu_offload(text)
@@ -303,19 +303,22 @@ def is_answer(task, value):
 def grade(task, text):
     """Format and decision are separate questions.
 
-    format_ok: the whole text is the requested array. The answer itself is the
+    format_ok: the whole text is an array of the right length and type.
+    schema_ok: it also uses only the allowed labels, as answer_schema() demands.
+    The answer itself is the
     first such array anywhere in the text, never a later or better one.
     pass is the strict v1 criterion: both the format and every item are right.
     """
     text=text.strip(); found=None; decoder=json.JSONDecoder()
-    try: format_ok=is_answer(task,json.loads(text))
-    except ValueError: format_ok=False
+    try: whole=json.loads(text)
+    except ValueError: whole=None
+    format_ok=is_answer(task,whole); schema_ok=format_ok and all(x in task['labels'] for x in whole)
     for start in (m.start() for m in re.finditer(r'\[',text)):
         try: value,_=decoder.raw_decode(text,start)
         except ValueError: continue
         if is_answer(task,value): found=value; break
     correct=0 if found is None else sum(a==b for a,b in zip(found,task['expected']))
-    return {'format_ok':format_ok,'answer_found':found is not None,'correct':correct,'total':len(task['expected']),'pass':format_ok and correct==len(task['expected'])}
+    return {'format_ok':format_ok,'schema_ok':schema_ok,'answer_found':found is not None,'correct':correct,'total':len(task['expected']),'pass':format_ok and correct==len(task['expected'])}
 
 
 def plan():
@@ -330,7 +333,7 @@ def summarize(rows):
         ids={task['id'] for task in tasks}; labels=[x for task in tasks for x in task['expected']]
         for mode in MODES:
             mine=[r for r in rows if r['mode']==mode and r['id'] in ids]
-            out.append({'set':group,'rule':rule,'mode':mode,'answers':len(mine),**{k:sum(r[k] for r in mine) for k in ('format_ok','answer_found','pass')},
+            out.append({'set':group,'rule':rule,'mode':mode,'answers':len(mine),**{k:sum(r[k] for r in mine) for k in ('format_ok','schema_ok','answer_found','pass')},
                         'correct_items':sum(r['correct'] for r in mine),'items':sum(r['total'] for r in mine),'guess_items':max(map(labels.count,labels))*REPEATS})
     return out
 

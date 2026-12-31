@@ -31,6 +31,19 @@ class ContractSmoke(unittest.TestCase):
         wrong=json.dumps([not x for x in task['expected']])
         self.assertEqual(got(f'{wrong} Correction: {right}'),(False,True,0,False))
 
+    def test_schema_compliance_needs_allowed_labels(self):
+        words,flags=bench.TASKS[0],bench.TASKS[2]
+        def got(task,answer): return tuple(bench.grade(task,json.dumps(answer))[k] for k in ('format_ok','schema_ok','answer_found','correct','pass'))
+        right=words['expected']; n=len(right)
+        self.assertEqual(got(words,right),(True,True,True,n,True))
+        # The right shape with a label outside the enum: one wrong item, not schema output.
+        self.assertEqual(got(words,['outside enum']+right[1:]),(True,False,True,n-1,False))
+        self.assertEqual(got(flags,[int(x) for x in flags['expected']]),(False,False,False,0,False))
+        fenced=bench.grade(words,'```json\n'+json.dumps(right)+'\n```'); self.assertEqual((fenced['schema_ok'],fenced['correct']),(False,n))
+        for task in bench.TASKS: self.assertLessEqual(set(task['expected']),set(task['labels']))
+        rows=[dict(id=t['id'],mode=m,repeat=r,**bench.grade(t,json.dumps(['outside enum']*n if t is words else t['expected']))) for t,m,r in bench.plan()]
+        for row in bench.summarize(rows)[:2]: self.assertEqual((row['format_ok'],row['schema_ok'],row['correct_items']),(2,0,0),row['mode'])
+
     def test_answers_of_the_first_paid_run(self):
         real=json.loads((bench.HERE/'run_52941643376.json').read_text())
         got={t['id']:bench.grade(t,real[t['id']]) for t in bench.TASKS if t['set']=='v1'}
