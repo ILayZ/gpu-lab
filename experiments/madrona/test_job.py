@@ -913,6 +913,7 @@ class SafetyTests(unittest.TestCase):
     def test_run_remote_with_real_processes(self):
         class Copies:
             count = 0
+            def show_output(self): pass
             def copy(self, timeout):
                 self.count += 1
         with tempfile.TemporaryFile() as log, patch.object(job, "SNAPSHOT_SECONDS", .05):

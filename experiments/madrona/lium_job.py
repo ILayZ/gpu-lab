@@ -48,10 +48,11 @@ WORKLOAD = "madrona"
 POD_PREFIX = "madrona-bench-"
 PACKAGE_FILES = ("run.sh", "bench.py", "nvrtc_probe.py")
 RUN_MODE = "gpu"
-QWEN_RESULTS = {"install.log", "versions.txt", "gpu.csv", "resources.json", "transfer.json", "qwen-report.json", "server.log"}
+QWEN_RESULTS = {"install.log", "versions.txt", "gpu.csv", "events.jsonl", "resources.json", "transfer.json", "qwen-report.json", "server.log"}
 ALOMA_RESULTS = {"install.log", "versions.txt", "gpu.csv", "aloma-report.json", "aloma-report.log"}
 MAX_ARTIFACT = 40 * 1024 * 1024
 SNAPSHOT_SECONDS = 45
+MAX_LOG_LINES, MAX_LOG_CHARS = 300, 6000
 # Replies that prove a dry-run request was refused and created nothing.
 DRY_RUN_REFUSALS = {(409, "no_executor_matches_spec"), (422, "validation_error")}
 # Written by the controller; a pod must never replace them.
@@ -552,6 +553,19 @@ def replace_results(raw, dest):
     return len(files)
 
 
+def mark(receipt, stage, **fields):
+    """Controller timeline, printed and kept in the receipt; never raises."""
+    try:
+        now = dt.datetime.now(dt.timezone.utc)
+        rows = receipt.setdefault("timeline", [])
+        first = utc(rows[0]["utc"]) if rows else now
+        row = {"stage": stage, "utc": now.isoformat(), "elapsed_s": round((now - first).total_seconds(), 1), **fields}
+        rows.append(row)
+        print("Stage:", json.dumps(row), flush=True)
+    except Exception:
+        pass
+
+
 class Telemetry:
     """Copy results from the pod during the run and once more before deletion.
 
@@ -565,6 +579,7 @@ class Telemetry:
         self.ssh = ssh
         self.receipt = receipt
         self.closed = False
+        self.shown = 0
         self.info = receipt["telemetry"] = {"status": "unavailable", "snapshots": 0, "failed_copies": 0}
 
     def copy(self, timeout):
@@ -593,10 +608,35 @@ class Telemetry:
         self.save()
         return rc == 0
 
+    def show_output(self):
+        """Echo new Qwen4 output into the job log; works even if copies fail.
+
+        Pod text is untrusted: JSON escaping keeps it on one prefixed line and
+        "##[" is broken up, so it cannot act as an Actions workflow command.
+        """
+        if WORKLOAD != "qwen4":
+            return
+        try:
+            path = RESULTS / "remote.log"
+            if not path.is_file():
+                return
+            # The last item is empty or a line still being written.
+            lines = path.read_text(errors="replace").split("\n")[:-1]
+            for line in lines[self.shown:MAX_LOG_LINES]:
+                self.shown += 1
+                try:
+                    text = json.dumps(json.loads(line))
+                except ValueError:
+                    text = json.dumps(line)
+                print("Pod:", text[:MAX_LOG_CHARS].replace("##[", "# #["), flush=True)
+        except Exception as err:
+            print("Pod output:", type(err).__name__, flush=True)
+
     def finish(self, run_ended, timeout=45, attempts=2):
         """Last copy before deletion, bounded in time and made only once."""
         if self.closed:
             return
+        self.show_output()
         for attempt in range(attempts):
             if self.copy(timeout):
                 if run_ended:
@@ -628,6 +668,7 @@ def run_remote(command, log, limit, telemetry):
                 return proc.wait(timeout=min(SNAPSHOT_SECONDS, left))
             except subprocess.TimeoutExpired:
                 if end - time.monotonic() > 0:
+                    telemetry.show_output()
                     telemetry.copy(timeout=20)
     finally:
         if proc.poll() is None:
@@ -651,7 +692,7 @@ def provision_payload(pubkey, run_id, offer):
     if not valid_price(offer.get("selected_price")):
         raise ValueError("quote exceeds the rental cap")
     # Lium permits increases up to $0.01 above expected price. Clamp the
-    # expected price to $0.29 so even that tolerance cannot exceed $0.30.
+    # expected price to cap - $0.01 so even that tolerance cannot exceed the cap.
     return {"pod_name": pod_name(run_id), "user_public_key": pubkey,
             "template_id": TEMPLATE, "gpu_count": 1, "termination_hours": 1,
             "enable_jupyter": False, "enable_backups": False,
@@ -1188,6 +1229,7 @@ def main():
                 if node in excluded:
                     raise RuntimeError("refusing previously rejected node")
                 record_offer(receipt, offer)
+                mark(receipt, "offer_selected", tier=offer["selected_tier"], usd_per_hour=offer["selected_price"])
                 started = dt.datetime.now(dt.timezone.utc)
                 deadline = time.monotonic() + (TARGET_MINUTES-10) * 60
                 end_at = started + dt.timedelta(minutes=TARGET_MINUTES-6)
@@ -1228,6 +1270,7 @@ def main():
                 current["outcome"] = "rented"
                 receipt.update(pod_id=pod_id, state="rented", cleanup="ttl_only")
                 save_receipt(receipt)
+                mark(receipt, "rented")
                 break
             if pod_id is None:
                 raise RuntimeError("no confirmed rental; inspect receipt")
@@ -1260,6 +1303,7 @@ def main():
                     raise RuntimeError("boot failed or exceeded 15 minutes")
                 time.sleep(10)
                 status = api(f"/pods/{pod_id}", key=key)
+            mark(receipt, "pod_running")
             host, port = parse_ssh(status["ssh_connect_cmd"])
             ssh = ["ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
                    "-o", f"UserKnownHostsFile={known}", "-o", "GlobalKnownHostsFile=/dev/null",
@@ -1274,6 +1318,7 @@ def main():
                 time.sleep(5)
             else:
                 raise RuntimeError("SSH inaccessible")
+            mark(receipt, "ssh_ready")
             package = io.BytesIO()
             with tarfile.open(fileobj=package, mode="w:gz") as tar:
                 for filename in PACKAGE_FILES:
@@ -1282,15 +1327,17 @@ def main():
                            env=child_env(), check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             receipt["state"] = "running"
             save_receipt(receipt)
-            # No remote stdout in Actions commands. Collect only bounded results afterwards.
+            # Remote stdout goes to remote.log; the job log gets an inert, bounded echo.
             left = int(deadline - time.monotonic()) - 90
             if left < 60:
                 raise RuntimeError("not enough time for benchmark")
             telemetry = Telemetry(ssh, receipt)
+            mark(receipt, "benchmark_started", limit_s=left)
             with (RESULTS / "remote.log").open("wb") as log:
                 remote_args = f"{RUN_MODE} {left}" if WORKLOAD == "qwen4" else RUN_MODE
                 rc = run_remote(ssh + [f"timeout {left} bash {REMOTE}/run.sh {remote_args}"], log, left + 15, telemetry)
             receipt["remote_exit_code"] = rc
+            mark(receipt, "benchmark_ended", exit_code=rc)
             telemetry.finish(run_ended=rc not in (124, 255))
             receipt["state"] = "partial_or_failure"
             if rc:
@@ -1337,7 +1384,12 @@ def main():
                         if receipt.get("state") == "finished":
                             receipt["state"] = "partial_or_failure"
                         print("ALoMa final telemetry receipt:",type(err).__name__,flush=True)
+                if telemetry is not None:
+                    mark(receipt, "telemetry_saved", status=telemetry.info["status"], snapshots=telemetry.info["snapshots"],
+                         failed_copies=telemetry.info["failed_copies"],
+                         files={k: v["bytes"] for k, v in telemetry.info.get("manifest", {}).items()})
                 receipt["cleanup"] = delete_and_verify(key, pod_id, name)
+                mark(receipt, "pod_removal", result=receipt["cleanup"])
                 receipt["billing_record"] = billing_record(key, pod_id)
             elif receipt["state"] == "dry_run_requested":
                 receipt["cleanup"] = cleanup_after_dry_run(key, name, receipt)
@@ -1433,10 +1485,10 @@ def configure_qwen():
     PACKAGE_FILES, RUN_MODE = ("run.sh", "bench.py", "pins.json", "tasks.json"), "cuda"
     HERE = HERE.parent / "qwen4"
     RESULTS, REMOTE = HERE / "results", "/tmp/qwen4-bench"
-    MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN = .30, 55, 54, 100, 300
+    MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN = .35, 55, 54, 100, 300
     TARGET_MINUTES, TARGET_TIER, MAX_RENT_ATTEMPTS = int(minutes), tier, 1
-    CONFIRM = f"rent Qwen4 RTX4090 {tier} {minutes}m target 1h max $0.30"
-    QUOTE_CONFIRM = f"quote only Qwen4 RTX4090 {tier} {minutes}m target max $0.30"
+    CONFIRM = f"rent Qwen4 RTX4090 {tier} {minutes}m target 1h max $0.35"
+    QUOTE_CONFIRM = f"quote only Qwen4 RTX4090 {tier} {minutes}m target max $0.35"
 
 
 def interrupted(*_):
