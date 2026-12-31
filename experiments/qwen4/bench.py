@@ -119,7 +119,7 @@ GPU_FIELDS=('utilization.gpu','memory.used','power.draw','temperature.gpu','cloc
 SAMPLE_COLUMNS=('unix_time','stage','gpu_util_percent','gpu_memory_mib','gpu_power_w','gpu_temp_c','gpu_clock_mhz','host_mem_available_bytes','disk_free_bytes','net_rx_bytes','server_rss_bytes','server_cpu_ticks')
 
 
-def event(name, **fields):
+def event(name, /, **fields):
     """Timeline entry: events.jsonl for the controller, stdout for remote.log."""
     row={'event':name,'unix_time':round(time.time(),3),'run_s':round(time.monotonic()-STARTED,3),**fields}
     line=json.dumps(row,allow_nan=False)
@@ -130,7 +130,7 @@ def event(name, **fields):
     if name=='stage': ENTERED.append(fields['stage'])
 
 
-def stage(name, **fields):
+def stage(name, /, **fields):
     global STAGE
     STAGE=name; WAKE.set()  # even a stage shorter than the interval gets a sample
     event('stage',stage=name,**fields)
