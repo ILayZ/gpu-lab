@@ -21,6 +21,16 @@ static int sw(const char *s) {
     return strstr(s,"llvmpipe") || strstr(s,"lavapipe") || strstr(s,"softpipe") ||
            strstr(s,"SwiftShader") || strstr(s,"software") || strstr(s,"Software");
 }
+static int uuid_nonzero(const uint8_t uuid[VK_UUID_SIZE]) {
+    for (unsigned i=0;i<VK_UUID_SIZE;++i) if(uuid[i]) return 1;
+    return 0;
+}
+static void json_uuid(const uint8_t uuid[VK_UUID_SIZE]) {
+    if(!uuid_nonzero(uuid)) {printf("null");return;}
+    putchar('"');
+    for(unsigned i=0;i<VK_UUID_SIZE;++i) printf("%02x",(unsigned)uuid[i]);
+    putchar('"');
+}
 static uint32_t mem_type(VkPhysicalDevice p, uint32_t mask, VkMemoryPropertyFlags flags) {
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(p,&mp);
@@ -60,28 +70,53 @@ int main(int argc,char **argv) {
     VkCommandPool pool=VK_NULL_HANDLE; VkFence fence=VK_NULL_HANDLE;
     int mapped=0; void *pixels=NULL;
     const char *reason="instance";
-    VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.pApplicationName="GPU Lab original triangle",.apiVersion=VK_API_VERSION_1_0};
+    VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.pApplicationName="GPU Lab original triangle",.apiVersion=VK_API_VERSION_1_1};
     VkInstanceCreateInfo ici={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,.pApplicationInfo=&app};
     VK_OK(vkCreateInstance(&ici,NULL,&instance));
     printf("{\"event\":\"instance\"}\n");
     reason="physical_device";
-    uint32_t n=0, matched=0;
+    uint32_t n=0, matched=0, missing_uuid=0;
     VK_OK(vkEnumeratePhysicalDevices(instance,&n,NULL));
-    if (!n || n>64) goto done;
-    VK_OK(vkEnumeratePhysicalDevices(instance,&n,ps));
+    if(n>64) {
+        printf("{\"event\":\"enumeration\",\"reported_count\":%u,\"error\":\"device_limit_exceeded\"}\n",n);
+        goto done;
+    }
+    if(n) VK_OK(vkEnumeratePhysicalDevices(instance,&n,ps));
     VkPhysicalDeviceProperties props={0};
+    uint8_t matched_uuids[64][VK_UUID_SIZE]={{0}};
+    printf("{\"event\":\"enumeration\",\"devices\":[");
     for(uint32_t i=0;i<n;++i) {
         VkPhysicalDeviceProperties pr;
         vkGetPhysicalDeviceProperties(ps[i],&pr);
+        VkPhysicalDeviceIDProperties id={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        if(pr.apiVersion>=VK_API_VERSION_1_1) {
+            VkPhysicalDeviceProperties2 pr2={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,.pNext=&id};
+            vkGetPhysicalDeviceProperties2(ps[i],&pr2);
+        }
         int valid=ci ? pr.deviceType==VK_PHYSICAL_DEVICE_TYPE_CPU && sw(pr.deviceName) :
             pr.deviceType==VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && pr.vendorID==0x10de && !sw(pr.deviceName);
-        if(valid){p=ps[i];props=pr;++matched;}
+        if(i) putchar(',');
+        printf("{\"name\":");json_string(pr.deviceName);
+        printf(",\"vendor_id\":%u,\"device_type\":%u,\"device_uuid\":",pr.vendorID,pr.deviceType);
+        json_uuid(id.deviceUUID);
+        printf(",\"eligible\":%s}",valid?"true":"false");
+        if(!valid) continue;
+        if(!uuid_nonzero(id.deviceUUID)) {++missing_uuid;continue;}
+        int duplicate=0;
+        for(uint32_t j=0;j<matched;++j)
+            if(!memcmp(matched_uuids[j],id.deviceUUID,VK_UUID_SIZE)) {duplicate=1;break;}
+        if(!duplicate) {
+            memcpy(matched_uuids[matched],id.deviceUUID,VK_UUID_SIZE);
+            ++matched;
+            if(matched==1){p=ps[i];props=pr;}
+        }
     }
-    printf("{\"event\":\"enumeration\",\"matched\":%u}\n",matched);
-    if(matched!=1) goto done;
+    printf("],\"matched\":%u,\"missing_uuid\":%u}\n",matched,missing_uuid);
+    if(matched!=1 || missing_uuid) goto done;
     printf("{\"event\":\"device\",\"vulkan_device\":");json_string(props.deviceName);
-    printf(",\"vulkan_vendor_id\":%u,\"vulkan_device_type\":%u,\"driver_version_raw\":%u,\"api_version_raw\":%u}\n",
+    printf(",\"vulkan_vendor_id\":%u,\"vulkan_device_type\":%u,\"driver_version_raw\":%u,\"api_version_raw\":%u,\"device_uuid\":",
         props.vendorID,props.deviceType,props.driverVersion,props.apiVersion);
+    json_uuid(matched_uuids[0]);printf("}\n");
     reason="graphics_queue"; uint32_t qn=0,qf=UINT32_MAX;
     VkQueueFamilyProperties qs[256]; vkGetPhysicalDeviceQueueFamilyProperties(p,&qn,NULL);
     if(!qn || qn>256) goto done;

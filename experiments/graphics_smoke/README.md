@@ -9,7 +9,11 @@ activate or modify any rental workflow. Requested in
 ## What it tests
 
 * Headless Vulkan: enumerate one unambiguously matched NVIDIA discrete GPU
-  (in software CI: one CPU implementation), create a device and graphics
+  (in software CI: one CPU implementation) by nonzero Vulkan 1.1 device UUID,
+  not ICD enumeration row count. Duplicate rows for the same UUID are
+  allowed; distinct eligible UUIDs or missing eligible UUIDs fail closed.
+  Every enumerated device records its name, type, vendor ID, UUID (or null),
+  and mode eligibility, even when no device matches. Create a device and graphics
   queue, allocate a 64x64 offscreen color attachment and host-visible staging
   buffer, compile our original vertex/fragment shaders, render one triangle
   via vkCmdDraw, wait for the fence, copy the image and verify actual
@@ -34,9 +38,11 @@ activate or modify any rental workflow. Requested in
 ## Reproduce the free test (Ubuntu 24.04 CI)
 
 The GitHub workflow runs only this experiment on a hosted ephemeral CPU
-runner. Its installed dependencies are permitted solely inside that CI
+runner. A separate native CI check uses two private copies of the Mesa ICD
+manifest and verifies one unique CPU UUID, plus diagnostics for rejected
+hardware mode. Its installed dependencies are permitted solely inside that CI
 runner, not on a rented host. Local equivalent if dependencies already
-available: C compiler and X11/OpenGL/Vulkan development files,
+available: C compiler and X11/OpenGL/Vulkan 1.1+ development files,
 Mesa software Vulkan/GLX, glslang-tools, Xvfb and xauth. No external Python dependencies.
 
 ```sh
@@ -51,7 +57,7 @@ hardware_verified=false. Default hardware mode on a CPU-only machine must
 fail closed. The separate window status is skipped by default; if explicitly
 requested but unavailable, the overall status is partial (exit 2), preserving
 the successful Vulkan result. Reports retain completed native stages (device,
-raw driver/API versions, queue, resources, pipeline, submission, pixels,
+full enumeration inventory, raw driver/API versions, queue, resources, pipeline, submission, pixels,
 display/renderer/capture) even if later stages fail or time out. The top-level
 hardware_verified refers only to the independently validated Vulkan draw,
 not OpenGL or game compatibility; window.hardware_verified is independent.

@@ -84,7 +84,37 @@ def validate_vulkan(events: list, mode: str, out: Path) -> dict:
             raise ValueError("Vulkan did not use an NVIDIA discrete GPU")
     elif doc.get("vulkan_device_type") != 4 or not SW.search(name):
         raise ValueError("CPU Vulkan diagnostic did not use recognized software")
-    if by["enumeration"].get("matched") != 1 or not positive_int(doc.get("driver_version_raw")) or not positive_int(doc.get("api_version_raw")):
+    en = by["enumeration"]
+    devices = en.get("devices")
+    if not isinstance(devices, list) or not 1 <= len(devices) <= 64:
+        raise ValueError("missing Vulkan device inventory")
+    def valid_uuid(value):
+        return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{32}", value)) and value != "0"*32
+    eligible = []
+    for item in devices:
+        if (not isinstance(item, dict) or not isinstance(item.get("name"), str)
+                or not item["name"] or len(item["name"]) > 1024
+                or type(item.get("vendor_id")) is not int or not 0 <= item["vendor_id"] <= 0xffffffff
+                or type(item.get("device_type")) is not int or not 0 <= item["device_type"] <= 4
+                or (item.get("device_uuid") is not None and not valid_uuid(item["device_uuid"]))):
+            raise ValueError("invalid Vulkan device inventory")
+        software = bool(SW.search(item["name"]))
+        matches = (item["device_type"] == 2 and item["vendor_id"] == 0x10DE and not software
+                   if expected_hw else item["device_type"] == 4 and software)
+        if item.get("eligible") is not matches:
+            raise ValueError("inconsistent Vulkan device eligibility")
+        if matches:
+            if not valid_uuid(item.get("device_uuid")):
+                raise ValueError("eligible Vulkan device has no stable UUID")
+            eligible.append(item)
+    identities = {item["device_uuid"] for item in eligible}
+    if (len(identities) != 1 or type(en.get("matched")) is not int or en["matched"] != 1
+            or type(en.get("missing_uuid")) is not int or en["missing_uuid"] != 0
+            or not valid_uuid(doc.get("device_uuid")) or doc["device_uuid"] not in identities
+            or not any(item["name"] == name and item["vendor_id"] == doc.get("vulkan_vendor_id")
+                       and item["device_type"] == doc.get("vulkan_device_type")
+                       and item["device_uuid"] == doc.get("device_uuid") for item in eligible)
+            or not positive_int(doc.get("driver_version_raw")) or not positive_int(doc.get("api_version_raw"))):
         raise ValueError("ambiguous device or missing driver/API receipt")
     queue = by["queue"]
     if type(queue.get("family")) is not int or queue["family"] < 0 or not positive_int(queue.get("flags")) or not queue["flags"] & 1:

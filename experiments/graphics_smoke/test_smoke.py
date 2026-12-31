@@ -16,9 +16,13 @@ def make_ppm(path,green=False):
 
 def vk_receipt(mode="hardware"):
     hw=mode=="hardware"
-    return [{"event":"instance"},{"event":"enumeration","matched":1},
-            {"event":"device","vulkan_device":"NVIDIA GeForce RTX 4090" if hw else "llvmpipe",
-             "vulkan_vendor_id":0x10DE if hw else 0x10005,"vulkan_device_type":2 if hw else 4,
+    name="NVIDIA GeForce RTX 4090" if hw else "llvmpipe"
+    vendor,type_id=(0x10DE,2) if hw else (0x10005,4)
+    uuid="12"*16
+    return [{"event":"instance"},{"event":"enumeration","matched":1,"missing_uuid":0,
+            "devices":[{"name":name,"vendor_id":vendor,"device_type":type_id,"device_uuid":uuid,"eligible":True}]},
+            {"event":"device","vulkan_device":name,
+             "vulkan_vendor_id":vendor,"vulkan_device_type":type_id,"device_uuid":uuid,
              "driver_version_raw":1,"api_version_raw":1},
             {"event":"queue","family":0,"flags":1},{"event":"resources","width":64,"height":64},
             {"event":"pipeline"},{"event":"draw_submitted","vertices":3,"fence_complete":True},
@@ -54,6 +58,32 @@ class SmokeTests(unittest.TestCase):
         with self.assertRaises(ValueError): validate_vulkan(doc,"hardware",self.out)
     def test_ambiguous_device_rejected(self):
         doc=vk_receipt();doc[1]["matched"]=2
+        with self.assertRaises(ValueError): validate_vulkan(doc,"hardware",self.out)
+    def test_duplicate_icd_rows_same_uuid_are_one_device(self):
+        for mode in ("hardware","software_ci"):
+            doc=vk_receipt(mode)
+            doc[1]["devices"].append(dict(doc[1]["devices"][0]))
+            self.assertTrue(validate_vulkan(doc,mode,self.out)["vulkan_triangle_verified"])
+    def test_distinct_uuids_rejected_even_if_report_claims_one(self):
+        doc=vk_receipt()
+        doc[1]["devices"].append(dict(doc[1]["devices"][0],device_uuid="34"*16))
+        with self.assertRaises(ValueError): validate_vulkan(doc,"hardware",self.out)
+    def test_missing_and_zero_eligible_uuid_fail_closed(self):
+        for uuid in (None,"0"*32,"not-a-uuid"):
+            doc=vk_receipt()
+            doc[1]["devices"].append(dict(doc[1]["devices"][0],device_uuid=uuid))
+            with self.assertRaises(ValueError): validate_vulkan(doc,"hardware",self.out)
+    def test_selected_uuid_must_match_enumeration(self):
+        doc=vk_receipt()
+        doc[2]["device_uuid"]="34"*16
+        with self.assertRaises(ValueError): validate_vulkan(doc,"hardware",self.out)
+    def test_nonmatching_cpu_stays_in_inventory_without_affecting_unique_match(self):
+        doc=vk_receipt()
+        doc[1]["devices"].append(dict(name="llvmpipe",vendor_id=0x10005,device_type=4,device_uuid=None,eligible=False))
+        self.assertTrue(validate_vulkan(doc,"hardware",self.out)["hardware_verified"])
+    def test_forged_ineligible_distinct_gpu_rejected(self):
+        doc=vk_receipt()
+        doc[1]["devices"].append(dict(doc[1]["devices"][0],device_uuid="34"*16,eligible=False))
         with self.assertRaises(ValueError): validate_vulkan(doc,"hardware",self.out)
     def test_no_graphics_queue_rejected(self):
         doc=vk_receipt();doc[3]["flags"]=2
