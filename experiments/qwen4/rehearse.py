@@ -64,8 +64,9 @@ def main():
             with bench.recorded(): bench.run(900)
             report=bench.validate_directory(bench.RESULTS)
             events=[json.loads(x) for x in (bench.RESULTS/'events.jsonl').read_text().splitlines()]
+    bench.require(all(r['format_ok'] for r in report['rows'] if r['mode']=='schema'),'structured output did not follow its schema')
     kinds={e['event'] for e in events}
-    bench.require({'gpu','host','probe','fetched','answer','samples','finished'}<=kinds,'missing events: '+str(kinds))
+    bench.require({'gpu','host','probe','fetched','answer','samples','score','finished'}<=kinds,'missing events: '+str(kinds))
     print(f"rehearsal of run(): {len(report['rows'])} answers, {len(events)} events, controller validator accepted")
 
 

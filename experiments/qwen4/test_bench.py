@@ -17,18 +17,44 @@ class Response(io.BytesIO):
 
 
 class ContractSmoke(unittest.TestCase):
-    def test_strict_scoring(self):
-        task=bench.TASKS[2]
-        self.assertEqual(bench.score(task,json.dumps(task['expected'])),(True,6))
-        self.assertEqual(bench.score(task,'[1,0,0,0,0,0]'),(False,0))
-        self.assertEqual(bench.score(task,'```json\n[]\n```'),(False,0))
+    def test_format_and_decision_are_graded_apart(self):
+        task=bench.TASKS[2]; right=json.dumps(task['expected']); n=len(task['expected'])
+        def got(text): return tuple(bench.grade(task,text)[k] for k in ('format_ok','answer_found','correct','pass'))
+        self.assertEqual(got(f' {right}\n'),(True,True,n,True))
+        self.assertEqual(got(f'```json\n{right}\n```\n**Reasoning:** [1]'),(False,True,n,False))
+        self.assertEqual(got('[1,0,0,0,0,0]'),(False,False,0,False))
+        self.assertEqual(got('[true] [false'),(False,False,0,False))
+        self.assertEqual(got(''),(False,False,0,False))
+        # The first array counts, a corrected later one does not.
+        wrong=json.dumps([not x for x in task['expected']])
+        self.assertEqual(got(f'{wrong} Correction: {right}'),(False,True,0,False))
+
+    def test_answers_of_the_first_paid_run(self):
+        real=json.loads((bench.HERE/'run_52941643376.json').read_text())
+        got={t['id']:bench.grade(t,real[t['id']]) for t in bench.TASKS if t['set']=='v1'}
+        self.assertEqual({k:(v['correct'],v['total']) for k,v in got.items()},{'GP21_confirm':(2,4),'GP25_wait':(3,5),'VL_validation':(6,6),'GP35_pairs':(5,5)})
+        self.assertFalse(any(v['format_ok'] or v['pass'] for v in got.values()))
+
+    def test_schema_is_sent_only_in_schema_mode(self):
+        for task in (bench.TASKS[0],bench.TASKS[2]):
+            for mode in bench.MODES:
+                text=json.dumps(task['expected'])
+                raw=b'data: '+json.dumps({'content':text,'stop':True,'timings':{'prompt_n':9,'predicted_n':9,'predicted_per_second':40,'prompt_per_second':300}}).encode()+b'\n\n'
+                with patch.object(bench,'call',side_effect=[Response(b'{"prompt":"templated"}'),Response(raw)]) as call:
+                    self.assertTrue(bench.complete(task,mode,0)['pass'])
+                sent=[c.args[1] for c in call.call_args_list]
+                self.assertEqual('json_schema' in sent[1],mode=='schema')
+                self.assertNotIn(json.dumps(task['expected']),json.dumps(sent))
+        schema=bench.answer_schema(bench.TASKS[0])
+        self.assertEqual((schema['minItems'],schema['maxItems'],schema['items']['enum']),(4,4,bench.TASKS[0]['labels']))
+        self.assertEqual(bench.answer_schema(bench.TASKS[2])['items'],{'type':'boolean'})
 
     def test_stream_entry_point(self):
         task=bench.TASKS[0]; text=json.dumps(task['expected'])
         rows=[{'content':text[:8],'stop':False},{'content':text[8:],'stop':False},{'stop':True,'timings':{'prompt_n':100,'predicted_n':32,'predicted_per_second':40,'prompt_per_second':300}}]
         raw=b''.join(b'data: '+json.dumps(x).encode()+b'\n\n' for x in rows)
         with patch.object(bench,'call',side_effect=[Response(b'{"prompt":"templated"}'),Response(raw)]):
-            row=bench.complete(task,0)
+            row=bench.complete(task,'free',0)
         self.assertTrue(row['pass']); self.assertEqual(row['output_tokens'],32)
 
     def test_gpu_offload_needs_weights_on_the_device(self):
@@ -50,12 +76,12 @@ class ContractSmoke(unittest.TestCase):
 
     def test_report_and_mutations(self):
         rows=[]
-        for repeat in range(2):
-            for task in bench.TASKS:
-                rows.append(dict(id=task['id'],repeat=repeat,response=json.dumps(task['expected']),**{'pass':True},correct=len(task['expected']),total=len(task['expected']),ttft_s=.1,elapsed_s=1,prompt_tokens=100,cache_tokens=0,output_tokens=20,decode_tps=40,prompt_tps=300))
-        r={'model_revision':bench.PINS['model_revision'],'llama_commit':bench.PINS['llama_commit'],'tasks_sha256':bench.sha(bench.HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'download_s':120,'load_s':50,'probe_bytes_per_s':1e8,'offloaded_layers':10,'gpu_model_mib':20000.0,'rows':rows,'passed':8}
+        for task,mode,repeat in bench.plan():
+            text=json.dumps(task['expected'])
+            rows.append(dict(id=task['id'],mode=mode,repeat=repeat,response=text,**bench.grade(task,text),ttft_s=.1,elapsed_s=1,prompt_tokens=100,cache_tokens=0,output_tokens=20,decode_tps=40,prompt_tps=300))
+        r={'model_revision':bench.PINS['model_revision'],'llama_commit':bench.PINS['llama_commit'],'tasks_sha256':bench.sha(bench.HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'download_s':120,'load_s':50,'probe_bytes_per_s':1e8,'offloaded_layers':10,'gpu_model_mib':20000.0,'rows':rows,'passed':len(rows),'summary':bench.summarize(rows)}
         bench.validate_report(json.dumps(r).encode())
-        for field,value in [('device','cpu'),('offloaded_layers',0),('gpu_model_mib',0.0),('gpu_model_mib',None),('passed',7),('download_s',0)]:
+        for field,value in [('device','cpu'),('offloaded_layers',0),('gpu_model_mib',0.0),('gpu_model_mib',None),('passed',7),('download_s',0),('summary',[])]:
             with self.assertRaises(RuntimeError): bench.validate_report(json.dumps(r|{field:value}).encode())
         r['rows'][0]['correct']=0
         with self.assertRaises(RuntimeError): bench.validate_report(json.dumps(r).encode())
@@ -102,9 +128,9 @@ class Telemetry(unittest.TestCase):
     def complete_run(self,metrics):
         gb=1024**3
         hardware={'gpu':'NVIDIA GeForce RTX 4090','vram_mib':24564,'vram_free_mib':24100,'driver':'580.1','ram_bytes':58*gb,'available_bytes':55*gb,'disk_bytes':200*10**9,'cpus':16}
-        def answer(task,repeat):
-            time.sleep(.05)
-            return dict(id=task['id'],repeat=repeat,response=json.dumps(task['expected']),correct=len(task['expected']),total=len(task['expected']),ttft_s=.1,elapsed_s=1,prompt_tokens=100,cache_tokens=0,output_tokens=20,decode_tps=40,prompt_tps=300)|{'pass':True}
+        def answer(task,mode,repeat):
+            time.sleep(.002); text=json.dumps(task['expected'])
+            return dict(id=task['id'],mode=mode,repeat=repeat,response=text,**bench.grade(task,text),ttft_s=.1,elapsed_s=1,prompt_tokens=100,cache_tokens=0,output_tokens=20,decode_tps=40,prompt_tps=300)
         class Server:
             pid=os.getpid()
             def terminate(self): pass
@@ -124,7 +150,7 @@ class Telemetry(unittest.TestCase):
         self.complete_run(slow)
         with (bench.RESULTS/'gpu.csv').open() as f: seen={r['stage'] for r in csv.DictReader(f)}
         self.assertNotIn('download',seen)
-        self.assertEqual(bench.validate_directory(bench.RESULTS)['passed'],8)
+        self.assertEqual(bench.validate_directory(bench.RESULTS)['passed'],len(bench.plan()))
         self.assertIn('download',self.events()[-2]['unsampled_stages'])
 
     def test_reason_reaches_stdout_when_the_disk_is_full(self):
@@ -134,7 +160,7 @@ class Telemetry(unittest.TestCase):
 
     def test_complete_run_satisfies_the_controller_validator(self):
         self.complete_run(lambda:['90','20000','300','60','2700'])
-        self.assertEqual(bench.validate_directory(bench.RESULTS)['passed'],8)
+        self.assertEqual(bench.validate_directory(bench.RESULTS)['passed'],len(bench.plan()))
         events=self.events()
         self.assertEqual([e['stage'] for e in events if e['event']=='stage'],['hardware','install','probe','download','load','inference'])
         self.assertTrue(all(a['run_s']<=b['run_s'] for a,b in zip(events,events[1:])))
