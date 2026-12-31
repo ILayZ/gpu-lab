@@ -1,0 +1,47 @@
+name: BiRefNet synthetic CPU preflight
+on:
+  pull_request:
+    paths:
+      - 'experiments/birefnet/**'
+      - '.github/workflows/birefnet-free.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cpu-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [v2-lite, v1, isnet]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pinned CPU dependencies
+        working-directory: experiments/birefnet
+        run: |
+          python3.12 -m venv .venv
+          .venv/bin/python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.11.0+cpu torchvision==0.26.0+cpu
+          .venv/bin/python -m pip install -r requirements-cpu.txt
+      - name: Test synthetic data and retrieve original source/weights
+        working-directory: experiments/birefnet
+        run: |
+          .venv/bin/python -m unittest -v test_bench
+          .venv/bin/python fetch.py
+      - name: Actual CPU inference
+        working-directory: experiments/birefnet
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          MODEL: ${{ matrix.model }}
+        run: |
+          .venv/bin/python -u synthetic_bench.py --device cpu --model "$MODEL" --cases 6 --out result.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: birefnet-cpu-${{ matrix.model }}
+          path: experiments/birefnet/result.json
+          if-no-files-found: ignore
+          retention-days: 7
