@@ -66,6 +66,21 @@ jobs:
               assert (root/name/"review.txt").read_text() == "MOCK_REVIEW_OK"
           print("3/3 mocked CLI reviews complete")
           PY
+          if python experiments/fusion_review/review.py --mock --mock-length --binary "$RUNNER_TEMP/fusion-cli/bin/opencode" --prompt "$RUNNER_TEMP/fusion-prompt.txt" --out "$RUNNER_TEMP/fusion-partial"; then
+            echo "Length-limited fixture wrongly succeeded"; exit 1
+          fi
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]) / "fusion-partial"
+          for name in ("deepseek","qwen","glm"):
+              receipt = json.loads((root/name/"receipt.json").read_text())
+              assert receipt["status"] == "partial" and receipt["mock"] is True
+              assert receipt["stats"]["finish_reason"] == "length" and receipt["stats"]["cost_usd"] == 0
+              assert (root/name/"review.partial.txt").read_text() == "MOCK_REVIEW_OK"
+              assert not (root/name/"review.txt").exists()
+          print("3/3 length-limited CLI reviews preserved as partial")
+          PY
 
   review:
     needs: free
