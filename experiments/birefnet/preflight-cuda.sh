@@ -2,6 +2,7 @@
 # Run only inside the reviewed CUDA12.8 image, actual GPU proof is separate.
 set -euo pipefail
 cd "$(dirname "$0")"
+[[ $# -eq 0 || ( $# -eq 1 && "$1" == "--prepare-only" ) ]] || exit 2
 python - <<'PY'
 import torch,torchvision
 assert torch.__version__=="2.11.0+cu128",torch.__version__
@@ -30,6 +31,7 @@ print("CUDA12.8 torch and CUDA EP shared library load verified, no GPU execution
 PY
 python -m unittest -v test_bench
 python fetch.py
+if [[ "${1:-}" == "--prepare-only" ]]; then exit 0; fi
 for model in v2-lite v1 isnet; do
     HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python -u synthetic_bench.py --model "$model" --device cpu --cases 1 --warmups 0 --out "cuda-image-cpu-$model.json"
 done
