@@ -127,7 +127,7 @@ class Telemetry(unittest.TestCase):
             samples=self.events()[-2]['stages']['copy']
             self.assertEqual((samples['gpu_memory_mib'],samples['gpu_util_percent']),(20000,90))
 
-    def complete_run(self,metrics):
+    def complete_run(self,metrics,before=lambda:None):
         gb=1024**3
         hardware={'gpu':'NVIDIA GeForce RTX 4090','vram_mib':24564,'vram_free_mib':24100,'driver':'580.1','ram_bytes':58*gb,'available_bytes':55*gb,'disk_bytes':200*10**9,'cpus':16}
         def answer(task,mode,repeat):
@@ -139,7 +139,7 @@ class Telemetry(unittest.TestCase):
             def wait(self,timeout=None): return 0
         def copied(limit):
             time.sleep(.05); return 1.0,{n:{'bytes':v[0],'sha256':v[1],'seconds':.1} for n,v in bench.PINS['weights'].items()}
-        with patch.multiple(bench,resources=lambda:hardware,install_binary=lambda mode,s:('llama',{},bench.PINS['llama_commit']),copy_weights=copied,
+        with patch.multiple(bench,resources=lambda:before() or hardware,install_binary=lambda mode,s:('llama',{},bench.PINS['llama_commit']),copy_weights=copied,
                             wait_ready=lambda proc,end:time.sleep(.05),gpu_offload=lambda text:(40,20000.0),complete=answer,
                             gpu_metrics=metrics),\
                 patch.object(bench.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'CUDA0: RTX 4090','')),patch.object(bench.subprocess,'Popen',return_value=Server()):
@@ -178,10 +178,15 @@ class Telemetry(unittest.TestCase):
 
     def test_slow_sampler_cannot_fail_a_complete_run(self):
         # One nvidia-smi call outlives several stages; WAKE coalesces them.
-        calls=[]
+        # Events, not sleeps: the call starts before the first stage ends and
+        # returns only after the copy stage is over, whatever the machine load.
+        inside=threading.Event()
         def slow():
-            calls.append(1); time.sleep(.6 if len(calls)==1 else 0); return ['90','20000','300','60','2700']
-        self.complete_run(slow)
+            if not inside.is_set():
+                inside.set(); end=time.monotonic()+10
+                while bench.STAGE not in ('load','inference') and time.monotonic()<end: time.sleep(.005)
+            return ['90','20000','300','60','2700']
+        self.complete_run(slow,before=lambda:self.assertTrue(inside.wait(10)))
         with (bench.RESULTS/'gpu.csv').open() as f: seen={r['stage'] for r in csv.DictReader(f)}
         self.assertNotIn('copy',seen)
         self.assertEqual(bench.validate_directory(bench.RESULTS)['passed'],len(bench.plan()))
