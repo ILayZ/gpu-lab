@@ -7,43 +7,90 @@ VID="12345678-1234-4234-8234-123456789abc"
 def record(run="123",created=None):
     created=created or s.now().isoformat()
     return {"id":VID,"name":s.VOLUME_NAME,"description":f"GPU Lab Qwen4 cache pilot run {run} expires after 7 days","created_at":created,"pod":None}
+UP,READ,MANAGE=(s.Key(r,r+"-secret") for r in ("upload","read","manage"))
+def proof(**changes):
+    """The receipt of a finished staging run, as purge downloads it."""
+    created=(s.now()-dt.timedelta(days=8)).isoformat()
+    return {"state":"ready","source_run":"123","name":s.VOLUME_NAME,"description":record()["description"],"requested_at":created,"created_at":created,"volume_id":VID}|changes
 class StageTests(unittest.TestCase):
+    def setUp(self):
+        d=tempfile.TemporaryDirectory();self.addCleanup(d.cleanup);self.dir=Path(d.name)
+        for name,file in (("RECEIPT","r.json"),("CLEANUP_RECEIPT","c.json")):
+            x=patch.object(s,name,self.dir/file);x.start();self.addCleanup(x.stop)
+    def save(self,rec):(self.dir/"r.json").write_text(json.dumps(rec))
+    def cleaned(self):return json.loads((self.dir/"c.json").read_text())
     def env(self):
-        return {"GITHUB_REPOSITORY":"ILayZ/gpu-lab","GITHUB_REF":"refs/heads/main","GITHUB_WORKFLOW_REF":"ILayZ/gpu-lab/.github/workflows/model-cache-stage.yml@refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_ACTOR":"ILayZ","GITHUB_TRIGGERING_ACTOR":"ILayZ","GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","CONFIRM":s.CONFIRM_STAGE,"LIUM_API_KEY":"fake"}
+        return {"GITHUB_REPOSITORY":"ILayZ/gpu-lab","GITHUB_REF":"refs/heads/main","GITHUB_WORKFLOW_REF":"ILayZ/gpu-lab/.github/workflows/model-cache-stage.yml@refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_ACTOR":"ILayZ","GITHUB_TRIGGERING_ACTOR":"ILayZ","GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","CONFIRM":s.CONFIRM_STAGE,"LIUM_API_KEY":"a","LIUM_CACHE_ACCOUNT_READ_KEY":"b"}
     def test_owner_gate(self):
         env=self.env()
-        with patch.dict(os.environ,env,clear=True):self.assertEqual(s.checked_context("stage"),("fake","123"))
-        for k,bad in (("GITHUB_REF","refs/heads/dev"),("GITHUB_RUN_ATTEMPT","2"),("CONFIRM","wrong"),("GITHUB_ACTOR","not-owner")):
+        with patch.dict(os.environ,env,clear=True):
+            up,read,run=s.checked_context("stage")
+            self.assertEqual((up.role,up.secret,read.role,read.secret,run),("upload","a","read","b","123"));self.assertNotIn("a",repr(up).replace("upload",""))
+        for k,bad in (("GITHUB_REF","refs/heads/dev"),("GITHUB_RUN_ATTEMPT","2"),("CONFIRM","wrong"),("GITHUB_ACTOR","not-owner"),("LIUM_CACHE_ACCOUNT_READ_KEY",""),("LIUM_CACHE_ACCOUNT_READ_KEY","a"),("LIUM_API_KEY",""),("LIUM_CACHE_MANAGE_KEY","c")):
             with patch.dict(os.environ,env|{k:bad},clear=True),self.assertRaises(ValueError):s.checked_context("stage")
     def test_find_owned_no_prefix_only(self):
         row=record();rec={"description":row["description"],"requested_at":row["created_at"],"volume_id":VID}
         with patch.object(s,"listing",return_value=[row]):self.assertEqual(s.find_owned("key",rec),row)
         for changed in ({"description":"someone else's data"},{"id":"00000000-0000-4000-8000-000000000001"},{"created_at":"2000-01-01T00:00:00Z"}):
             with patch.object(s,"listing",return_value=[row|changed]),self.assertRaises(ValueError):s.find_owned("key",rec)
-    def test_purge_before_expiry_no_delete(self):
-        row=record()
-        with patch.object(s,"listing",return_value=[row]),patch.object(s,"api") as api,self.assertRaises(ValueError):s.purge("fake",VID,"123")
+    def purge(self,rec,rows,pods=()):
+        """purge() against fake listings; returns the DELETE calls that were made."""
+        self.save(rec);deleted=[]
+        def api(key,path,method="GET",body=None,until=None):
+            if path=="/pods":self.assertIs(key,READ);return pods if pods is None else list(pods)
+            self.assertIs(key,MANAGE);deleted.append((method,path))
+        with patch.object(s,"listing",side_effect=rows),patch.object(s,"api",side_effect=api),patch.object(s.time,"sleep"),contextlib.redirect_stderr(io.StringIO()):
+            try:s.purge(READ,MANAGE,VID,"123")
+            except (ValueError,RuntimeError):pass
+        return deleted,self.cleaned()
+    def test_purge_deletes_once_only_the_expired_volume_of_the_receipt(self):
+        good=proof();row=record(created=good["created_at"]);delete=[("DELETE",f"/volumes/{VID}")]
+        deleted,c=self.purge(good,[[row],[row],[],[]]);self.assertEqual((deleted,c["cleanup"]),(delete,"verified_absent"))
+        deleted,c=self.purge(good,[[],[],[]]);self.assertEqual((deleted,c["cleanup"]),([],"absent_after_repeated_listings"))
+        young=(s.now()-dt.timedelta(days=6)).isoformat()
+        for name,rec,volume,pods in [("too early",proof(requested_at=young,created_at=young),record(created=young),()),("failed run",proof(state="failed"),row,()),("other run",proof(source_run="124"),row,()),
+                                ("other volume",proof(volume_id=VID[:-1]+"d"),row,()),("other creation time",proof(created_at=s.now().isoformat()),row,()),("other description",good,row|{"description":"mine"},()),
+                                ("attached",good,row|{"pod":{"id":"p"}},()),("attached elsewhere",good,row,[{"id":"p","volume":{"id":VID}}]),("unknown pod",good,row,[{"id":"p"}]),("no pod list",good,row,None)]:
+            with self.subTest(name=name):
+                deleted,c=self.purge(rec,[[volume]]*9,pods);self.assertEqual((deleted,c["cleanup"]),([],"unconfirmed"));self.assertIn("cleanup_error",c)
+        (self.dir/"r.json").unlink()
+        with patch.object(s,"api") as api,contextlib.redirect_stderr(io.StringIO()),self.assertRaisesRegex(s.ManualDeletion,"no ready staging receipt"):s.purge(READ,MANAGE,VID,"123")
         api.assert_not_called()
-    @patch.object(s,"ACCOUNT_WIDE_PROOF",True)
-    def test_expired_exact_delete(self):
-        created=(s.now()-dt.timedelta(days=7,seconds=1)).isoformat();row=record(created=created)
-        with patch.object(s,"listing",side_effect=[[row],[row],[],[]]),patch.object(s,"api",return_value=[]) as api,patch.object(s.time,"sleep"):
-            r=s.purge("fake",VID,"123");self.assertEqual(r["cleanup"],"verified_absent")
-        self.assertEqual([c.args for c in api.call_args_list],[("fake","/pods"),("fake",f"/volumes/{VID}","DELETE")])
-    @patch.object(s,"ACCOUNT_WIDE_PROOF",True)
-    def test_attached_volume_not_deleted(self):
-        row=record(created=(s.now()-dt.timedelta(days=8)).isoformat())|{"pod":{"id":"something"}}
-        with patch.object(s,"listing",return_value=[row]),patch.object(s,"api") as api,self.assertRaises(ValueError):s.purge("fake",VID,"123")
-        api.assert_not_called()
-    def test_provider_scope_never_rents(self):
-        for path,method in [("/executors/a/rent","POST"),("/volumes","DELETE"),("/volumes/abc","DELETE"),("/volumes/../../pods","GET")]:
-            with self.assertRaises(ValueError):s.api("fake",path,method)
+    def test_each_credential_can_only_do_its_job(self):
+        v=f"/volumes/{VID}"
+        requests=[(UP,"/volumes","POST"),(UP,v+"/files?prefix=a/","GET"),(UP,v+"/uploads","POST"),(READ,"/volumes","GET"),(READ,"/pods","GET"),(MANAGE,v,"DELETE")]
+        others=[("/executors/a/rent","POST"),("/pods/"+VID,"DELETE"),("/pods","POST"),("/pods","DELETE"),("/pods?x=1","GET"),("/volumes","DELETE"),("/volumes/abc","DELETE"),("/volumes/../../pods","GET"),("/volumes/{id}","DELETE"),(v,"PATCH"),("/keys","GET"),("https://x/volumes","GET")]
+        for key in (UP,READ,MANAGE):
+            for path,method in {(p,m) for _,p,m in requests}|set(others):
+                with self.subTest(role=key.role,request=method+" "+path),patch.object(s,"api_once",return_value=[]) as once:
+                    if (key,path,method) in requests:s.api(key,path,method);once.assert_called_once()
+                    else:
+                        with self.assertRaises(ValueError):s.api(key,path,method)
+                        once.assert_not_called()
+        with self.assertRaises(ValueError):s.api("plain string","/volumes")
+    def test_workflow_gives_each_job_only_its_secrets(self):
+        text=(Path(s.__file__).parents[2]/".github/workflows/model-cache-stage.yml").read_text();jobs={}
+        for line in text[text.index("\njobs:"):].splitlines():
+            if line[:2]=="  " and line[2:3].isalpha():name=line.strip(" :");jobs[name]=""
+            elif jobs:jobs[name]+=line+"\n"
+        uses={n:sorted({x for x in s.SECRETS.values() if "secrets."+x+" " in body}) for n,body in jobs.items()}
+        self.assertEqual(uses,{"free-transport-tests":[],"stage":["LIUM_API_KEY","LIUM_CACHE_ACCOUNT_READ_KEY"],"cleanup":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"],"purge":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"]})
+        for n in ("cleanup","purge"):self.assertIn("environment: lium-cache-management\n",jobs[n])
+        self.assertIn("environment: lium-lumine2\n",jobs["stage"]);self.assertIn("needs.stage.result != 'success' && needs.stage.result != 'skipped'",jobs["cleanup"])
+        self.assertEqual(text.count("concurrency:"),1);self.assertIn("'madrona-grenoble-rental'",text[:text.index("\njobs:")])
     def test_s3_error_body_rejected(self):
         with patch.object(s,"signed_request",return_value=(None,b"<Error><Code>Bad</Code></Error>")),self.assertRaises(ValueError):s.complete("https://x",b"x")
         with patch.object(s,"signed_request",return_value=(None,b"<CompleteMultipartUploadResult/>")):s.complete("https://x",b"x")
     def test_preexisting_no_create(self):
-        with patch.object(s,"scoped_pins",return_value=([],{})),patch.object(s,"verify_tariff",return_value=.000014),patch.object(s,"listing",return_value=[record()]),patch.object(s,"api") as api,self.assertRaises(ValueError):s.stage("fake","123")
+        with patch.object(s,"scoped_pins",return_value=([],{})),patch.object(s,"verify_tariff",return_value=.000014),patch.object(s,"listing",return_value=[record()]),patch.object(s,"api") as api,self.assertRaises(ValueError):s.stage(UP,READ,"123")
         api.assert_not_called()
+    def test_unusable_read_key_stops_before_creation(self):
+        def api(key,path,method="GET",body=None,until=None):
+            if path=="/volumes" and method=="GET":return []
+            if path=="/pods":raise s.HTTPFailure(403,"volume API GET /pods")
+            raise AssertionError("creation attempted")
+        with patch.object(s,"scoped_pins",return_value=([],{})),patch.object(s,"verify_tariff",return_value=.000014),patch.object(s,"api",side_effect=api),self.assertRaises(s.HTTPFailure):s.stage(UP,READ,"123")
+        self.assertFalse((self.dir/"r.json").exists())
     def test_mock_full_stage_manifest_last(self):
         blob=b"test-public-weight"
         obj=Object("example/model","a"*40,"a.gguf",len(blob),hashlib.sha256(blob).hexdigest())
@@ -59,17 +106,18 @@ class StageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             p=Path(t)/"r.json"
             with patch.object(s,"RECEIPT",p),patch.object(s,"scoped_pins",return_value=([obj],m)),patch.object(s,"verify_tariff",return_value=.000014),patch.object(s,"listing",return_value=[]),patch.object(s,"find_owned",return_value=row),patch.object(s,"api",side_effect=fake_api),patch.object(s,"check_file"),patch.object(s,"RangeReader",return_value=io.BytesIO(blob)),patch.object(s,"put",side_effect=lambda u,b:uploaded.append(b) or '"'+("0"*32)+'"'):
-                r=s.stage("fake","123")
+                r=s.stage(UP,READ,"123")
             self.assertEqual(r["state"],"ready");self.assertEqual(uploaded[0],blob);self.assertEqual(json.loads(uploaded[-1]),m)
             self.assertEqual(sum(p=="/volumes" and k=="POST" for k,p in api_calls),1)
             self.assertEqual(json.loads(p.read_text())["volume_id"],VID)
-    def test_cleanup_failed_only_owned(self):
-        with tempfile.TemporaryDirectory() as t:
-            p=Path(t)/"r.json";row=record();r={"state":"failed","source_run":"123","name":s.VOLUME_NAME,"description":row["description"],"requested_at":row["created_at"]}
-            p.write_text(json.dumps(r))
-            with patch.object(s,"RECEIPT",p),patch.object(s,"delete_owned",return_value="verified_absent") as dele:s.cleanup_failed("fake","123")
-            self.assertEqual(json.loads(p.read_text())["cleanup"],"verified_absent")
-            dele.assert_called_once()
+    def test_cleanup_without_receipt(self):
+        with patch.object(s,"listing",return_value=[]):self.assertEqual(s.cleanup_failed(READ,MANAGE,"123")["cleanup"],"nothing_created")
+        def refused(message):
+            with patch.object(s,"listing",return_value=[record()]),patch.object(s,"api") as api,contextlib.redirect_stderr(io.StringIO()),self.assertRaisesRegex(s.ManualDeletion,message):s.cleanup_failed(READ,MANAGE,"123")
+            api.assert_not_called();self.assertEqual(self.cleaned()["cleanup"],"unconfirmed")
+        refused("without a receipt");self.save(proof(state="requesting",volume_id=None));refused("no volume ID")
+        self.save(proof(source_run="9"));refused("something else");self.save([]);refused("something else")
+        (self.dir/"r.json").write_text("{");refused("unreadable")
     def test_retry_identical_put_and_no_retry_other_status(self):
         plan={"expires_at":(s.now()+dt.timedelta(hours=1)).isoformat()};deadline=time.monotonic()+60
         with patch.object(s,"put",side_effect=[s.HTTPFailure(503,"part"),s.TransientTransport("reset"),"etag"]) as put,patch.object(s.time,"sleep"):
@@ -96,20 +144,17 @@ class StageTests(unittest.TestCase):
             self.assertEqual(reader.read(len(blob)),blob)
             self.assertEqual(attempt.call_count,3)
     def test_creation_unconfirmed_not_absent(self):
-        with tempfile.TemporaryDirectory() as t:
-            p=Path(t)/"r.json";r={"state":"failed","source_run":"123","name":s.VOLUME_NAME,"description":record()["description"],"requested_at":s.now().isoformat(),"volume_id":VID}
-            p.write_text(json.dumps(r))
-            with patch.object(s,"RECEIPT",p),patch.object(s,"listing",return_value=[]) as listing,patch.object(s.time,"sleep"),self.assertRaisesRegex(ValueError,"unconfirmed"):
-                s.cleanup_failed("fake","123")
-            self.assertEqual(listing.call_count,6)
-            self.assertEqual(json.loads(p.read_text())["cleanup"],"unconfirmed")
+        self.save(proof(state="failed"))
+        with patch.object(s,"listing",return_value=[]) as listing,patch.object(s.time,"sleep"),contextlib.redirect_stderr(io.StringIO()),self.assertRaisesRegex(s.ManualDeletion,"unconfirmed"):
+            s.cleanup_failed(READ,MANAGE,"123")
+        self.assertEqual(listing.call_count,6);self.assertEqual(self.cleaned()["cleanup"],"unconfirmed")
     def test_poll_delayed_created_volume(self):
         row=record();rec={"description":row["description"],"requested_at":row["created_at"],"volume_id":VID}
         with patch.object(s,"listing",side_effect=[[],[],[row]]) as listing,patch.object(s.time,"sleep"):
-            self.assertEqual(s.poll_owned("fake",rec),row);self.assertEqual(listing.call_count,3)
+            self.assertEqual(s.poll_owned(READ,rec),row);self.assertEqual(listing.call_count,3)
     def test_tariff_before_creation(self):
         with patch.object(s,"scoped_pins",return_value=([],{})),patch.object(s,"verify_tariff",side_effect=ValueError("tariff")),patch.object(s,"api") as api, self.assertRaises(ValueError):
-            s.stage("fake","123")
+            s.stage(UP,READ,"123")
         api.assert_not_called()
         for rate in (.000014,.00005,None):
             import contextlib
@@ -119,35 +164,26 @@ class StageTests(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):s.verify_tariff()
     def test_api_get_retries_but_mutation_never_retries(self):
-        for path in ("/volumes",f"/volumes/{VID}/files?prefix=x/","/pods"):
+        for key,path in ((READ,"/volumes"),(UP,f"/volumes/{VID}/files?prefix=x/"),(READ,"/pods")):
             with patch.object(s,"api_once",side_effect=[s.HTTPFailure(502,"GET"),s.TransientTransport("reset"),[]]) as once,patch.object(s.time,"sleep"):
-                self.assertEqual(s.api("fake",path),[]);self.assertEqual(once.call_count,3)
-        for path,method in [("/volumes","POST"),(f"/volumes/{VID}","DELETE"),(f"/volumes/{VID}/uploads","POST")]:
+                self.assertEqual(s.api(key,path),[]);self.assertEqual(once.call_count,3)
+        for key,path,method in [(UP,"/volumes","POST"),(MANAGE,f"/volumes/{VID}","DELETE"),(UP,f"/volumes/{VID}/uploads","POST")]:
             with patch.object(s,"api_once",side_effect=s.HTTPFailure(502,"mutation")) as once,patch.object(s.time,"sleep"),self.assertRaises(s.HTTPFailure):
-                s.api("fake",path,method)
+                s.api(key,path,method)
             self.assertEqual(once.call_count,1)
         with patch.object(s.API_OPENER,"open",side_effect=urllib.error.URLError("reset")) as op,patch.object(s.time,"sleep"),self.assertRaises(s.TransientTransport):
-            s.api("fake","/volumes")
+            s.api(READ,"/volumes")
         self.assertEqual(op.call_count,3)
-    @patch.object(s,"ACCOUNT_WIDE_PROOF",True)
-    def test_multi_attachment_cross_check(self):
-        row=record(created=(s.now()-dt.timedelta(days=8)).isoformat())
-        for pods in ([{"id":"other","volume":{"id":VID}}],[{"id":"unknown"}],None):
-            with patch.object(s,"listing",return_value=[row]),patch.object(s,"api",return_value=pods) as api,self.assertRaises(ValueError):
-                s.purge("fake",VID,"123")
-            api.assert_called_once_with("fake","/pods")
-        with patch.object(s,"api_once") as once,self.assertRaises(ValueError):s.api("fake","/pods","DELETE")
-        once.assert_not_called()
     def http(self,replies):
-        """Answers by method and path at the HTTP level; an int is an error status."""
-        calls=[]
+        """Answers by method and path at the HTTP level; a tuple is an error."""
+        calls=[];self.keys=[]
         def open_(req,timeout):
-            path=req.full_url[len(s.BASE):];calls.append((req.method,path.split("?")[0].replace(VID,"ID")))
+            path=req.full_url[len(s.BASE):];calls.append((req.method,path.split("?")[0].replace(VID,"ID")));self.keys.append((req.get_header("X-api-key"),)+calls[-1])
             reply=replies(req.method,path)
             if isinstance(reply,tuple):raise urllib.error.HTTPError(req.full_url,reply[0],"",{},io.BytesIO(reply[1]))
             r=io.BytesIO(json.dumps(reply).encode());r.status=200;return r
         return calls,open_
-    def run_stage(self,files,delete=None,volumes=None,proof=True,error=s.HTTPFailure):
+    def run_stage(self,files,delete=None,volumes=None,error=s.HTTPFailure):
         """stage() then cleanup_failed() with a fake clock; files answers GET .../files."""
         blob=b"x"*10;obj=Object("example/model","a"*40,"a.gguf",10,hashlib.sha256(blob).hexdigest());state={"rows":[],"t":0.0}
         def replies(method,path):
@@ -165,11 +201,11 @@ class StageTests(unittest.TestCase):
         def sleep(n):state["t"]+=n
         with tempfile.TemporaryDirectory() as d,contextlib.redirect_stderr(io.StringIO()) as err:
             p=Path(d)/"r.json"
-            with patch.object(s,"RECEIPT",p),patch.object(s,"scoped_pins",return_value=([obj],manifest([obj]))),patch.object(s,"verify_tariff",return_value=.000014),patch.object(s,"ACCOUNT_WIDE_PROOF",proof),patch.object(s.API_OPENER,"open",side_effect=open_),patch.object(s.time,"sleep",side_effect=sleep),patch.object(s.time,"monotonic",side_effect=lambda:state["t"]):
-                with self.assertRaises(error):s.stage("fake","123")
-                try:s.cleanup_failed("fake","123")
+            with patch.object(s,"RECEIPT",p),patch.object(s,"scoped_pins",return_value=([obj],manifest([obj]))),patch.object(s,"verify_tariff",return_value=.000014),patch.object(s.API_OPENER,"open",side_effect=open_),patch.object(s.time,"sleep",side_effect=sleep),patch.object(s.time,"monotonic",side_effect=lambda:state["t"]):
+                with self.assertRaises(error):s.stage(UP,READ,"123")
+                try:s.cleanup_failed(READ,MANAGE,"123")
                 except (s.HTTPFailure,s.ManualDeletion):pass
-            text=p.read_text();self.assertNotIn("SECRET",text+err.getvalue());return json.loads(text),calls,err.getvalue()
+            text=json.dumps(json.loads(p.read_text())|self.cleaned());self.assertNotIn("SECRET",text+err.getvalue());return json.loads(text),calls,err.getvalue()
     def test_new_volume_may_answer_404_until_ready(self):
         # Ready after ten seconds: exactly one upload request follows.
         rec,calls,_=self.run_stage(lambda t:{"files":[]} if t>=10 else (404,b'{"detail":"Volume not found"}'))
@@ -185,7 +221,11 @@ class StageTests(unittest.TestCase):
     def test_refused_deletion_names_the_request_and_asks_the_owner(self):
         rec,calls,err=self.run_stage(lambda t:(403,b"{}"),delete=(403,b"SECRET"))
         self.assertEqual((rec["cleanup"],rec["cleanup_error"]),("unconfirmed","volume API DELETE /volumes/{id}: HTTP 403 (unclassified)"))
-        self.assertEqual(calls.count(("DELETE","/volumes/ID")),1);self.assertIn("owner must delete it",err)
+        self.assertEqual(calls.count(("DELETE","/volumes/ID")),1);self.assertIn("owner must check",err)
+        # An unknown outcome is settled by the listing, never by a second DELETE.
+        rec,calls,_=self.run_stage(lambda t:(403,b"{}"),delete=(502,b""))
+        self.assertEqual((rec["cleanup"],calls.count(("DELETE","/volumes/ID"))),("unconfirmed",1));self.assertIn("still listed",rec["cleanup_error"])
+        self.assertEqual({k for k,m,_ in self.keys if m=="DELETE"},{"manage-secret"});self.assertEqual({k for k,m,p in self.keys if p=="/pods" or (m,p)==("GET","/volumes")},{"read-secret"})
     def test_one_deadline_covers_requests_listings_and_success(self):
         upload=("POST","/volumes/ID/uploads")
         def late(t,state):state["t"]+=61;return {"files":[]}
@@ -205,16 +245,8 @@ class StageTests(unittest.TestCase):
         seen=[]
         def once(key,path,method,body,timeout=30):seen.append(timeout);return []
         with patch.object(s,"api_once",side_effect=once),patch.object(s.time,"monotonic",return_value=100.0):
-            s.api("fake","/volumes",until=104.0);s.api("fake","/volumes");s.api("fake","/volumes","POST",{})
-            with self.assertRaises(ValueError):s.api("fake","/volumes",until=99.0)
-            with self.assertRaises(ValueError):s.api("fake","/volumes","POST",{},until=200.0)
+            s.api(READ,"/volumes",until=104.0);s.api(READ,"/volumes");s.api(UP,"/volumes","POST",{})
+            with self.assertRaises(ValueError):s.api(READ,"/volumes",until=99.0)
+            with self.assertRaises(ValueError):s.api(UP,"/volumes","POST",{},until=200.0)
         self.assertEqual(seen,[4.0,15,30])
-    def test_no_automatic_deletion_without_account_wide_proof(self):
-        self.assertFalse(s.ACCOUNT_WIDE_PROOF)
-        rec,calls,err=self.run_stage(lambda t:(403,b"{}"),proof=False)
-        self.assertNotIn(("DELETE","/volumes/ID"),calls);self.assertEqual(rec["cleanup"],"unconfirmed");self.assertIn("owner deletes",rec["cleanup_error"]);self.assertIn("owner must delete it",err)
-        row=record(created=(s.now()-dt.timedelta(days=8)).isoformat())
-        with patch.object(s,"listing",return_value=[row]),patch.object(s,"api") as api,self.assertRaises(s.ManualDeletion):s.purge("fake",VID,"123")
-        api.assert_not_called()
-        with patch.object(s,"listing",return_value=[]),patch.object(s.time,"sleep"):self.assertEqual(s.purge("fake",VID,"123")["cleanup"],"absent_after_repeated_listings")
 if __name__=="__main__":unittest.main()

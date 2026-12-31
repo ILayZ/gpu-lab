@@ -74,8 +74,8 @@ cleanup reconciles exact unique name+description+UUID+creation time, deletes
 only unattached owned volume, and confirms absence twice after deletion.
 Provider allows simultaneous mounts, so do not trust singular volume.pod
 null alone: check the complete account-visible GET /pods list for exact
-volume ID, fail closed on unknown records. The CI key sees only its own
-pods, so with that key this is not an account-wide proof. All staging, consumer rentals and
+volume ID, fail closed on unknown records. The rent key sees only its
+own pods, so this check always uses the separate read key. All staging, consumer rentals and
 purge must use the same serialized group; do not attach manually during
 cleanup.
 After creation `wait_ready` polls only GET /volumes/{id}/files, every 3 seconds
@@ -87,17 +87,28 @@ else fails at once. Uploads start once, after that 200. The receipt records
 one of `route_missing`, `volume_not_found`, `unclassified`; provider text is
 never copied.
 
-**No automatic deletion for now.** `ACCOUNT_WIDE_PROOF` is off: the CI key sees
-only its own pods and lacks the Manage scope, so cleanup and purge stop before
-DELETE, record `unconfirmed` and ask the owner to delete the volume in the
-dashboard. Running purge afterwards confirms that the volume is gone. Older
-text here about automatic removal applies only once a reviewed change adds a
-verified account-visible read credential.
+**Three credentials, one job each.** `ROLES` in `stage_lium.py` lists every
+request the program can send:
 
- Why run 52963457725 got its 404 is not known yet: this wait tests
-one explanation. Its 403 is explained: deleting a volume needs a key with the
-Manage scope, which the CI key does not have, so after a failure the owner must
-delete the volume in the dashboard until a separate decision about keys.
+| Key | Secret | Requests | Where |
+|---|---|---|---|
+| upload | `LIUM_API_KEY` (Rent) | create a volume, list its files, start an upload | job `stage` |
+| read | `LIUM_CACHE_ACCOUNT_READ_KEY` (Read, whole account) | list volumes, list pods | all three jobs |
+| manage | `LIUM_CACHE_MANAGE_KEY` (Manage) | DELETE one volume | jobs `cleanup`, `purge` |
+
+Lium's Manage scope can also change or delete other pods of the account, so that
+key exists only in the protected environment `lium-cache-management` and the
+code can send nothing but `DELETE /volumes/{id}` with it. A job that finds a
+Lium secret it does not need stops. The code cannot check that the read key
+really sees the whole account; that was checked once in the dashboard.
+
+`cleanup` runs after a failed or cancelled `stage`. It gets the receipt without
+keys and deletes at most once, and only the volume whose ID, name, description,
+run and creation time match and that no pod of the account uses. `purge` does the
+same after seven days with the receipt of a successful run. Every other case
+records `unconfirmed` with the reason in `cache-cleanup.json` and asks the owner
+to look in the dashboard. Neither key has been used against Lium yet.
+
 Poll delayed create listing six times; absence after ambiguous create is
 UNCONFIRMED and fails cleanup, not a proof of no volume. Artifact is a redacted
 volume UUID/name/source run/deadline receipt, no signed URLs/keys. If failed
