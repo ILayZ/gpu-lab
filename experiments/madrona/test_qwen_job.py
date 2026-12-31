@@ -43,6 +43,22 @@ class QwenSelection(unittest.TestCase):
             self.assertEqual(text.count("format('"+phrase.replace('secure 30m','{0} {1}m')+"'"),1)
         self.assertNotIn('$0.30',text)
 
+    def test_pod_output_is_echoed_once_and_inert(self):
+        with tempfile.TemporaryDirectory() as d,patch.object(job,'RESULTS',Path(d)),patch('builtins.print') as out:
+            log=Path(d)/'remote.log'; t=job.Telemetry(['ssh'],{})
+            t.show_output(); out.assert_not_called()
+            log.write_text('{"event":"stage","stage":"install"}\n::set-env name=A::b\n##[error]x\rRuntime\n{"half":')
+            t.show_output(); t.show_output()
+            lines=[' '.join(c.args) for c in out.call_args_list]
+            self.assertEqual(lines,['Pod: {"event": "stage", "stage": "install"}','Pod: "::set-env name=A::b"','Pod: "# #[error]x"','Pod: "Runtime"'])
+            log.write_text('x\n'*5000); t.show_output()
+            self.assertEqual(out.call_count,job.MAX_LOG_LINES)
+            with patch.object(job,'WORKLOAD','aloma'): job.Telemetry(['ssh'],{}).show_output()
+            self.assertEqual(out.call_count,job.MAX_LOG_LINES)
+        receipt={}
+        with patch('builtins.print',side_effect=OSError): job.mark(receipt,'rented')
+        self.assertEqual(receipt['timeline'][0]['stage'],'rented')
+
     def test_catalogue_summary_counts_and_sole_blockers(self):
         ids=(f'00000000-0000-4000-8000-{i:012d}' for i in range(99))
         def node(**change): return self.node|{'id':next(ids)}|change

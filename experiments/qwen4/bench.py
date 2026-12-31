@@ -1,5 +1,6 @@
 """Bounded pinned Qwen4 contract smoke, no generated code executes, stdlib only."""
 import argparse
+import contextlib
 import csv
 import hashlib
 import json
@@ -8,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import tarfile
 import threading
@@ -44,9 +46,12 @@ def fetch(url, path, digest, seconds, size=None):
     start=time.monotonic()
     tmp=path.with_suffix(path.suffix+'.part')
     subprocess.run(['curl','-fsSL','--connect-timeout','20','--max-time',str(max(1,int(seconds))), '--max-filesize',str(size if size is not None else 1024**3),'--output',str(tmp),url],check=True)
-    require((size is None or tmp.stat().st_size==size) and sha(tmp)==digest,'download digest/size mismatch')
+    downloaded=time.monotonic()-start; received=tmp.stat().st_size
+    require((size is None or received==size) and sha(tmp)==digest,'download digest/size mismatch')
     tmp.replace(path)
-    return time.monotonic()-start
+    elapsed=time.monotonic()-start
+    event('fetched',file=path.name,bytes=received,download_s=round(downloaded,3),verify_s=round(elapsed-downloaded,3),mbps=round(received*8/1e6/downloaded,1))
+    return elapsed
 
 
 def install_binary(mode, seconds=240):
@@ -91,6 +96,7 @@ def resources():
     rows=list(csv.reader(gpu.splitlines(),skipinitialspace=True))
     require(len(rows)==1 and len(rows[0])==4,'exactly one GPU expected')
     name,total,free,driver=rows[0]; total,free=int(total),int(free)
+    event('gpu',name=name,vram_mib=total,vram_free_mib=free,driver=driver)
     require(name=='NVIDIA GeForce RTX 4090' and 24000<=total<=25000 and free>=22500,'unexpected GPU or insufficient free VRAM')
     meminfo={r.split(':')[0]:int(r.split()[1])*1024 for r in Path('/proc/meminfo').read_text().splitlines() if r.startswith(('MemTotal:','MemAvailable:'))}
     # Provider rows are decimal GB; kernel values are bytes. Respect cgroup cap.
@@ -104,27 +110,108 @@ def resources():
         require(cg.is_file() and used.is_file(),'unverified cgroup RAM limit')
         limit=int(cg.read_text());ram=min(ram,limit);avail=min(avail,limit-int(used.read_text()))
     disk=shutil.disk_usage(WORK).free
+    event('host',ram_bytes=ram,available_bytes=avail,disk_bytes=disk,cpus=len(os.sched_getaffinity(0)))
     require(ram>=50*1024**3 and avail>=40*1024**3 and disk>=100*10**9,'pod resource preflight failed')
     return {'gpu':name,'vram_mib':total,'vram_free_mib':free,'driver':driver,'ram_bytes':ram,'available_bytes':avail,'disk_bytes':disk,'cpus':len(os.sched_getaffinity(0))}
 
 
-def gpu_samples(stop):
+GPU_FIELDS=('utilization.gpu','memory.used','power.draw','temperature.gpu','clocks.sm')
+SAMPLE_COLUMNS=('unix_time','stage','gpu_util_percent','gpu_memory_mib','gpu_power_w','gpu_temp_c','gpu_clock_mhz','host_mem_available_bytes','disk_free_bytes','net_rx_bytes','server_rss_bytes','server_cpu_ticks')
+
+
+def event(name, **fields):
+    """Timeline entry: events.jsonl for the controller, stdout for remote.log."""
+    row={'event':name,'unix_time':round(time.time(),3),'run_s':round(time.monotonic()-STARTED,3),**fields}
+    line=json.dumps(row,allow_nan=False)
+    RESULTS.mkdir(exist_ok=True)
+    with (RESULTS/'events.jsonl').open('a') as f: f.write(line+'\n')
+    print(line,flush=True)
+
+
+def stage(name, **fields):
+    global STAGE
+    STAGE=name; WAKE.set()  # even a stage shorter than the interval gets a sample
+    event('stage',stage=name,**fields)
+
+
+def attempt(read):
+    """A missing metric is an empty cell; it never hides the rest of the row."""
+    try: return read()
+    except (OSError,subprocess.SubprocessError,ValueError,IndexError,StopIteration): return ''
+
+
+def gpu_metrics():
+    out=subprocess.run(['nvidia-smi','--query-gpu='+','.join(GPU_FIELDS),'--format=csv,noheader,nounits'],capture_output=True,text=True,check=True,timeout=4).stdout
+    cells=[x.strip() for x in out.strip().split(',')]
+    if len(cells)!=len(GPU_FIELDS): raise ValueError('unexpected GPU row')
+    return [x if re.fullmatch(r'[0-9]+(\.[0-9]+)?',x) else '' for x in cells]
+
+
+def sample():
+    def stat():
+        return Path(f'/proc/{SERVER_PID}/stat').read_text().rsplit(')',1)[1].split()
+    memory=lambda: int(next(x.split()[1] for x in Path('/proc/meminfo').read_text().splitlines() if x.startswith('MemAvailable:')))*1024
+    received=lambda: sum(int(x.split(':',1)[1].split()[0]) for x in Path('/proc/net/dev').read_text().splitlines()[2:] if x.split(':')[0].strip()!='lo')
+    process=(attempt(stat) if SERVER_PID else '') or None
+    return [f'{time.time():.3f}',STAGE,*(attempt(gpu_metrics) or ['']*len(GPU_FIELDS)),attempt(memory),
+            attempt(lambda: shutil.disk_usage(WORK).free),attempt(received),
+            int(process[21])*os.sysconf('SC_PAGE_SIZE') if process else '',int(process[11])+int(process[12]) if process else '']
+
+
+def record_samples(stop, interval=1):
     with (RESULTS/'gpu.csv').open('w',newline='') as f:
-        f.write('unix_time,gpu_util_percent,gpu_memory_mib,gpu_power_w,host_mem_available_bytes,process_cpu_ticks\n')
-        while not stop.is_set():
-            try:
-                sample=subprocess.run(['nvidia-smi','--query-gpu=utilization.gpu,memory.used,power.draw','--format=csv,noheader,nounits'],capture_output=True,text=True,check=True,timeout=4).stdout.strip()
-                if re.fullmatch(r'[0-9]+, *[0-9]+, *[0-9.]+',sample):
-                    mem=int(next(x.split()[1] for x in Path('/proc/meminfo').read_text().splitlines() if x.startswith('MemAvailable:')))*1024
-                    ticks=''
-                    if SERVER_PID:
-                        try: fields=Path(f'/proc/{SERVER_PID}/stat').read_text().rsplit(')',1)[1].split();ticks=int(fields[11])+int(fields[12])
-                        except (OSError,ValueError,IndexError): pass
-                    f.write(f'{time.time():.3f},{sample},{mem},{ticks}\n'); f.flush()
-            except (OSError,subprocess.SubprocessError,ValueError,StopIteration): pass
-            stop.wait(2)
+        out=csv.writer(f,lineterminator='\n'); out.writerow(SAMPLE_COLUMNS)
+        while True:
+            WAKE.clear(); out.writerow(sample()); f.flush()
+            WAKE.wait(interval)
+            if stop.is_set(): return
 
 
+def sample_summary():
+    """Per-stage peaks, so the log alone shows where time and memory went."""
+    stages={}
+    with (RESULTS/'gpu.csv').open() as f:
+        for row in csv.DictReader(f): stages.setdefault(row['stage'],[]).append(row)
+    def values(rows,key): return [float(r[key]) for r in rows if r[key]]
+    result={}
+    for name,rows in stages.items():
+        s=result[name]={'samples':len(rows)}
+        for key,pick in (('gpu_util_percent',lambda v:round(sum(v)/len(v),1)),('gpu_memory_mib',max),('gpu_power_w',max),('gpu_temp_c',max),('server_rss_bytes',max),('host_mem_available_bytes',min),('disk_free_bytes',min),('net_rx_bytes',lambda v:v[-1]-v[0])):
+            found=values(rows,key)
+            s[key]=pick(found) if found else None
+    return result
+
+
+def server_tail(limit=3000):
+    path=RESULTS/'server.log'
+    return path.read_text(errors='replace')[-limit:] if path.is_file() else ''
+
+
+@contextlib.contextmanager
+def recorded():
+    """Sample from the first second; always leave a final event with the reason."""
+    global STARTED
+    STARTED=time.monotonic()
+    RESULTS.mkdir(exist_ok=True); WORK.mkdir(exist_ok=True)
+    stop=threading.Event(); thread=threading.Thread(target=record_samples,args=(stop,),daemon=True)
+    def terminated(*_): raise RuntimeError('terminated by the controller time limit')
+    previous=signal.signal(signal.SIGTERM,terminated)
+    thread.start(); failure=None
+    try: yield
+    except BaseException as err:
+        failure={'stage':STAGE,'error':type(err).__name__,'message':str(err)[:500],'server_log_tail':server_tail()}
+        raise
+    finally:
+        signal.signal(signal.SIGTERM,previous)
+        stop.set(); WAKE.set(); thread.join(timeout=8)
+        try: event('samples',stages=sample_summary())
+        except (OSError,ValueError,KeyError) as err: event('samples_unavailable',error=type(err).__name__)
+        event('failed',**failure) if failure else event('finished')
+
+
+STARTED=time.monotonic()
+STAGE='start'
+WAKE=threading.Event()
 SERVER_PID=None
 
 
@@ -156,26 +243,33 @@ def wait_ready(proc, end):
 
 def server_rehearsal():
     """Free CPU run of the real pinned server with a toy model; no quality claim."""
+    global SERVER_PID
+    stage('install')
     exe,env,_=install_binary('cpu')
     tiny=PINS['rehearsal']; model=WORK/'rehearsal.gguf'
     fetch(tiny['url'],model,tiny['sha256'],120,tiny['bytes'])
     # The toy model was trained with 128 tokens; the real prompts need more.
     args=server_args(exe,model)+['--override-kv','llama.context_length=int:4096']
-    path=WORK/'rehearsal.log'
+    path=RESULTS/'server.log'
+    stage('load')
     with path.open('wb') as log:
-        proc=subprocess.Popen(args,stdout=log,stderr=subprocess.STDOUT,env=env)
+        proc=subprocess.Popen(args,stdout=log,stderr=subprocess.STDOUT,env=env); SERVER_PID=proc.pid
         try:
             wait_ready(proc,time.monotonic()+90)
+            stage('inference')
             rows=[complete(task,0) for task in TASKS]
+            for row in rows: event('answer',**row)
         finally:
             proc.terminate()
             try: proc.wait(timeout=10)
             except subprocess.TimeoutExpired: proc.kill();proc.wait()
+            SERVER_PID=None
     text=path.read_text(errors='replace')
     require(re.search(r'offloaded\s+\d+/\d+\s+layers\s+to GPU',text) and re.search(r'CPU\w*\s+model buffer size\s*=',text),'placement lines missing from server log')
     try: gpu_offload(text)
     except RuntimeError: pass
     else: raise RuntimeError('CPU server was accepted as GPU')
+    require(any(r['stage']=='inference' for r in csv.DictReader((RESULTS/'gpu.csv').open())),'no samples during inference')
     print(f'rehearsal: {len(rows)} streamed answers, placement logged, CPU rejected as GPU')
 
 
@@ -253,25 +347,33 @@ def validate_directory(dest):
     require(res['gpu']=='NVIDIA GeForce RTX 4090' and 24000<=res['vram_mib']<=25000 and res['vram_free_mib']>=22500 and res['ram_bytes']>=50*1024**3 and res['available_bytes']>=40*1024**3 and res['disk_bytes']>=100*10**9,'resource receipt mismatch')
     version=(dest/'versions.txt').read_text();require(PINS['llama_commit'][:7] in version and PINS['model_revision'] in version and sha(HERE/'pins.json') in version,'version receipt mismatch')
     with (dest/'gpu.csv').open() as f:
-        require(len(f.readline())>0 and any(row.strip() for row in f),'missing GPU samples')
+        rows=list(csv.DictReader(f))
+    require({'download','load','inference'}<={r['stage'] for r in rows},'missing samples of a stage')
+    require(any(r['gpu_memory_mib'] for r in rows if r['stage']=='inference'),'missing GPU samples')
+    events=[json.loads(x) for x in (dest/'events.jsonl').read_text().splitlines()]
+    require(events and events[-1]['event']=='finished' and sum(e['event']=='answer' for e in events)==len(report['rows']),'incomplete timeline')
     return report
 
 
 def run(seconds):
     global SERVER_PID
     require(120<=seconds<=3000,'invalid run bound')
-    start=time.monotonic(); deadline=start+seconds
-    RESULTS.mkdir(exist_ok=True); WORK.mkdir(exist_ok=True)
+    deadline=STARTED+seconds
+    stage('hardware',limit_s=seconds)
     hardware=resources(); atomic_json(RESULTS/'resources.json',hardware)
+    stage('install')
     exe,env,version=install_binary('cuda',min(240,deadline-time.monotonic()-120))
     (RESULTS/'versions.txt').write_text(version+'\n'+PINS['model_revision']+'\n'+sha(HERE/'pins.json')+'\n')
     devices=subprocess.run([str(exe),'--list-devices'],env=env,capture_output=True,text=True,check=True,timeout=20)
     require('CUDA0' in devices.stdout+devices.stderr and '4090' in devices.stdout+devices.stderr,'llama CUDA backend unavailable')
+    stage('probe')
     rate=probe_transfer(); total=sum(v[0] for v in PINS['weights'].values())
     estimated=total/rate*1.35
     transfer={'probe_bytes_per_s':rate,'estimated_download_s_with_margin':estimated,'files':{}}
     atomic_json(RESULTS/'transfer.json',transfer)
+    event('probe',mbps=round(rate*8/1e6,1),estimated_download_s=round(estimated,1),remaining_s=round(deadline-time.monotonic(),1))
     require(estimated+420<=deadline-time.monotonic(),'HF transfer too slow for remaining rental; no full download')
+    stage('download')
     dl=time.monotonic()
     for name,(size,digest) in PINS['weights'].items():
         elapsed=fetch(hf_url(name),WORK/name,digest,deadline-time.monotonic()-420,size)
@@ -279,27 +381,27 @@ def run(seconds):
     download_s=time.monotonic()-dl
     require(deadline-time.monotonic()>=300,'not enough time for load and inference')
     args=server_args(exe,WORK/next(iter(PINS['weights'])))
-    load=time.monotonic(); stop=threading.Event()
-    thread=threading.Thread(target=gpu_samples,args=(stop,),daemon=True); thread.start()
+    stage('load'); load=time.monotonic()
     with (RESULTS/'server.log').open('wb') as log:
         proc=subprocess.Popen(args,stdout=log,stderr=subprocess.STDOUT,env=env); SERVER_PID=proc.pid
         try:
             wait_ready(proc,min(load+180,deadline-120))
             load_s=time.monotonic()-load
             layers,gpu_mib=gpu_offload((RESULTS/'server.log').read_text(errors='replace'))
+            stage('inference',load_s=round(load_s,3),offloaded_layers=layers,gpu_model_mib=gpu_mib)
             rows=[]
             for repeat in range(2):
                 for task in TASKS:
                     require(deadline-time.monotonic()>100,'benchmark deadline reached')
                     rows.append(complete(task,repeat))
-                    print(json.dumps(rows[-1]),flush=True)  # kept in remote.log if a later answer fails
+                    event('answer',**rows[-1])  # kept if a later answer fails
             report={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'download_s':download_s,'load_s':load_s,'probe_bytes_per_s':rate,'offloaded_layers':layers,'gpu_model_mib':gpu_mib,'rows':rows,'passed':sum(x['pass'] for x in rows)}
             validate_report(json.dumps(report).encode()); atomic_json(RESULTS/'qwen-report.json',report)
         finally:
             proc.terminate()
             try: proc.wait(timeout=10)
             except subprocess.TimeoutExpired: proc.kill();proc.wait()
-            stop.set(); thread.join(timeout=6)
+            SERVER_PID=None
 
 
 if __name__=='__main__':
@@ -313,7 +415,8 @@ if __name__=='__main__':
         with tarfile.open(WORK/cuda,'r:gz') as archive:
             require(any(Path(m.name).name=='llama-server' for m in archive.getmembers()),'missing CUDA server binary')
         first=next(iter(PINS['weights']));size,digest=PINS['weights'][first];fetch(hf_url(first),WORK/first,digest,120,size)
-    elif args.server_rehearsal: server_rehearsal()
+    elif args.server_rehearsal:
+        with recorded(): server_rehearsal()
     elif args.cuda_runtime_preflight:
         exe,env,version=install_binary('cuda');print(version)
         backends=list((WORK/'cuda').rglob('libggml-cuda.so'))
@@ -323,4 +426,5 @@ if __name__=='__main__':
             missing=re.findall(r'^\s*(\S+)\s*=>\s*not found',links,re.M)
             require(set(missing)<={'libcuda.so.1'},'unexpected missing CUDA template library')
             print(path.name+': '+('driver library not present (CPU runner)' if missing else 'all dependencies resolved'))
-    else: run(args.run)
+    else:
+        with recorded(): run(args.run)
