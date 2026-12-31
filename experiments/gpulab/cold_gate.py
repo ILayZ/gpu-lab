@@ -34,6 +34,13 @@ def evaluate(manifest):
     target = manifest.get("target_seconds")
     if not positive_int(target):
         fail.append("target_seconds_unknown")
+    reserve = manifest.get("reserve_seconds")
+    stages = ("load", "inference", "cleanup")
+    reserve_total = None
+    if not isinstance(reserve, dict) or set(reserve) != set(stages) or not all(positive_int(reserve.get(stage)) for stage in stages):
+        fail.append("positive_stage_reserves_required")
+    else:
+        reserve_total = sum(reserve.values())
     if manifest.get("inventory_complete") is not True:
         fail.append("inventory_incomplete")
     if manifest.get("cold_fallback_disabled") is not True:
@@ -96,13 +103,35 @@ def evaluate(manifest):
     rates = manifest.get("measured_mbps")
     rates = rates if isinstance(rates, dict) else {}
     times = {}
+    volume_trial = manifest.get("volume_trial")
+    volume_trial_cap = None
+    if volume_trial is not None:
+        if (not isinstance(volume_trial, dict)
+            or volume_trial.get("mode") != "first_measurement"
+            or not positive_int(volume_trial.get("hard_cap_seconds"))
+            or volume_trial.get("cleanup_on_timeout") is not True
+            or totals["volume"] == 0):
+            fail.append("invalid_volume_first_measurement")
+        else:
+            volume_trial_cap = volume_trial["hard_cap_seconds"]
+    free_deadline = manifest.get("provider_free_deadline_seconds")
+    if totals["provider_free"] and not positive_int(free_deadline):
+        fail.append("provider_free_deadline_missing")
     for source, size in totals.items():
         if size == 0:
             times[source] = Fraction(0)
             continue
         rate = rates.get(source)
         if not isinstance(rate, dict) or not positive_int(rate.get("mbps")) or not nonempty(rate.get("receipt")) or rate.get("scope") != scope:
-            fail.append(f"{source}:measured_throughput_unknown")
+            # Only a verified volume's first bounded measurement and a
+            # proven pre-billing image boot may have an unknown forecast.
+            if source not in ("volume", "provider_free") or (
+                source == "volume" and volume_trial_cap is None):
+                fail.append(f"{source}:measured_throughput_unknown")
+            # A supplied but invalid/wrong-scope receipt is never silently
+            # downgraded into a first measurement.
+            elif rate is not None:
+                fail.append(f"{source}:invalid_throughput_evidence")
             times[source] = None
         else:
             times[source] = seconds(size, rate["mbps"])
@@ -114,15 +143,31 @@ def evaluate(manifest):
             fail.append("cold_time_exceeds_120s_cache_required")
         if positive_int(target) and cold * 5 > target:
             fail.append("cold_time_exceeds_20pct_cache_required")
+    if volume_trial_cap is not None and times["volume"] is not None:
+        fail.append("volume_trial_requires_unknown_rate")
+    if (totals["provider_free"] and positive_int(free_deadline)
+            and times["provider_free"] is not None
+            and times["provider_free"] > free_deadline):
+        fail.append("provider_free_forecast_exceeds_deadline")
     # Volume and local reads may still occupy paid GPU time. Do not ignore
     # their staging cost just because no upstream download is needed.
     paid = [times[s] for s in ("cold", "volume", "local")]
     paid_seconds = sum(paid, Fraction(0)) if None not in paid else None
-    if paid_seconds is not None and positive_int(target) and paid_seconds >= target:
-        fail.append("paid_transfer_consumes_entire_target")
+    # A first measurement is not a forecast. Charge its full hard cap
+    # to the transfer budget, and report forecast uncertainty separately.
+    budgets = [times["cold"], times["local"],
+               Fraction(volume_trial_cap) if volume_trial_cap is not None else times["volume"]]
+    paid_budget = sum(budgets, Fraction(0)) if None not in budgets else None
+    if (paid_budget is not None and reserve_total is not None and positive_int(target)
+            and ceil(paid_budget) + reserve_total > target):
+        fail.append("paid_transfer_plus_reserve_exceeds_target")
     return {"allow_paid_pod": not fail, "reasons": fail, "bytes_by_source": totals,
             "seconds_by_source": {s: None if v is None else ceil(v) for s,v in times.items()},
-            "paid_transfer_seconds": None if paid_seconds is None else ceil(paid_seconds)}
+            "paid_transfer_seconds": None if paid_seconds is None else ceil(paid_seconds),
+            "paid_transfer_budget_seconds": None if paid_budget is None else ceil(paid_budget),
+            "reserve_seconds": reserve_total,
+            "volume_trial_hard_cap_seconds": volume_trial_cap,
+            "provider_free_deadline_seconds": free_deadline if totals["provider_free"] else None}
 
 def unique_object(pairs):
     obj = {}
