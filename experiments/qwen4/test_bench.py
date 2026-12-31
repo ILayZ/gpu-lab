@@ -80,6 +80,12 @@ class Telemetry(unittest.TestCase):
             row=dict(zip(bench.SAMPLE_COLUMNS,bench.sample(),strict=True))
         self.assertEqual(row['gpu_util_percent'],''); self.assertGreater(row['server_rss_bytes'],0); self.assertGreater(row['disk_free_bytes'],0)
 
+    def test_event_fields_may_be_called_name(self):
+        # The GPU event has a `name`; this collision ended paid run 52896321438.
+        bench.RESULTS.mkdir(parents=True)
+        bench.event('gpu',name='NVIDIA GeForce RTX 4090')
+        self.assertEqual((self.events()[0]['event'],self.events()[0]['name']),('gpu','NVIDIA GeForce RTX 4090'))
+
     def test_failure_and_time_limit_leave_the_reason(self):
         def broken(): raise ValueError('disk gone')
         def killed(): os.kill(os.getpid(),signal.SIGTERM); time.sleep(5)
