@@ -461,6 +461,19 @@ def verify_cache(key, receipt):
         raise RuntimeError("model cache volume not found; no rent")
     if "pod" not in own[0] or own[0]["pod"] is not None:
         raise RuntimeError("model cache volume is attached elsewhere; no rent")
+    # Lium lets several pods mount one volume, so `pod` alone proves nothing.
+    for pod in list_pods(key):
+        if "volume" not in pod or pod["volume"] is not None and not isinstance(pod["volume"], dict):
+            raise RuntimeError("unknown pod attachment; no rent")
+        if pod["volume"] is not None and canonical_uuid(pod["volume"].get("id")) in (None, VOLUME_ID):
+            raise RuntimeError("model cache volume is attached elsewhere; no rent")
+    # The staging job's own name, and time left for a full rental hour and cleanup.
+    if not re.fullmatch(r"GPU Lab Qwen4 cache pilot run [0-9]+ expires after 7 days", str(own[0].get("description"))):
+        raise RuntimeError("not a volume of the staging job; no rent")
+    created = utc(own[0]["created_at"])
+    now = dt.datetime.now(dt.timezone.utc)
+    if not created <= now + dt.timedelta(minutes=5) or now + dt.timedelta(hours=2) > created + dt.timedelta(days=7):
+        raise RuntimeError("model cache volume expires too soon; no rent")
     plan = cache_manifest()
     root = f"models/{plan['model_repo']}/{plan['model_revision']}/"
     wanted = {o["path"]: o["bytes"] for o in plan["objects"]}
@@ -471,10 +484,11 @@ def verify_cache(key, receipt):
         if not isinstance(page, dict) or not isinstance(page.get("files"), list) or page.get("next_cursor"):
             raise RuntimeError("incomplete model cache listing; no rent")
         found.update({f["name"]: f.get("size") for f in page["files"] if isinstance(f, dict) and isinstance(f.get("name"), str)})
-    size = found.get(root + "manifest.json")
-    if type(size) is not int or not 0 < size <= 65536 or any(found.get(path) != n for path, n in wanted.items()):
+    # The exact bytes stage_lium.py writes; the pod compares the content.
+    wanted[root + "manifest.json"] = len(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode())
+    if any(found.get(path) != n for path, n in wanted.items()):
         raise RuntimeError("model cache incomplete; no rent")
-    receipt["cache"] = {"state": "sizes_match", "objects": len(wanted), "bytes": plan["total_bytes"]}
+    receipt["cache"] = {"state": "sizes_match", "objects": len(plan["objects"]), "bytes": plan["total_bytes"]}
 
 
 def volume_attached(status):

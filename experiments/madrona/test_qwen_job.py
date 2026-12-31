@@ -19,9 +19,11 @@ VOLUME='12345678-1234-4234-8234-123456789abc'
 def staged(**changes):
     """Fake GET /volumes and /volumes/{id}/files of a complete staged cache."""
     plan=job.cache_manifest(); root=f"models/{plan['model_repo']}/{plan['model_revision']}/"
-    files={o['path']:o['bytes'] for o in plan['objects']}|{root+'manifest.json':900}|changes.pop('files',{})
+    files={o['path']:o['bytes'] for o in plan['objects']}|{root+'manifest.json':len(json.dumps(plan,sort_keys=True,separators=(',',':')))}|changes.pop('files',{})
+    pods=changes.pop('pods',[]); created=job.dt.datetime.now(job.dt.timezone.utc)-changes.pop('age',job.dt.timedelta(hours=1))
     def reply(path,**kwargs):
-        if path=='/volumes': return [{'id':VOLUME,'name':'cache','pod':None}|changes]
+        if path=='/pods': return pods
+        if path=='/volumes': return [{'id':VOLUME,'name':'cache','pod':None,'created_at':created.isoformat(),'description':'GPU Lab Qwen4 cache pilot run 123 expires after 7 days'}|changes]
         prefix=job.urllib.parse.parse_qs(path.split('?')[1])['prefix'][0]
         return {'files':[{'name':n,'size':s} for n,s in files.items() if s is not None and n.startswith(prefix) and '/' not in n[len(prefix):]]}
     return reply
@@ -29,8 +31,10 @@ def staged(**changes):
 
 def with_cache(replies):
     """The scripted replies, with the free cache check answered separately."""
-    rest=iter(replies); cache=staged()
+    rest=iter(replies); cache=staged(); state={'pods':False}
     def reply(path,*args,**kwargs):
+        if path=='/volumes': state['pods']=True  # the next /pods belongs to the check
+        elif path=='/pods' and state['pods']: state['pods']=False; return cache(path)
         if path.startswith('/volumes'): return cache(path)
         return next(rest)
     return reply
@@ -68,11 +72,13 @@ class QwenSelection(unittest.TestCase):
 
     def test_incomplete_cache_stops_before_any_quote(self):
         plan=job.cache_manifest(); first=plan['objects'][0]['path']; manifest=f"models/{plan['model_repo']}/{plan['model_revision']}/manifest.json"
-        receipt={}
-        with patch.object(job,'api',side_effect=staged()): job.verify_cache('key',receipt)
+        receipt={}; pod={'id':'x','pod_name':'other'}
+        with patch.object(job,'api',side_effect=staged(pods=[pod|{'volume':None},pod|{'volume':{'id':'00000000-0000-4000-8000-000000000000'}}])): job.verify_cache('key',receipt)
         self.assertEqual(receipt['cache'],{'state':'sizes_match','objects':3,'bytes':32897838496})
-        for change,error in [({'files':{first:None}},'incomplete'),({'files':{first:1}},'incomplete'),({'files':{manifest:None}},'incomplete'),
-                             ({'pod':{'id':'x'}},'attached elsewhere'),({'id':'00000000-0000-4000-8000-000000000000'},'not found')]:
+        for change,error in [({'files':{first:None}},'incomplete'),({'files':{first:1}},'incomplete'),({'files':{manifest:None}},'incomplete'),({'files':{manifest:900}},'incomplete'),
+                             ({'pod':{'id':'x'}},'attached elsewhere'),({'id':'00000000-0000-4000-8000-000000000000'},'not found'),
+                             ({'pods':[pod|{'volume':{'id':VOLUME}}]},'attached elsewhere'),({'pods':[pod]},'unknown pod attachment'),({'pods':[pod|{'volume':{}}]},'attached elsewhere'),
+                             ({'description':'someone else'},'not a volume of the staging job'),({'age':dt.timedelta(days=6,hours=23)},'expires too soon'),({'age':dt.timedelta(days=-1)},'expires too soon')]:
             with self.subTest(change=change),patch.object(job,'api',side_effect=staged(**change)),self.assertRaisesRegex(RuntimeError,error+'.*no rent'): job.verify_cache('key',{})
 
     def test_wrong_volume_raises_and_missing_one_waits(self):
