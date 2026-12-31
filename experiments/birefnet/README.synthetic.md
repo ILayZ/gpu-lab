@@ -99,3 +99,14 @@ transfer; cheapest RTX3060 model selected only after exact free quote.
 If provider template is not the standard Fast Deploy image or billable
 image-pull bytes are unknown, do not rent under this cold limit. Volume
 stage still takes real time; general cold-transfer gate #49 separate.
+
+Public default-image lookup for Braham RTX3060 driver 615.71.09
+used full NVIDIA GeForce RTX 3060 SKU; provider returned default CUDA13.0.2
+PyTorch2.12 image (9.13GB), not our validated CUDA12.8 6.491GB template.
+The native quote and new paid-entrypoint recheck exact default or authenticated
+deployment-estimate before any named rent. Nondefault image must be reported
+cached with exact template size, non-slow machine and estimate <=120s;
+otherwise fail closed without rent, rather than charge for a 6.49GB pull.
+Provider cached indication is not a permanent guarantee; physical boot
+deadline still enforced. If no qualifying cached node, validate the actual
+default CUDA13 image separately instead of relaxing owner threshold.
