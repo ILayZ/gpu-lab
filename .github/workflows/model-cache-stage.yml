@@ -79,7 +79,7 @@ jobs:
   cleanup:
     name: Remove the incomplete volume of a failed staging run
     needs: stage
-    if: always() && needs.stage.result != 'success' && needs.stage.result != 'skipped'
+    if: always() && needs.stage.result != 'success' && needs.stage.result != 'skipped' && github.event_name == 'workflow_dispatch' && inputs.action == 'stage' && inputs.confirmation == 'stage Qwen4 cache 7d max $0.08 no GPU' && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
     environment: lium-cache-management
     runs-on: ubuntu-24.04
     timeout-minutes: 5

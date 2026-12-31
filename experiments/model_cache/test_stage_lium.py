@@ -77,6 +77,8 @@ class StageTests(unittest.TestCase):
         self.assertEqual(uses,{"free-transport-tests":[],"stage":["LIUM_API_KEY","LIUM_CACHE_ACCOUNT_READ_KEY"],"cleanup":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"],"purge":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"]})
         for n in ("cleanup","purge"):self.assertIn("environment: lium-cache-management\n",jobs[n])
         self.assertIn("environment: lium-lumine2\n",jobs["stage"]);self.assertIn("needs.stage.result != 'success' && needs.stage.result != 'skipped'",jobs["cleanup"])
+        gates=lambda n:next(l for l in jobs[n].splitlines() if l.startswith("    if: "))[8:]
+        self.assertIn("github.ref == 'refs/heads/main' && github.actor == github.repository_owner",gates("stage"));self.assertTrue(gates("cleanup").endswith(" && "+gates("stage")))
         self.assertEqual(text.count("concurrency:"),1);self.assertIn("'madrona-grenoble-rental'",text[:text.index("\njobs:")])
     def test_s3_error_body_rejected(self):
         with patch.object(s,"signed_request",return_value=(None,b"<Error><Code>Bad</Code></Error>")),self.assertRaises(ValueError):s.complete("https://x",b"x")
@@ -90,7 +92,7 @@ class StageTests(unittest.TestCase):
             if path=="/pods":raise s.HTTPFailure(403,"volume API GET /pods")
             raise AssertionError("creation attempted")
         with patch.object(s,"scoped_pins",return_value=([],{})),patch.object(s,"verify_tariff",return_value=.000014),patch.object(s,"api",side_effect=api),self.assertRaises(s.HTTPFailure):s.stage(UP,READ,"123")
-        self.assertFalse((self.dir/"r.json").exists())
+        self.assertEqual(json.loads((self.dir/"r.json").read_text())["state"],"checking")
     def test_mock_full_stage_manifest_last(self):
         blob=b"test-public-weight"
         obj=Object("example/model","a"*40,"a.gguf",len(blob),hashlib.sha256(blob).hexdigest())
@@ -110,14 +112,38 @@ class StageTests(unittest.TestCase):
             self.assertEqual(r["state"],"ready");self.assertEqual(uploaded[0],blob);self.assertEqual(json.loads(uploaded[-1]),m)
             self.assertEqual(sum(p=="/volumes" and k=="POST" for k,p in api_calls),1)
             self.assertEqual(json.loads(p.read_text())["volume_id"],VID)
-    def test_cleanup_without_receipt(self):
-        with patch.object(s,"listing",return_value=[]):self.assertEqual(s.cleanup_failed(READ,MANAGE,"123")["cleanup"],"nothing_created")
-        def refused(message):
-            with patch.object(s,"listing",return_value=[record()]),patch.object(s,"api") as api,contextlib.redirect_stderr(io.StringIO()),self.assertRaisesRegex(s.ManualDeletion,message):s.cleanup_failed(READ,MANAGE,"123")
-            api.assert_not_called();self.assertEqual(self.cleaned()["cleanup"],"unconfirmed")
-        refused("without a receipt");self.save(proof(state="requesting",volume_id=None));refused("no volume ID")
-        self.save(proof(source_run="9"));refused("something else");self.save([]);refused("something else")
-        (self.dir/"r.json").write_text("{");refused("unreadable")
+    def refused(self,message,rows):
+        """cleanup_failed() must stop before any DELETE and record why."""
+        with patch.object(s,"listing",side_effect=rows),patch.object(s,"api",return_value=[]) as api,patch.object(s.time,"sleep"),contextlib.redirect_stderr(io.StringIO()) as err,self.assertRaises((s.ManualDeletion,ValueError)):s.cleanup_failed(READ,MANAGE,"123")
+        self.assertNotIn("DELETE",str(api.call_args_list));c=self.cleaned();self.assertEqual(c["cleanup"],"unconfirmed");self.assertIn(message,c["cleanup_error"]);self.assertIn("owner must check",err.getvalue())
+    def test_lost_receipt_never_means_nothing_was_created(self):
+        # Cancelled stage or lost job output: empty listing first, the volume appears later.
+        self.refused("no staging receipt arrived",[[],[record()]])
+        for rec,message in [(proof(source_run="9"),"something else"),([],"something else"),(proof(state="requesting",volume_id=None),"no volume ID")]:
+            self.save(rec);self.refused(message,[[record()]]*9)
+        (self.dir/"r.json").write_text("{");self.refused("unreadable",[[record()]]*9)
+        # Killed right after the POST: the receipt on disk already says "requesting".
+        self.save({k:v for k,v in proof(state="requesting").items() if k not in ("volume_id","created_at")});self.refused("no volume ID",[[]]*9)
+    def test_only_a_receipt_from_before_the_request_proves_no_creation(self):
+        self.save({"name":s.VOLUME_NAME,"description":record()["description"],"source_run":"123","state":"checking","requested_at":None,"volume_id":None,"created_at":None})
+        with patch.object(s,"listing") as listing:self.assertEqual(s.cleanup_failed(READ,MANAGE,"123")["cleanup"],"nothing_created")
+        listing.assert_not_called()
+    def test_deletion_needs_the_exact_creation_time(self):
+        good=proof(state="failed");row=record(created=good["created_at"]);other=(s.parse_time(good["created_at"])+dt.timedelta(seconds=1)).isoformat()
+        for bad in (None,"","yesterday",5):
+            with self.subTest(bad=bad):self.save(good|{"created_at":bad});self.refused("no valid creation time",[[row]]*9)
+        self.save({k:v for k,v in good.items() if k!="created_at"});self.refused("no valid creation time",[[row]]*9)
+        self.save(good|{"created_at":other});self.refused("creation time differs",[[row]]*9)
+    def test_creation_time_is_saved_before_later_checks_can_fail(self):
+        # The pod listing fails right after creation; the receipt can still authorize the exact cleanup.
+        pods=iter([[]]);created=[]
+        def api(key,path,method="GET",body=None,until=None):
+            if path=="/volumes" and method=="POST":created.append(record());return created[0]
+            if path=="/volumes":return list(created)
+            if path=="/pods":return next(pods,None)
+            raise AssertionError(path)
+        with patch.object(s,"scoped_pins",return_value=([],{})),patch.object(s,"verify_tariff",return_value=.000014),patch.object(s,"api",side_effect=api),self.assertRaises(ValueError):s.stage(UP,READ,"123")
+        rec=json.loads((self.dir/"r.json").read_text());self.assertEqual((rec["state"],rec["volume_id"],rec["created_at"]),("failed",VID,created[0]["created_at"]))
     def test_retry_identical_put_and_no_retry_other_status(self):
         plan={"expires_at":(s.now()+dt.timedelta(hours=1)).isoformat()};deadline=time.monotonic()+60
         with patch.object(s,"put",side_effect=[s.HTTPFailure(503,"part"),s.TransientTransport("reset"),"etag"]) as put,patch.object(s.time,"sleep"):

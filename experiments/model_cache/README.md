@@ -104,7 +104,10 @@ really sees the whole account; that was checked once in the dashboard.
 
 `cleanup` runs after a failed or cancelled `stage`. It gets the receipt without
 keys and deletes at most once, and only the volume whose ID, name, description,
-run and creation time match and that no pod of the account uses. `purge` does the
+run and exact creation time match and that no pod of the account uses. Only a
+receipt still in state `checking`, written before the create request, proves that
+nothing was created; a lost receipt or an empty listing does not. An independent
+check of the dashboard stays necessary for every real run. `purge` does the
 same after seven days with the receipt of a successful run. Every other case
 records `unconfirmed` with the reason in `cache-cleanup.json` and asks the owner
 to look in the dashboard. Neither key has been used against Lium yet.

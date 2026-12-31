@@ -19,6 +19,10 @@ def parse_time(v):
     require(isinstance(v,str),"missing provider time")
     t=dt.datetime.fromisoformat(v.replace("Z","+00:00"))
     return t.replace(tzinfo=dt.timezone.utc) if t.tzinfo is None else t.astimezone(dt.timezone.utc)
+def valid_time(v):
+    try:parse_time(v)
+    except ValueError:return False
+    return True
 def canonical_uuid(v):
     require(isinstance(v,str),"bad volume UUID")
     x=str(uuid.UUID(v));require(x==v,"noncanonical UUID");return x
@@ -245,9 +249,10 @@ def delete_owned(read,manage,rec,expired=False):
     """One DELETE of the volume the receipt names, after an account-wide check."""
     if not rec.get("volume_id"):raise ManualDeletion("receipt has no volume ID, nothing deleted")
     canonical_uuid(rec["volume_id"])
+    if not valid_time(rec.get("created_at")):raise ManualDeletion("receipt has no valid creation time, nothing deleted")
     row=poll_owned(read,rec)
     if row is None:return "unconfirmed"
-    if rec.get("created_at"):require(rec["created_at"]==row["created_at"],"volume creation time mismatch")
+    if row["created_at"]!=rec["created_at"]:raise ManualDeletion("creation time differs from the receipt, nothing deleted")
     if expired:require(now()>=parse_time(row["created_at"])+dt.timedelta(days=7),"not expired")
     require_detached(read,row)
     vid=canonical_uuid(row["id"])
@@ -269,6 +274,9 @@ def scoped_pins():
     return rows,m
 
 def stage(upload,read,run):
+    # "checking" is the proof that no create request was sent: it changes to
+    # "requesting" on disk before the POST.
+    write_receipt({"name":VOLUME_NAME,"description":description(run),"source_run":run,"state":"checking"})
     rows,m=scoped_pins()
     rate=verify_tariff()
     require(not any(x["name"]==VOLUME_NAME for x in listing(read,None)),"cache name already exists, no creation")
@@ -280,8 +288,11 @@ def stage(upload,read,run):
     try:
         result=api(upload,"/volumes","POST",{"name":VOLUME_NAME,"description":rec["description"]})
         require(isinstance(result,dict) and result.get("name")==VOLUME_NAME and result.get("description")==rec["description"],"invalid create receipt")
-        rec["volume_id"]=canonical_uuid(result["id"]);write_receipt(rec);row=poll_owned(read,rec);require(row is not None,"created volume not listed")
-        require_detached(read,row);require(verify_tariff()==rate,"tariff changed before upload");rec["created_at"]=row["created_at"];rec["expires_at"]=(parse_time(row["created_at"])+dt.timedelta(days=7)).isoformat();rec["state"]="uploading";rec["objects"]=[];write_receipt(rec)
+        rec["volume_id"]=canonical_uuid(result["id"])
+        if valid_time(result.get("created_at")):rec["created_at"]=result["created_at"]
+        write_receipt(rec);row=poll_owned(read,rec);require(row is not None,"created volume not listed")
+        rec["created_at"]=row["created_at"];write_receipt(rec)
+        require_detached(read,row);require(verify_tariff()==rate,"tariff changed before upload");rec["expires_at"]=(parse_time(row["created_at"])+dt.timedelta(days=7)).isoformat();rec["state"]="uploading";rec["objects"]=[];write_receipt(rec)
         deadline=time.monotonic()+45*60;vid=rec["volume_id"]
         wait_ready(upload,read,rec,rows[0].path)
         for o in rows:
@@ -330,10 +341,9 @@ def recorded(result,work):
 def cleanup_failed(read,manage,run):
     def work():
         rec=load_receipt(run)
-        if rec is None:
-            # The receipt is written before the only create request.
-            if any(x["name"]==VOLUME_NAME for x in listing(read,None)):raise ManualDeletion("volume exists without a receipt, nothing deleted")
-            return "nothing_created"
+        # A lost receipt or an empty listing cannot rule out a created volume.
+        if rec is None:raise ManualDeletion("no staging receipt arrived, a volume may exist")
+        if rec.get("state")=="checking":return "nothing_created"
         # Even a "ready" volume of a failed run goes: consumers accept only a
         # successful run, so it would cost money and never be used.
         result["volume_id"]=rec.get("volume_id")
