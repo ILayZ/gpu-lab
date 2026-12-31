@@ -34,6 +34,10 @@ MIN_DISK = 80
 MIN_DOWN = 100
 TARGET_MINUTES = 60
 TARGET_TIER = None
+BIREFNET_GPU = None
+BIREFNET_RESULTS = {"install.log", "gpu.csv", "resources.json", "v2-lite.json", "v1.json", "isnet.json"}
+# Explicit SKU allowlist: Ampere, Ada, Blackwell with >=12 GiB catalogue VRAM.
+BIREFNET_MODELS = {"RTX 3060", "RTX 3080", "RTX 3080 Ti", "RTX 3090", "RTX 3090 Ti", "RTX 4060 Ti", "RTX 4070", "RTX 4070 SUPER", "RTX 4070 Ti", "RTX 4070 Ti SUPER", "RTX 4080", "RTX 4080 SUPER", "RTX 4090", "RTX A2000", "RTX A4000", "RTX A4500", "RTX A5000", "RTX A6000", "L4", "A10", "A10G", "A40", "A100"}
 MAX_RENT_ATTEMPTS = 3
 DEFINITE_REJECTIONS = {"node_unavailable", "node_rent_in_progress", "node_paused_by_provider", "provider_banned", "price_changed"}
 KNOWN_ERROR_CODES = DEFINITE_REJECTIONS | {"node_below_bandwidth_floor", "idempotency_in_progress", "idempotency_outcome_unknown", "idempotency_key_invalid", "idempotency_key_reused", "no_executor_matches_spec", "node_not_found", "conflict", "gpu_count_invalid", "gpu_split_not_allowed", "template_invalid", "own_rent_in_progress", "image_needs_newer_driver", "client_error", "validation_error", "account_unfunded", "insufficient_balance", "upstream_unavailable", "internal_error"}
@@ -305,9 +309,9 @@ def rejections(n):
     The only definition of eligibility: selection stops at the first reason,
     the quote summary counts them all, so the two cannot disagree.
     """
-    if n.get("gpu_model") != "RTX 4090":
+    if n.get("gpu_model") != (BIREFNET_GPU if WORKLOAD == "birefnet" else "RTX 4090"):
         yield "model"
-    if n.get("gpu_memory_gb") != 24:
+    if (not at_least(n.get("gpu_memory_gb"), 12) if WORKLOAD == "birefnet" else n.get("gpu_memory_gb") != 24):
         yield "gpu_memory"
     if n.get("available_now") is not True or not at_least(n.get("available_gpu_count"), 1):
         yield "busy"
@@ -315,18 +319,18 @@ def rejections(n):
         yield "no_single_gpu"
     if not at_least(n.get("disk_free_gb"), MIN_DISK):
         yield "disk"
-    elif TARGET_TIER is not None and not at_least(pod_share(n, "disk_free_gb"), MIN_DISK):
+    elif (TARGET_TIER is not None or WORKLOAD == "birefnet") and not at_least(pod_share(n, "disk_free_gb"), MIN_DISK):
         yield "disk_share"
     if not at_least(n.get("ram_gb"), MIN_RAM):
         yield "ram"
-    elif TARGET_TIER is not None and not at_least(pod_share(n, "ram_gb"), MIN_RAM):
+    elif (TARGET_TIER is not None or WORKLOAD == "birefnet") and not at_least(pod_share(n, "ram_gb"), MIN_RAM):
         # Run 52899912753 passed on whole-node figures, then one GPU got
         # 27 GiB RAM and 86 GB disk. An unknown GPU count is refused too.
         yield "ram_share"
     if not cuda_supported(n.get("cuda_driver")):
         yield "cuda_driver"
     if (any(finite_number(n.get(k)) and n[k] < 100 for k in ("network_upload_mbps", "network_download_mbps"))
-            or TARGET_TIER is not None and not at_least(n.get("network_download_mbps"), MIN_DOWN)):
+            or (TARGET_TIER is not None or WORKLOAD == "birefnet") and not at_least(n.get("network_download_mbps"), MIN_DOWN)):
         yield "network"
     if n.get("tier") not in ("secure", "spot") or TARGET_TIER not in (None, n["tier"]):
         yield "tier"
@@ -342,7 +346,7 @@ def catalogue_summary(feed):
     """
     rejected, blockers, total, qualifying = {}, {}, 0, 0
     for n in feed["nodes"]:
-        if n.get("gpu_model") != "RTX 4090":
+        if n.get("gpu_model") != (BIREFNET_GPU if WORKLOAD == "birefnet" else "RTX 4090"):
             continue
         total += 1
         reasons = list(rejections(n))
@@ -360,7 +364,7 @@ def catalogue_summary(feed):
             if finite_number(price) and price > 0:
                 known = row["cheapest_usd_per_hour"]
                 row["cheapest_usd_per_hour"] = price if known is None else min(known, price)
-    return {"rtx4090_nodes": total, "qualifying": qualifying,
+    return {("matching_model_nodes" if WORKLOAD == "birefnet" else "rtx4090_nodes"): total, "qualifying": qualifying,
             "limits": {"tier": TARGET_TIER or "any", "max_usd_per_hour": MAX_PRICE, "min_download_mbps": MIN_DOWN,
                        "min_disk_gb": MIN_DISK, "min_ram_gb": MIN_RAM},
             "rejected_by": dict(sorted(rejected.items())), "only_blocker": dict(sorted(blockers.items()))}
@@ -427,8 +431,8 @@ def dryrun_payload(pubkey, run_id):
     # Actual Spot nodes use their listed prices in the default rental mode.
     # Backups and migration default to true in OpenAPI; disable both.
     return {"dry_run": True, "pod_name": pod_name(run_id), "user_public_key": pubkey,
-            "gpu_type": "RTX 4090", "gpu_count": 1,
-            "min_vram_gb": 24, "min_ram_gb": MIN_ALLOC_RAM, "min_disk_gb": MIN_DISK,
+            "gpu_type": BIREFNET_GPU if WORKLOAD == "birefnet" else "RTX 4090", "gpu_count": 1,
+            "min_vram_gb": 12 if WORKLOAD == "birefnet" else 24, "min_ram_gb": MIN_ALLOC_RAM, "min_disk_gb": MIN_DISK,
             "min_download_mbps": MIN_DOWN, "max_price_per_gpu_hour": MAX_PRICE,
             "termination_hours": 1, "enable_backups": False,
             "move_on_failed_start": False}
@@ -532,10 +536,13 @@ def select_live_offer(pubkey, run_id, attempt, excluded, key, receipt=None, rece
     set_dry_run_unknown(receipt, receipt_path, False)
     refuse_dry_run_pod(key, pod_name(run_id), receipt, receipt_path)
     report_native(feed, matching, quotes, canonical_uuid(response["selected_executor"].get("id")), receipt)
+    if WORKLOAD == "birefnet":
+        selected = canonical_uuid(response["selected_executor"].get("id"))
+        matching = [n for n in matching if n["id"] == selected]
     confirmed = [{**n, "catalogue_price": n["selected_price"],
                   "selected_price": quotes[n["id"]]} for n in matching if n["id"] in quotes]
     if not confirmed:
-        raise RuntimeError("no provider-confirmed exact 4090 offer; no rent")
+        raise RuntimeError("no provider-confirmed exact GPU offer; no rent" if WORKLOAD == "birefnet" else "no provider-confirmed exact 4090 offer; no rent")
     return min(confirmed, key=offer_order)
 
 
@@ -595,7 +602,7 @@ def replace_results(raw, dest):
         staging = Path(staging)
         safe_extract(raw, staging)
         files = sorted(staging.iterdir())
-        if WORKLOAD in {"aloma", "qwen4"} and any(f.name not in workload_results() for f in files):
+        if WORKLOAD in {"aloma", "qwen4", "birefnet"} and any(f.name not in workload_results() for f in files):
             raise ValueError("unexpected standalone telemetry file")
         if any(f.name in OWN_FILES for f in files):
             raise ValueError("pod result uses a controller file name")
@@ -641,12 +648,12 @@ class Telemetry:
                                     stdout=transfer, stderr=subprocess.DEVNULL, timeout=timeout,
                                     preexec_fn=limit_file).returncode
                 # GNU tar returns 1 if a log grew while read; the archive is valid.
-                if rc not in (0, 1) or (WORKLOAD in {"aloma", "qwen4"} and rc != 0):
+                if rc not in (0, 1) or (WORKLOAD in {"aloma", "qwen4", "birefnet"} and rc != 0):
                     raise RuntimeError("remote tar failed")
                 transfer.seek(0)
                 raw = transfer.read(MAX_ARTIFACT + 1)
             files = replace_results(raw, RESULTS)
-            manifest = aloma_manifest(RESULTS) if WORKLOAD in {"aloma", "qwen4"} else None
+            manifest = aloma_manifest(RESULTS) if WORKLOAD in {"aloma", "qwen4", "birefnet"} else None
         except Exception as err:
             self.info["failed_copies"] += 1
             self.info["last_error"] = type(err).__name__
@@ -818,14 +825,14 @@ def validate_rented_identity(status, pod, node, name, selected_tier, receipt):
     tier = tier_raw.lower().strip() if isinstance(tier_raw, str) else None
     # Qwen requires exact tier at the runnable boundary. Only an absent/null
     # or whitespace-only string can represent unpopulated boot metadata.
-    if WORKLOAD == "qwen4":
+    if WORKLOAD in {"qwen4", "birefnet"}:
         tier = tier_raw.lower() if isinstance(tier_raw, str) else None
     tier = tier if tier in ("secure", "spot", "flex") else None
     tier_field = ("missing" if tier_raw is None else
                   "blank" if isinstance(tier_raw, str) and not tier_raw.strip() else
                   "recognized" if tier is not None else
                   "invalid_string" if isinstance(tier_raw, str) else "invalid_type")
-    tier_pending = WORKLOAD == "qwen4" and tier_field in ("missing", "blank") and state in BOOT_STATES
+    tier_pending = WORKLOAD in {"qwen4", "birefnet"} and tier_field in ("missing", "blank") and state in BOOT_STATES
     count_raw = status.get("gpu_count")
     count = billed_gpu_count(count_raw)
     count_pending = count_raw is None or isinstance(count_raw, str) and not count_raw.strip()
@@ -839,9 +846,9 @@ def validate_rented_identity(status, pod, node, name, selected_tier, receipt):
         reason = "executor_uuid_mismatch_or_missing"
     elif status.get("pod_name") != name:
         reason = "pod_name_mismatch"
-    elif WORKLOAD == "qwen4" and not tier_pending and tier != selected_tier:
+    elif WORKLOAD in {"qwen4", "birefnet"} and not tier_pending and tier != selected_tier:
         reason = "rental_tier_mismatch"
-    elif WORKLOAD != "qwen4" and tier_raw not in (None, "") and tier != selected_tier:
+    elif WORKLOAD not in {"qwen4", "birefnet"} and tier_raw not in (None, "") and tier != selected_tier:
         reason = "rental_tier_mismatch"
     elif count == 1:
         reason = "rental_tier_pending" if tier_pending else "identity_confirmed"
@@ -1023,7 +1030,7 @@ def save_receipt(receipt, path=None):
 def checked_context(expected_confirmation=None):
     if expected_confirmation is None:
         expected_confirmation = CONFIRM
-    if WORKLOAD in {"aloma", "qwen4"} and (os.getenv("GITHUB_WORKFLOW_REF") != f"ILayZ/gpu-lab/.github/workflows/{'qwen4-gpu' if WORKLOAD == 'qwen4' else 'aloma-gpu'}.yml@refs/heads/main"
+    if WORKLOAD in {"aloma", "qwen4", "birefnet"} and (os.getenv("GITHUB_WORKFLOW_REF") != f"ILayZ/gpu-lab/.github/workflows/{WORKLOAD + '-gpu'}.yml@refs/heads/main"
             or os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch"
             or os.getenv("GITHUB_ACTOR") != "ILayZ" or os.getenv("GITHUB_TRIGGERING_ACTOR") != "ILayZ"):
         raise SystemExit("explicit owner standalone workflow required")
@@ -1098,9 +1105,9 @@ def cleanup_only():
         print("No controller receipt; no recorded rent request")
         return
     receipt = json.loads(path.read_text())
-    if WORKLOAD in {"aloma", "qwen4"} and receipt.get("workload") != WORKLOAD:
+    if WORKLOAD in {"aloma", "qwen4", "birefnet"} and receipt.get("workload") != WORKLOAD:
         raise SystemExit("standalone receipt workload mismatch")
-    if WORKLOAD == "qwen4" and (receipt.get("target_minutes") != TARGET_MINUTES or receipt.get("target_tier") != TARGET_TIER):
+    if WORKLOAD in {"qwen4", "birefnet"} and (receipt.get("target_minutes") != TARGET_MINUTES or receipt.get("target_tier") != TARGET_TIER or (WORKLOAD == "birefnet" and receipt.get("target_gpu") != BIREFNET_GPU)):
         raise SystemExit("Qwen4 receipt scope mismatch")
     if receipt.get("state") == "not_rented" or (receipt.get("state") == "rent_rejected" and receipt.get("cleanup") == "verified_absent"):
         return
@@ -1187,8 +1194,9 @@ def quote_only():
                "workload": WORKLOAD,
                "paid_rental": None, "quote_validated": False,
                "cleanup": "not_needed", "price_cap_usd_per_hour": MAX_PRICE}
-    if WORKLOAD == "qwen4":
+    if WORKLOAD in {"qwen4", "birefnet"}:
         receipt.update(target_minutes=TARGET_MINUTES, target_tier=TARGET_TIER)
+        if WORKLOAD == "birefnet":receipt["target_gpu"]=BIREFNET_GPU
     path = RESULTS / "quote-only.json"
     save_receipt(receipt, path)
     try:
@@ -1226,9 +1234,9 @@ def cleanup_quote_only():
         print("No quote receipt; no recorded dry run")
         return
     receipt = json.loads(path.read_text())
-    if receipt.get("pod_name") != name or receipt.get("named_rent_requests") != 0 or (WORKLOAD in {"aloma", "qwen4"} and receipt.get("workload")!=WORKLOAD):
+    if receipt.get("pod_name") != name or receipt.get("named_rent_requests") != 0 or (WORKLOAD in {"aloma", "qwen4", "birefnet"} and receipt.get("workload")!=WORKLOAD):
         raise SystemExit("Quote receipt identity invalid; inspect dashboard")
-    if WORKLOAD == "qwen4" and (receipt.get("target_minutes") != TARGET_MINUTES or receipt.get("target_tier") != TARGET_TIER):
+    if WORKLOAD in {"qwen4", "birefnet"} and (receipt.get("target_minutes") != TARGET_MINUTES or receipt.get("target_tier") != TARGET_TIER or (WORKLOAD == "birefnet" and receipt.get("target_gpu") != BIREFNET_GPU)):
         raise SystemExit("Qwen4 quote scope mismatch")
     if receipt.get("state") == "not_rented":
         return
@@ -1253,8 +1261,9 @@ def main():
                "workload": WORKLOAD,
                "max_requested_hours": 1, "state": "not_rented", "cleanup": "not_needed",
                "attempts": []}
-    if WORKLOAD == "qwen4":
+    if WORKLOAD in {"qwen4", "birefnet"}:
         receipt.update(target_minutes=TARGET_MINUTES, target_tier=TARGET_TIER)
+        if WORKLOAD == "birefnet":receipt["target_gpu"]=BIREFNET_GPU
     save_receipt(receipt)
     pod_id = None
     started = None
@@ -1284,8 +1293,8 @@ def main():
                      node_gpus=offer.get("gpu_count"), ram_share_gb=pod_share(offer, "ram_gb"),
                      disk_share_gb=pod_share(offer, "disk_free_gb"))
                 started = dt.datetime.now(dt.timezone.utc)
-                deadline = time.monotonic() + (TARGET_MINUTES-10) * 60
-                end_at = started + dt.timedelta(minutes=TARGET_MINUTES-6)
+                deadline = time.monotonic() + (TARGET_MINUTES-(3 if WORKLOAD == "birefnet" else 10)) * 60
+                end_at = started + dt.timedelta(minutes=TARGET_MINUTES-(1 if WORKLOAD == "birefnet" else 6))
                 # SDK uses UUID4 for the paid request; persist before sending.
                 request_key = str(uuid.uuid4())
                 current = {"number": attempt, "node": node, "quote_usd_per_hour": offer["selected_price"],
@@ -1329,7 +1338,7 @@ def main():
                 raise RuntimeError("no confirmed rental; inspect receipt")
             # ALoMa never schedule an unverified response UUID. Lium schedule
             # endpoint has no expected_name guard; verify exact owner first.
-            if WORKLOAD in {"aloma", "qwen4"}:
+            if WORKLOAD in {"aloma", "qwen4", "birefnet"}:
                 pre_schedule = api(f"/pods/{pod_id}", key=key)
                 if (not isinstance(pre_schedule,dict) or canonical_uuid(pre_schedule.get("id")) != pod_id
                         or pre_schedule.get("pod_name") != name):
@@ -1347,12 +1356,12 @@ def main():
             while True:
                 identity_confirmed = validate_rented_identity(status, pod_id, node, name, offer["selected_tier"], receipt)
                 # Qwen target schedule is not the hard provider TTL; check the full hour.
-                price = check_price(status, started + dt.timedelta(hours=1) if WORKLOAD == "qwen4" else end_at)
+                price = check_price(status, started + dt.timedelta(hours=1) if WORKLOAD in {"qwen4", "birefnet"} else end_at)
                 if price is not None:
                     receipt["reported_hourly_price"] = price
                 if status.get("status") == "RUNNING" and identity_confirmed:
                     break
-                if status.get("status") in {"CREATION_FAILED", "DELETING", "DELETED", "TERMINATED"} or time.monotonic() > deadline - (TARGET_MINUTES-25)*60:
+                if status.get("status") in {"CREATION_FAILED", "DELETING", "DELETED", "TERMINATED"} or time.monotonic() > deadline - ((TARGET_MINUTES-3-5) if WORKLOAD == "birefnet" else (TARGET_MINUTES-25))*60:
                     raise RuntimeError("boot failed or exceeded 15 minutes")
                 time.sleep(10)
                 status = api(f"/pods/{pod_id}", key=key)
@@ -1388,6 +1397,9 @@ def main():
             mark(receipt, "benchmark_started", limit_s=left)
             with (RESULTS / "remote.log").open("wb") as log:
                 remote_args = f"{RUN_MODE} {left}" if WORKLOAD == "qwen4" else RUN_MODE
+                if WORKLOAD == "birefnet":
+                    import shlex
+                    remote_args = f"cuda {shlex.quote(BIREFNET_GPU)}"
                 rc = run_remote(ssh + [f"timeout {left} bash {REMOTE}/run.sh {remote_args}"], log, left + 15, telemetry)
             receipt["remote_exit_code"] = rc
             mark(receipt, "benchmark_ended", exit_code=rc)
@@ -1401,6 +1413,8 @@ def main():
                 validate_qwen_results(RESULTS)
             elif WORKLOAD == "aloma":
                 validate_aloma_results(RESULTS)
+            elif WORKLOAD == "birefnet":
+                validate_birefnet_results(RESULTS)
             else:
                 validate_matched_results(RESULTS)
             receipt["state"] = "finished"
@@ -1426,7 +1440,7 @@ def main():
                 if pod_id:
                     receipt.update(pod_id=pod_id, recovered_after_ambiguous_rent=True)
             if pod_id:
-                if WORKLOAD in {"aloma", "qwen4"}:
+                if WORKLOAD in {"aloma", "qwen4", "birefnet"}:
                     finalized = refresh_aloma_manifest(receipt, RESULTS)
                     if not finalized and receipt.get("state") == "finished":
                         receipt["state"] = "partial_or_failure"
@@ -1451,13 +1465,13 @@ def main():
             save_receipt(receipt)
     if receipt["cleanup"] != "verified_absent":
         raise SystemExit("Cleanup not confirmed; check Lium dashboard")
-    if WORKLOAD in {"aloma", "qwen4"} and receipt.get("state") != "finished":
+    if WORKLOAD in {"aloma", "qwen4", "birefnet"} and receipt.get("state") != "finished":
         raise SystemExit("ALoMa final telemetry/result not confirmed; pod absent")
     print("Benchmark finished; pod absent from account listing. See artifacts.")
 
 
 def workload_results():
-    return QWEN_RESULTS if WORKLOAD == "qwen4" else ALOMA_RESULTS
+    return QWEN_RESULTS if WORKLOAD == "qwen4" else BIREFNET_RESULTS if WORKLOAD == "birefnet" else ALOMA_RESULTS
 
 
 def aloma_manifest(dest):
@@ -1481,7 +1495,8 @@ def refresh_aloma_manifest(receipt,dest):
                                          "last_error":"no_verified_ssh_capture"})
     try:
         info["manifest"]=aloma_manifest(dest)
-        if receipt.get("state")=="finished" and ("qwen-report.json" if WORKLOAD == "qwen4" else "aloma-report.json") not in info["manifest"]:
+        required = {"v2-lite.json", "v1.json", "isnet.json", "resources.json"} if WORKLOAD == "birefnet" else {"qwen-report.json" if WORKLOAD == "qwen4" else "aloma-report.json"}
+        if receipt.get("state")=="finished" and not required <= set(info["manifest"]):
             raise ValueError("final report missing from manifest")
         return True
     except Exception as err:
@@ -1544,6 +1559,31 @@ def configure_qwen():
     QUOTE_CONFIRM = f"quote only Qwen4 RTX4090 {tier} {minutes}m target max $0.35"
 
 
+
+def validate_birefnet_results(dest):
+    spec = importlib.util.spec_from_file_location("birefnet_validator", HERE/"validate.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.validate(dest, BIREFNET_GPU)
+
+
+def configure_birefnet():
+    global WORKLOAD, POD_PREFIX, PACKAGE_FILES, RUN_MODE, HERE, RESULTS, REMOTE, CONFIRM, QUOTE_CONFIRM, MAX_RENT_ATTEMPTS
+    global MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN, TARGET_MINUTES, TARGET_TIER, BIREFNET_GPU
+    if WORKLOAD != "madrona":
+        raise RuntimeError("workload already configured")
+    gpu, tier = os.getenv("BIREFNET_GPU"), os.getenv("BIREFNET_TIER")
+    if gpu not in BIREFNET_MODELS or tier not in ("secure", "spot"):
+        raise SystemExit("explicit BiRefNet GPU SKU and tier required")
+    WORKLOAD, POD_PREFIX, BIREFNET_GPU = "birefnet", "birefnet-bench-", gpu
+    PACKAGE_FILES, RUN_MODE = ("run.sh","preflight-cuda.sh","requirements-cpu.txt","fetch.py","synthetic_bench.py","test_bench.py","validate.py","resources.py"), "cuda"
+    HERE = HERE.parent / "birefnet"
+    RESULTS, REMOTE = HERE / "results", "/tmp/birefnet-bench"
+    MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN = .30, 20, 16, 25, 200
+    TARGET_MINUTES, TARGET_TIER, MAX_RENT_ATTEMPTS = 15, tier, 1
+    CONFIRM = f"rent BiRefNet {gpu} {tier} 15m target 1h max $0.30"
+    QUOTE_CONFIRM = f"quote only BiRefNet {gpu} {tier} 15m target max $0.30"
+
 def interrupted(*_):
     raise KeyboardInterrupt
 
@@ -1557,6 +1597,9 @@ if __name__ == "__main__":
         args = args[1:]
     elif args[:1] == ["--qwen4"]:
         configure_qwen()
+        args = args[1:]
+    elif args[:1] == ["--birefnet"]:
+        configure_birefnet()
         args = args[1:]
     if args == ["--cleanup-only"]:
         cleanup_only()
