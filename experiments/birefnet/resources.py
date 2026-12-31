@@ -21,14 +21,20 @@ def main(expected,out):
         for ln in pathlib.Path("/proc/meminfo").read_text().splitlines():
             if ln.startswith(("MemTotal:","MemAvailable:")):
                 k,rest=ln.split(":",1);values[k]=int(rest.split()[0])*1024
-        limits=[values["MemTotal"]]
-        for p in ("/sys/fs/cgroup/memory.max","/sys/fs/cgroup/memory/memory.limit_in_bytes"):
-            try:
-                x=pathlib.Path(p).read_text().strip()
-                if x.isdecimal():limits.append(int(x))
-            except FileNotFoundError:pass
-        info["actual_ram_bytes"]=min(limits)
-        info["available_ram_bytes"]=min(values["MemAvailable"],info["actual_ram_bytes"])
+        ram,available=values["MemTotal"],values["MemAvailable"]
+        cg=pathlib.Path("/sys/fs/cgroup/memory.max")
+        used=pathlib.Path("/sys/fs/cgroup/memory.current")
+        if not cg.is_file():
+            cg=pathlib.Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+            used=pathlib.Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+        if not cg.is_file() or not used.is_file():raise ValueError("unverified cgroup RAM limit")
+        limit=cg.read_text().strip()
+        if limit!="max":
+            cap_bytes,used_bytes=int(limit),int(used.read_text().strip())
+            if not 0<=used_bytes<=cap_bytes:raise ValueError("invalid cgroup memory usage")
+            ram=min(ram,cap_bytes);available=min(available,cap_bytes-used_bytes)
+        info["actual_ram_bytes"]=ram
+        info["available_ram_bytes"]=min(available,ram)
         info["free_disk_bytes"]=shutil.disk_usage(pathlib.Path.cwd()).free
         if info["actual_ram_bytes"]<16*GIB or info["available_ram_bytes"]<12*GIB or info["free_disk_bytes"]<20_000_000_000:raise ValueError("allocated RAM/disk below gate")
         # Actual GPU operation not just driver/version.
