@@ -490,7 +490,9 @@ def verify_cache(key, receipt):
         raise RuntimeError("model cache volume not found; no rent")
     if "pod" not in own[0] or own[0]["pod"] is not None:
         raise RuntimeError("model cache volume is attached elsewhere; no rent")
-    # Lium lets several pods mount one volume, so `pod` alone proves nothing.
+    # Not a proof for the whole account: Lium lets several pods mount one volume
+    # and the rental key sees only its own pods. Another reader or writer cannot
+    # spoil the result, because the pod copies the files and checks every SHA-256.
     for pod in list_pods(key):
         if "volume" not in pod or pod["volume"] is not None and not isinstance(pod["volume"], dict):
             raise RuntimeError("unknown pod attachment; no rent")
@@ -518,7 +520,7 @@ def verify_cache(key, receipt):
     wanted[root + "manifest.json"] = len(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode())
     if any(found.get(path) != n for path, n in wanted.items()):
         raise RuntimeError("model cache incomplete; no rent")
-    receipt["cache"] = {"state": "receipt_and_sizes_match", "source_run": SOURCE_RUN,
+    receipt["cache"] = {"state": "receipt_and_sizes_match", "source_run": SOURCE_RUN, "attachment_scope": "pods_of_this_key",
                         "manifest_sha256": proof["manifest_sha256"], "objects": len(plan["objects"]), "bytes": plan["total_bytes"]}
 
 

@@ -120,7 +120,7 @@ class QwenSelection(unittest.TestCase):
         plan=job.cache_manifest(); first=plan['objects'][0]['path']; manifest=f"models/{plan['model_repo']}/{plan['model_revision']}/manifest.json"
         receipt={}; pod={'id':'x','pod_name':'other'}
         with patch.object(job,'api',side_effect=staged(pods=[pod|{'volume':None},pod|{'volume':{'id':'00000000-0000-4000-8000-000000000000'}}])): job.verify_cache('key',receipt)
-        self.assertEqual(receipt['cache']|{'manifest_sha256':None},{'state':'receipt_and_sizes_match','source_run':'123','manifest_sha256':None,'objects':3,'bytes':32897838496})
+        self.assertEqual(receipt['cache']|{'manifest_sha256':None},{'state':'receipt_and_sizes_match','source_run':'123','attachment_scope':'pods_of_this_key','manifest_sha256':None,'objects':3,'bytes':32897838496})
         for change,error in [({'files':{first:None}},'incomplete'),({'files':{first:1}},'incomplete'),({'files':{manifest:None}},'incomplete'),({'files':{manifest:900}},'incomplete'),
                              ({'pod':{'id':'x'}},'attached elsewhere'),({'id':'00000000-0000-4000-8000-000000000000'},'not found'),
                              ({'pods':[pod|{'volume':{'id':VOLUME}}]},'attached elsewhere'),({'pods':[pod]},'unknown pod attachment'),({'pods':[pod|{'volume':{}}]},'attached elsewhere'),
