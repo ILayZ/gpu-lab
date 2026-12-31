@@ -30,6 +30,58 @@ class QwenSelection(unittest.TestCase):
         paid=job.provision_payload('pub','123',offer);self.assertEqual(paid['expected_price_per_gpu_hour'],.29);self.assertEqual(paid['termination_hours'],1);self.assertFalse(paid['move_on_failed_start'])
         self.assertFalse(job.valid_price(.301))
 
+    def test_catalogue_summary_counts_and_sole_blockers(self):
+        ids=(f'00000000-0000-4000-8000-{i:012d}' for i in range(99))
+        def node(**change): return self.node|{'id':next(ids)}|change
+        nodes=[node(price_per_gpu_hour=.41),node(price_per_gpu_hour=.35),node(price_per_gpu_hour=None),
+               node(tier='spot',price_per_gpu_hour=.22),node(network_download_mbps=221),
+               node(available_now=False,disk_free_gb=10,price_per_gpu_hour=.10),
+               node(id='PRIVATE'),node(gpu_model='RTX 3090')]
+        got=job.catalogue_summary({'count':len(nodes),'nodes':nodes})
+        self.assertEqual((got['rtx4090_nodes'],got['qualifying']),(7,0))
+        self.assertEqual(got['rejected_by'],{'busy':1,'disk':1,'identity':1,'network':1,'price':3,'tier':1})
+        # The node failing two conditions is not offered as an easy win.
+        self.assertEqual(got['only_blocker'],{'identity':{'nodes':1,'cheapest_usd_per_hour':.30},
+            'network':{'nodes':1,'cheapest_usd_per_hour':.30},'price':{'nodes':3,'cheapest_usd_per_hour':.35},
+            'tier':{'nodes':1,'cheapest_usd_per_hour':.22}})
+        self.assertEqual(got['limits'],{'tier':'secure','max_usd_per_hour':.30,'min_download_mbps':300,'min_disk_gb':100,'min_ram_gb':55})
+        self.assertNotIn('PRIVATE',json.dumps(got))
+
+    def test_summary_agrees_with_selection(self):
+        variants=[{},{'gpu_memory_gb':48},{'available_now':False},{'available_gpu_count':0},{'min_rentable_gpu_count':2},
+                  {'min_rentable_gpu_count':True},{'disk_free_gb':99},{'ram_gb':54},{'cuda_driver':'12.7'},{'network_upload_mbps':99},
+                  {'network_download_mbps':299},{'tier':'spot'},{'tier':[]},{'price_per_gpu_hour':.301},{'price_per_gpu_hour':float('nan')}]
+        for change in variants:
+            feed={'count':1,'nodes':[self.node|change]}
+            with self.subTest(change=change):
+                got=job.catalogue_summary(feed)
+                self.assertEqual(got['qualifying'],len(job.candidate_offers(feed)))
+                self.assertEqual(sum(b['nodes'] for b in got['only_blocker'].values()),int(bool(change)))
+
+    def quote(self,feed,**patches):
+        env={'CONFIRM':job.QUOTE_CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
+        template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
+        def keygen(cmd,**kwargs): Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
+        def fake_api(path,method="GET",body=None,key=None):
+            self.assertEqual(method,'GET','no quote or rent request without a qualifying offer')
+            return [template] if path=='/templates' else feed if path=='/public/v1/nodes' else []
+        with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True),patch.multiple(job,RESULTS=Path(d),api=fake_api,**patches),\
+                patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch('builtins.print') as out:
+            with self.assertRaisesRegex(RuntimeError,'no qualifying catalogue offer; no rent'):job.quote_only()
+            return json.loads((Path(d)/'quote-only.json').read_text()),' '.join(str(a) for c in out.call_args_list for a in c.args)
+
+    def test_empty_quote_explains_itself_and_stays_free(self):
+        feed={'count':1,'nodes':[self.node|{'price_per_gpu_hour':.35}]}
+        receipt,log=self.quote(feed)
+        self.assertEqual(receipt['catalogue_summary']['only_blocker'],{'price':{'nodes':1,'cheapest_usd_per_hour':.35}})
+        self.assertIn('Catalogue summary:',log)
+        self.assertEqual((receipt['state'],receipt['paid_rental'],receipt['named_rent_requests']),('quote_failed_no_named_rent',False,0))
+        def broken(feed): raise ValueError('PRIVATE')
+        receipt,log=self.quote(feed,catalogue_summary=broken)
+        self.assertNotIn('catalogue_summary',receipt)
+        self.assertIn('Catalogue summary unavailable',log);self.assertNotIn('PRIVATE',log)
+        self.assertEqual((receipt['state'],receipt['paid_rental']),('quote_failed_no_named_rent',False))
+
     def test_context_isolated_and_wrong_name_guard(self):
         env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
         with patch.dict(os.environ,env,clear=True):self.assertEqual(job.checked_context()[0],'123')

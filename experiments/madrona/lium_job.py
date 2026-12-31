@@ -276,28 +276,84 @@ def candidate_offers(feed):
         if node_id in seen:
             raise RuntimeError("duplicate node identity in inventory")
         seen.add(node_id)
-        if not (n.get("gpu_model") == "RTX 4090" and n.get("gpu_memory_gb") == 24
-                and n.get("available_now") is True
-                and at_least(n.get("available_gpu_count"), 1)
-                and type(n.get("min_rentable_gpu_count")) is int
-                and n["min_rentable_gpu_count"] == 1
-                and at_least(n.get("disk_free_gb"), MIN_DISK)
-                and at_least(n.get("ram_gb"), MIN_RAM)
-                and cuda_supported(n.get("cuda_driver"))):
+        if next(rejections(n), None) is not None:
             continue
-        if any(finite_number(n.get(k)) and n[k] < 100
-               for k in ("network_upload_mbps", "network_download_mbps")):
-            continue
-        tier = n.get("tier")
-        if TARGET_TIER is not None and (tier != TARGET_TIER or not at_least(n.get("network_download_mbps"), MIN_DOWN)):
-            continue
-        listed = n.get("price_per_gpu_hour")
         # OpenAPI: actual Spot nodes rent at their listed rate regardless
         # of rent_as_spot. Defer the distinct Secure-as-Spot offer mode.
-        if tier in ("secure", "spot") and valid_price(listed):
-            candidates.append({**n, "id": node_id, "selected_price": listed,
-                               "rent_as_spot": False, "selected_tier": tier})
+        candidates.append({**n, "id": node_id, "selected_price": n["price_per_gpu_hour"],
+                           "rent_as_spot": False, "selected_tier": n["tier"]})
     return sorted(candidates, key=offer_order)
+
+
+def rejections(n):
+    """Yield every unmet rental condition; an eligible node yields nothing.
+
+    The only definition of eligibility: selection stops at the first reason,
+    the quote summary counts them all, so the two cannot disagree.
+    """
+    if n.get("gpu_model") != "RTX 4090":
+        yield "model"
+    if n.get("gpu_memory_gb") != 24:
+        yield "gpu_memory"
+    if n.get("available_now") is not True or not at_least(n.get("available_gpu_count"), 1):
+        yield "busy"
+    if type(n.get("min_rentable_gpu_count")) is not int or n["min_rentable_gpu_count"] != 1:
+        yield "no_single_gpu"
+    if not at_least(n.get("disk_free_gb"), MIN_DISK):
+        yield "disk"
+    if not at_least(n.get("ram_gb"), MIN_RAM):
+        yield "ram"
+    if not cuda_supported(n.get("cuda_driver")):
+        yield "cuda_driver"
+    if (any(finite_number(n.get(k)) and n[k] < 100 for k in ("network_upload_mbps", "network_download_mbps"))
+            or TARGET_TIER is not None and not at_least(n.get("network_download_mbps"), MIN_DOWN)):
+        yield "network"
+    if n.get("tier") not in ("secure", "spot") or TARGET_TIER not in (None, n["tier"]):
+        yield "tier"
+    if not valid_price(n.get("price_per_gpu_hour")):
+        yield "price"
+
+
+def catalogue_summary(feed):
+    """Why RTX 4090 nodes were rejected: fixed labels and numbers only.
+
+    A node counts under every reason it fails. `only_blocker` holds nodes that
+    fail exactly one, i.e. what relaxing that single condition would add.
+    """
+    rejected, blockers, total, qualifying = {}, {}, 0, 0
+    for n in feed["nodes"]:
+        if n.get("gpu_model") != "RTX 4090":
+            continue
+        total += 1
+        reasons = list(rejections(n))
+        try:
+            uuid.UUID(n["id"])
+        except (KeyError, ValueError, TypeError, AttributeError):
+            reasons.append("identity")
+        for reason in reasons:
+            rejected[reason] = rejected.get(reason, 0) + 1
+        qualifying += not reasons
+        if len(reasons) == 1:
+            row = blockers.setdefault(reasons[0], {"nodes": 0, "cheapest_usd_per_hour": None})
+            row["nodes"] += 1
+            price = n.get("price_per_gpu_hour")
+            if finite_number(price) and price > 0:
+                known = row["cheapest_usd_per_hour"]
+                row["cheapest_usd_per_hour"] = price if known is None else min(known, price)
+    return {"rtx4090_nodes": total, "qualifying": qualifying,
+            "limits": {"tier": TARGET_TIER or "any", "max_usd_per_hour": MAX_PRICE, "min_download_mbps": MIN_DOWN,
+                       "min_disk_gb": MIN_DISK, "min_ram_gb": MIN_RAM},
+            "rejected_by": dict(sorted(rejected.items())), "only_blocker": dict(sorted(blockers.items()))}
+
+
+def report_catalogue(feed, receipt):
+    """Diagnostic only: a summary failure must never change the quote."""
+    try:
+        summary = catalogue_summary(feed)
+        print("Catalogue summary:", json.dumps(summary, allow_nan=False), flush=True)
+        receipt["catalogue_summary"] = summary
+    except Exception:
+        print("Catalogue summary unavailable", flush=True)
 
 
 def offer_order(n):
@@ -388,10 +444,13 @@ def refuse_dry_run_pod(key, name, receipt=None, path=None):
         raise RuntimeError("dry run created a pod; do not rent")
 
 
-def select_live_offer(pubkey, run_id, attempt, excluded, key, receipt=None, receipt_path=None):
+def select_live_offer(pubkey, run_id, attempt, excluded, key, receipt=None, receipt_path=None, explain=False):
     # Native dry run confirms real pod-sized resources and server-side live
     # feasibility; cross-check exact model/24 GB/driver with public catalogue.
-    candidates = candidate_offers(api("/public/v1/nodes"))
+    feed = api("/public/v1/nodes")
+    candidates = candidate_offers(feed)
+    if explain:
+        report_catalogue(feed, receipt)
     if not candidates:
         raise RuntimeError("no qualifying catalogue offer; no rent")
     matching = [n for n in candidates if n["id"] not in excluded]
@@ -1051,7 +1110,7 @@ def quote_only():
             pubkey = priv.with_suffix(".pub").read_text().strip()
             receipt.update(state="dry_run_requested", cleanup="unknown_check_dashboard_do_not_retry")
             save_receipt(receipt, path)
-            offer = select_live_offer(pubkey, run_id, 1, set(), key, receipt, path)
+            offer = select_live_offer(pubkey, run_id, 1, set(), key, receipt, path, explain=True)
             record_offer(receipt, offer)
             receipt["quote_validated"] = True
             save_receipt(receipt, path)
