@@ -31,10 +31,12 @@ class QwenSelection(unittest.TestCase):
         self.assertFalse(job.valid_price(.301))
 
     def test_context_isolated_and_wrong_name_guard(self):
-        env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/lumine2-fnaf','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/lumine2-fnaf/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
+        env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
         with patch.dict(os.environ,env,clear=True):self.assertEqual(job.checked_context()[0],'123')
         with patch.object(job,'api') as api:
             with patch.dict(os.environ,env|{'GITHUB_WORKFLOW_REF':'wrong'},clear=True),self.assertRaises(SystemExit):job.main()
+            for wrong in ({'GITHUB_REPOSITORY':'ILayZ/lumine2-fnaf'}, {'GITHUB_WORKFLOW_REF':'ILayZ/lumine2-fnaf/.github/workflows/qwen4-gpu.yml@refs/heads/main'}):
+                with patch.dict(os.environ,env|wrong,clear=True),self.assertRaises(SystemExit):job.main()
             self.assertEqual(job.delete_and_verify('fake','123e4567-e89b-12d3-a456-426614174000','aloma-bench-123'),'identity_mismatch_check_dashboard')
             api.assert_not_called()
 
@@ -86,7 +88,7 @@ class QwenSelection(unittest.TestCase):
         quote=test_job.SafetyTests().quote();quote['price_per_hour']=.30
         pending=row|{"status":"PENDING","rental_tier":" ","price":None}
         replies=[[template],[],{"count":1,"nodes":[self.node]},quote,[],{"success":True,"pod_id":pod},pending,{},pending,row,{},[],{"pod_id":pod,"removed":True}]
-        env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/lumine2-fnaf','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/lumine2-fnaf/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
+        env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
         def fake_run(cmd,**kwargs):
             if cmd[0]=='ssh':
                 evidence=json.loads((Path(d)/'controller.json').read_text())['identity_check']
@@ -115,7 +117,7 @@ class QwenSelection(unittest.TestCase):
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
         quote=test_job.SafetyTests().quote();quote['price_per_hour']=.30
         replies=[[template],[],{"count":1,"nodes":[self.node]},quote,[],{"success":True,"pod_id":pod},row,{},row,{},[],{"pod_id":pod,"removed":True}]
-        env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/lumine2-fnaf','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/lumine2-fnaf/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
+        env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
         def keygen(cmd,**kwargs):
             self.assertEqual(cmd[0],'ssh-keygen');Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
         with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
@@ -132,7 +134,7 @@ class QwenSelection(unittest.TestCase):
         for state,value,price,error in [("PENDING"," ",.30,"boot failed or exceeded"),("RUNNING",None,.30,"rental_tier_mismatch"),("PENDING","unknown",.30,"rental_tier_mismatch"),("RUNNING","secure",None,"unexpected billed hourly rate")]:
             row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status=state,rental_tier=value,price=price,removal_scheduled_at=now.isoformat())
             replies=[[template],[],{"count":1,"nodes":[self.node]},quote,[],{"success":True,"pod_id":pod},row,{},row,{},[],{"pod_id":pod,"removed":True}]
-            env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/lumine2-fnaf','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/lumine2-fnaf/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
+            env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
             def keygen(cmd,**kwargs):
                 self.assertEqual(cmd[0],'ssh-keygen');Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
             with self.subTest(state=state,value=value),tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):

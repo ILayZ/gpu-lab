@@ -1,6 +1,6 @@
 FROM ghcr.io/astral-sh/uv:0.9.18 AS uv
 FROM nvidia/cuda:13.0.0-devel-ubuntu24.04
-LABEL org.opencontainers.image.source="https://github.com/ILayZ/lumine2-fnaf"
+LABEL org.opencontainers.image.source="https://github.com/ILayZ/gpu-lab"
 COPY --from=uv /uv /usr/local/bin/uv
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     git ca-certificates curl openssh-server build-essential tini libgomp1 && \

@@ -22,8 +22,8 @@ class Standalone(unittest.TestCase):
         restore=patch.multiple(job,**{n:getattr(job,n) for n in names})
         restore.start();self.addCleanup(restore.stop)
         job.configure_aloma()
-        self.env={"CONFIRM":job.CONFIRM,"GITHUB_REPOSITORY":"ILayZ/lumine2-fnaf","GITHUB_REF":"refs/heads/main",
-                  "GITHUB_WORKFLOW_REF":"ILayZ/lumine2-fnaf/.github/workflows/aloma-gpu.yml@refs/heads/main",
+        self.env={"CONFIRM":job.CONFIRM,"GITHUB_REPOSITORY":"ILayZ/gpu-lab","GITHUB_REF":"refs/heads/main",
+                  "GITHUB_WORKFLOW_REF":"ILayZ/gpu-lab/.github/workflows/aloma-gpu.yml@refs/heads/main",
                   "GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_ACTOR":"ILayZ","GITHUB_TRIGGERING_ACTOR":"ILayZ",
                   "GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","LIUM_API_KEY":"fake"}
         self.name="aloma-bench-123"

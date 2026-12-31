@@ -82,7 +82,7 @@ class Tests(unittest.TestCase):
         self.lookup.assert_not_called()
 
     def test_active_or_untrusted_run(self):
-        for changes in [{"status":"in_progress"},{"head_branch":"other"},{"path":"other.yml"},{"actor":{"login":"other"}},{"run_attempt":2},{"event":"pull_request"},{"head_repository":{"full_name":"other/repo"}}]:
+        for changes in [{"status":"in_progress"},{"head_branch":"other"},{"path":"other.yml"},{"actor":{"login":"other"}},{"run_attempt":2},{"event":"pull_request"},{"head_repository":{"full_name":"other/repo"}},{"repository":{"full_name":"ILayZ/lumine2-fnaf"}},{"head_repository":{"full_name":"ILayZ/lumine2-fnaf"}}]:
             self.p.list.side_effect = [[row()]]
             self.lookup.return_value = run(**changes)
             self.assertEqual(self.invoke(),[])

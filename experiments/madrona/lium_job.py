@@ -872,11 +872,11 @@ def save_receipt(receipt, path=None):
 def checked_context(expected_confirmation=None):
     if expected_confirmation is None:
         expected_confirmation = CONFIRM
-    if WORKLOAD in {"aloma", "qwen4"} and (os.getenv("GITHUB_WORKFLOW_REF") != f"ILayZ/lumine2-fnaf/.github/workflows/{'qwen4-gpu' if WORKLOAD == 'qwen4' else 'aloma-gpu'}.yml@refs/heads/main"
+    if WORKLOAD in {"aloma", "qwen4"} and (os.getenv("GITHUB_WORKFLOW_REF") != f"ILayZ/gpu-lab/.github/workflows/{'qwen4-gpu' if WORKLOAD == 'qwen4' else 'aloma-gpu'}.yml@refs/heads/main"
             or os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch"
             or os.getenv("GITHUB_ACTOR") != "ILayZ" or os.getenv("GITHUB_TRIGGERING_ACTOR") != "ILayZ"):
         raise SystemExit("explicit owner standalone workflow required")
-    if (os.getenv("CONFIRM") != expected_confirmation or os.getenv("GITHUB_REPOSITORY") != "ILayZ/lumine2-fnaf"
+    if (os.getenv("CONFIRM") != expected_confirmation or os.getenv("GITHUB_REPOSITORY") != "ILayZ/gpu-lab"
             or os.getenv("GITHUB_REF") != "refs/heads/main" or os.getenv("GITHUB_RUN_ATTEMPT") != "1"):
         raise SystemExit("explicit first-attempt main-only GPU dispatch required")
     run_id = os.environ.get("GITHUB_RUN_ID", "")
