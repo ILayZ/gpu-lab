@@ -5,10 +5,16 @@ on:
       - dot/gpulab29-compatibility
     paths:
       - 'experiments/compatibility/**'
+      - 'experiments/madrona/run.sh'
+      - 'experiments/madrona/nvrtc_probe.py'
+      - 'experiments/madrona/bench.py'
       - '.github/workflows/compatibility.yml'
   pull_request:
     paths:
       - 'experiments/compatibility/**'
+      - 'experiments/madrona/run.sh'
+      - 'experiments/madrona/nvrtc_probe.py'
+      - 'experiments/madrona/bench.py'
       - '.github/workflows/compatibility.yml'
 permissions:
   contents: read
