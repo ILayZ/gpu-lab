@@ -254,12 +254,16 @@ def wait_listed(read,rec,path,size):
             # own folder, so a folder here would mean a path we could overwrite.
             if not isinstance(d.get("folders"),list):raise UploadStopped("listing without a folder list, no weights uploaded")
             if d["folders"]:raise UploadStopped(f"{len(d['folders'])} folders in a new volume, no weights uploaded")
-            names=[o.get("name") if isinstance(o,dict) else None for o in d["files"]]
+            # Probe run 53123237118 got two entries for one upload. Only an empty
+            # entry for the folder itself is accepted, anything else is described.
+            rec["folder_entries"]=sum(cache.folder_entry(o,path) for o in d["files"])
+            files=[o for o in d["files"] if not cache.folder_entry(o,path)]
+            names=[o.get("name") if isinstance(o,dict) else None for o in files]
             if names==[path]:
-                if type(d["files"][0].get("size")) is not int or d["files"][0]["size"]!=size:raise UploadStopped("probe listed with another size, no weights uploaded")
+                if type(files[0].get("size")) is not int or files[0]["size"]!=size:raise UploadStopped("probe listed with another size, no weights uploaded")
                 return
             # The volume is new and only ours: any other file is not "not yet".
-            if names:raise UploadStopped(f"{len(names)} files listed instead of the probe, short name: {path.rsplit('/',1)[1] in names}, no weights uploaded")
+            if names:raise UploadStopped(f"{len(names)} files listed instead of the probe: {cache.describe_entries(files,path)}; no weights uploaded")
             if time.monotonic()+3>=until:raise UploadStopped("probe not listed in time, no weights uploaded")
         except HTTPFailure as e:
             if e.status!=404 or e.reason=="route_missing" or time.monotonic()+3>=until:raise

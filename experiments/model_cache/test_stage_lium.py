@@ -307,10 +307,18 @@ class StageTests(unittest.TestCase):
         late=lambda t,state:{"files":[{"name":n,"size":len(b)} for n,b in state["stored"].items()],"folders":[]} if t>=10 else {"files":[],"folders":[]} if t>=5 else (404,b'{"detail":"Volume not found"}')
         rec,calls,_=self.run_stage(late,error=(ValueError,s.HTTPFailure,AssertionError),fails=False)
         self.assertEqual((rec["ready_polls"],rec["ready_wait_s"],rec["state"]),(5,12.0,"ready"));self.assertEqual(calls.count(("POST","/volumes")),1)
+    def test_empty_folder_entry_is_not_a_file(self):
+        def files(t,state):
+            n=[*state["stored"]];folder=n[0].rsplit("/",1)[0]+"/"
+            return {"files":[{"name":folder,"size":0}]+[{"name":x,"size":len(b)} for x,b in state["stored"].items()],"folders":[]}
+        rec,calls,_=self.run_stage(files,weights=False);self.assertEqual((rec["state"],rec["folder_entries"]),("probed",1))
+        # The folder alone is "not yet", never a success.
+        rec,calls,_=self.run_stage(lambda t,state:{"files":files(t,state)["files"][:1],"folders":[]},error=s.UploadStopped);self.assertIn("probe not listed in time",rec["error"]);self.probe_only(calls)
     def test_probe_not_listed_means_no_weights(self):
         root=f"models/{s.MODEL}/{s.REV}/upload-probe.txt";size=len(s.PROBE);ok={"files":[{"name":root,"size":size}],"folders":[]}
         for reply,polls,error in [((404,b'{"detail":"Volume not found"}'),20,"404 (volume_not_found)"),((404,b"<html>SECRET</html>"),20,"404 (unclassified, not JSON)"),((404,b'{"detail":"Not Found"}'),1,"404 (route_missing)"),((403,b'{"detail":"SECRET key name"}'),1,"403 (unclassified, fields: detail, words: key)"),
-                                  ({"files":[],"folders":[]},20,"probe not listed in time"),({"files":[{"name":root,"size":size+1}],"folders":[]},1,"another size"),({"files":[{"name":root,"size":size},{"name":"SECRET","size":1}],"folders":[]},1,"2 files listed"),({"files":[{"name":"upload-probe.txt","size":size}],"folders":[]},1,"short name: True"),
+                                  ({"files":[],"folders":[]},20,"probe not listed in time"),({"files":[{"name":root,"size":size+1}],"folders":[]},1,"another size"),({"files":[{"name":root,"size":size},{"name":"SECRET","size":1}],"folders":[]},1,"2 files listed instead of the probe: the file (60 bytes), something else (1 bytes)"),({"files":[{"name":root,"size":size},{"name":root.rsplit("/",1)[0]+"/","size":1}],"folders":[]},1,"its folder (1 bytes)"),({"files":[{"name":root,"size":size}]*2,"folders":[]},1,"the file (60 bytes), the file (60 bytes)"),
+                                  ({"files":[{"name":root,"size":size},{"name":root.rsplit("/",1)[0]+"/SECRET/","size":0}],"folders":[]},1,"another file in its folder (0 bytes)"),({"files":[{"name":root,"size":size},{"name":"SECRET/","size":0}],"folders":[]},1,"something else (0 bytes)"),({"files":[{"name":"upload-probe.txt","size":size}],"folders":[]},1,"1 files listed instead of the probe: its short name (60 bytes)"),
                                   ({"files":[{"name":root,"size":size}],"next_cursor":"more"},1,"ValueError"),({"items":[]},1,"ValueError"),
                                   (ok|{"folders":["SECRET/"]},1,"1 folders in a new volume"),(ok|{"folders":None},1,"without a folder list"),(ok|{"folders":{}},1,"without a folder list"),({"files":ok["files"]},1,"without a folder list"),
                                   (ok|{"files":[{"name":root,"size":str(size)}]},1,"another size"),(ok|{"files":[{"name":root,"size":float(size)}]},1,"another size"),(ok|{"files":[{"name":root}]},1,"another size")]:
