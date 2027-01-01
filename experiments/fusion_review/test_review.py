@@ -170,13 +170,37 @@ class GuardTests(unittest.TestCase):
         self.assertNotIn("PRIVATE",json.dumps(p))
         self.assertNotIn("tools",p)
     def test_key_guard(self):
-        i={"limit":.49,"limit_remaining":.06,"limit_reset":None,"include_byok_in_limit":True}
+        i={"limit":.05,"limit_remaining":.046085,"limit_reset":None,"include_byok_in_limit":True}
+        self.assertLess(validate_key(i,"x"*7509)["reserved_estimate_usd"],.046085)
         validate_key(i)
-        for field,value in (("limit",1),("limit_remaining",.04),("limit_reset","daily"),
+        for field,value in (("limit",1),("limit_remaining",.001),("limit_reset","daily"),
                             ("limit_remaining",float("nan")),("include_byok_in_limit",False)):
             b=dict(i);b[field]=value
             with self.subTest(field=field),self.assertRaises(ValueError):
                 validate_key(b)
+    def test_reasoning_only_and_timeout_diagnostics(self):
+        for fixture,code in (("reasoning","reasoning_only_length"),("timeout","timeout")):
+            guard=Guard(MODEL,PROMPT,MockUpstream(fixture=fixture))
+            server=http.server.ThreadingHTTPServer(("127.0.0.1",0),guard.handler())
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            req=urllib.request.Request(f"http://127.0.0.1:{server.server_port}/api/v1/chat/completions",
+                data=json.dumps(request_body()).encode(),headers={"Content-Type":"application/json","Authorization":"Bearer "+guard.placeholder})
+            try:
+                with urllib.request.urlopen(req,timeout=3) as response:response.read()
+                self.assertTrue(guard.finished.wait(1))
+                self.assertFalse(complete(guard.stats))
+                self.assertEqual(guard.stats["failure_code"],code)
+                self.assertEqual(guard.stats["request_count"],1)
+                self.assertNotIn("MOCK_PRIVATE_REASONING","".join(guard.text_parts))
+                if fixture=="reasoning":
+                    self.assertEqual(guard.stats["reasoning_tokens"],MAX_OUTPUT)
+                    self.assertEqual(guard.stats["cost_usd"],.001)
+                    self.assertEqual(guard.text_parts,[])
+                else:self.assertEqual(guard.text_parts,["MOCK_REVIEW_OK"])
+                with self.assertRaises(urllib.error.HTTPError) as err:urllib.request.urlopen(req,timeout=3)
+                self.assertEqual(err.exception.code,403)
+                self.assertEqual(guard.stats["request_count"],1)
+            finally:server.shutdown();server.server_close()
     def test_usage_must_be_present_with_stop(self):
         s={}
         for line in MockUpstream().lines(request_body()):
@@ -249,9 +273,10 @@ class GuardTests(unittest.TestCase):
             finally:
                 server.shutdown();server.server_close()
     def test_reasoning_only_documented_models(self):
-        self.assertEqual(payload_for(MODELS["deepseek"],PROMPT)["reasoning"],{"effort":"medium"})
-        self.assertEqual(payload_for(MODELS["qwen"],PROMPT)["reasoning"],{"effort":"low"})
-        self.assertNotIn("reasoning",payload_for(MODELS["glm"],PROMPT))
+        self.assertEqual(payload_for(MODELS["deepseek"],PROMPT)["reasoning"],{"effort":"none"})
+        self.assertEqual(payload_for(MODELS["qwen"],PROMPT)["reasoning"],{"effort":"none"})
+        self.assertEqual(payload_for(MODELS["glm"],PROMPT)["reasoning"],{"effort":"low"})
+        self.assertEqual(DEADLINES[MODELS["glm"]],360)
     def test_cli_tool_or_partial_output_refused(self):
         valid=[{"type":"text","part":{"text":"MOCK_REVIEW_OK"}},{"type":"step_finish","part":{"reason":"stop"}}]
         self.assertEqual(extract(valid,True),"MOCK_REVIEW_OK")
