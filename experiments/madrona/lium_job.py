@@ -60,6 +60,9 @@ PACKAGE_FILES = ("run.sh", "bench.py", "nvrtc_probe.py")
 RUN_MODE = "gpu"
 FILL_RESULTS = {"fill-report.json", "events.jsonl"}
 QWEN_BOOT_MINUTES = 8  # the image is already on the node
+QWEN_NODES = 10  # free questions, three requests each
+SEARCH_S = 90  # all questions together: shorter than IMAGE_EVIDENCE_S and the quote step
+CALL_S = 10
 IMAGE_EVIDENCE_S = 180  # from the provider's answer to the rent request
 QWEN_RESULTS = {"install.log", "versions.txt", "gpu.csv", "events.jsonl", "resources.json", "transfer.json", "qwen-report.json", "server.log"}
 ALOMA_RESULTS = {"install.log", "versions.txt", "gpu.csv", "aloma-report.json", "aloma-report.log"}
@@ -225,7 +228,7 @@ def response_pod_identity(raw):
     return bool(values), sorted(ids)
 
 
-def api(path, method="GET", body=None, key=None, idem=None):
+def api(path, method="GET", body=None, key=None, idem=None, timeout=30):
     if not path.startswith("/") or path.startswith("//"):
         raise ValueError("relative API path required")
     headers = {"Accept": "application/json", "Content-Type": "application/json"}
@@ -236,7 +239,7 @@ def api(path, method="GET", body=None, key=None, idem=None):
     req = urllib.request.Request(API + path, method=method, headers=headers,
                                  data=json.dumps(body).encode() if body is not None else None)
     try:
-        with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as resp:
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout) as resp:
             raw = resp.read(8 * 1024 * 1024 + 1)
             if len(raw) > 8 * 1024 * 1024:
                 raise RuntimeError("API response too large")
@@ -649,7 +652,22 @@ def refuse_dry_run_pod(key, name, receipt=None, path=None):
         raise RuntimeError("dry run created a pod; do not rent")
 
 
-def verify_cached_image(offer, key, receipt):
+def call_time(end):
+    """Time limit of one request in a search that stops at `end`, if there is one."""
+    if end is None:return {}
+    left=min(CALL_S,end-time.monotonic())
+    if left<=0:raise RuntimeError("search time spent; no rent")
+    return {"timeout":left}
+
+def image_answer(estimate):
+    """Why an image was refused: only known fields, flags and numbers."""
+    estimate=estimate if isinstance(estimate,dict) else {}
+    flag=lambda k:estimate[k] if type(estimate.get(k)) is bool else None
+    seconds=estimate.get("estimated_seconds")
+    return {"cached":flag("is_cached_template"),"estimated_s":seconds if finite_number(seconds) else None,
+            "slow_node":flag("is_slow_machine"),"expected_size":estimate.get("docker_image_size")==6491891139}
+
+def verify_cached_image(offer, key, receipt, end=None):
     """The tested CUDA12.8 image is >2GB: reject an unknown billable cold pull.
     Default-image API is keyed by exact full GPU name and driver; every
     image must have provider-reported cached template. That is an estimate,
@@ -661,50 +679,61 @@ def verify_cached_image(offer, key, receipt):
     if not isinstance(driver,str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.?[0-9]*",driver):
         raise RuntimeError("unknown driver for default image check")
     q=urllib.parse.urlencode({"gpu_model":full,"driver_version":driver})
-    defaults=api("/executors/default-docker-image?"+q,key=key)
+    defaults=api("/executors/default-docker-image?"+q,key=key,**call_time(end))
     if not isinstance(defaults,list) or not defaults or not all(isinstance(x,dict) for x in defaults):
         raise RuntimeError("default image unverified; no rent")
     # Default-image metadata (including pre_pull=False) does not prove a
     # cached image or free pull. Require the exact provider estimate always.
     default=any(x.get("docker_image")=="daturaai/pytorch" and x.get("docker_image_tag")==TAG for x in defaults)
     q=urllib.parse.urlencode({"template_id":TEMPLATE,"executor_id":offer["id"]})
-    estimate=api("/executors/deployment-estimate?"+q,key=key)
+    estimate=api("/executors/deployment-estimate?"+q,key=key,**call_time(end))
     if not isinstance(estimate,dict) or estimate.get("is_cached_template") is not True or estimate.get("docker_image_size")!=6491891139 or not finite_number(estimate.get("estimated_seconds")) or not 0<=estimate["estimated_seconds"]<=120 or estimate.get("is_slow_machine") is not False:
-        if receipt is not None:receipt["image_preflight"]={"mode":"cache_not_verified","image_bytes":6491891139,"matches_default":default}
+        if receipt is not None:receipt["image_preflight"]={"mode":"cache_not_verified","image_bytes":6491891139,"matches_default":default,"provider_answer":image_answer(estimate)}
         raise RuntimeError("6.49GB template not verified cached; no rent")
     info={"mode":"provider_reports_cached_template","image_bytes":6491891139,"deployment_estimated_s":estimate["estimated_seconds"],"matches_default":default,"cache_guarantee":False}
-    if receipt is not None:receipt["image_preflight"]=info
+    if receipt is not None:
+        receipt["image_preflight"]=info|{"node":offer["id"],"template":TEMPLATE,"tag":TAG,"checked_utc":dt.datetime.now(dt.timezone.utc).isoformat()}
     print("Image preflight:",json.dumps(info,allow_nan=False),flush=True)
 
-def secure_birefnet_node_quote(matching,key,receipt):
+def secure_node_quotes(matching,key,receipt,receipt_path=None):
     """Exact-node pricing GET, not a rent-by-spec alternative selection.
 
     Official GET /executors/{id}/quote returns the actual per-pod allocation
     and one-hour line items; it does NOT reserve capacity. Fresh catalogue
     eligibility, authenticated cache estimate and named rent's own checks all
-    still apply. Limit three free candidates to keep controller time bounded.
+    still apply. The number of free candidates and SEARCH_S bound the time;
+    when it is spent, nodes found so far are used and the rest are not asked.
+    Returns every usable (offer, image proof, quote).
     """
-    if WORKLOAD!="birefnet" or TARGET_TIER!="secure":
-        raise RuntimeError("secure BiRefNet only")
+    if not exact_quotes():
+        raise RuntimeError("secure BiRefNet or Qwen4 only")
+    limit=QWEN_NODES if WORKLOAD=="qwen4" else 3
+    end=time.monotonic()+SEARCH_S
     confirmed=[]
     diagnostics=[]
+    if receipt is not None:receipt["exact_node_quote_candidates"]=diagnostics
     fixed_reasons={
         "exact quote identity unverified","exact quote cost unverified","quote lines missing",
         "compute line unverified","unexpected additional charges","exact quote resources unverified",
         "unknown driver for default image check","default image unverified; no rent",
-        "6.49GB template not verified cached; no rent",
+        "6.49GB template not verified cached; no rent","search time spent; no rent",
     }
     def record_diagnostics():
-        if receipt is not None:receipt["exact_node_quote_candidates"]=diagnostics
         print("Exact read-only node quote candidates:",json.dumps(diagnostics,allow_nan=False),flush=True)
-    for n in matching[:3]:
+    for number,n in enumerate(sorted(matching,key=offer_order)[:limit],1):
         node=canonical_uuid(n.get("id"))
+        # The Qwen4 log is public and needs no node identity.
+        name={"candidate":number} if WORKLOAD=="qwen4" else {"node":node}
+        temp={}
         if node is None or n.get("tier")!="secure" or list(rejections(n)):
             raise RuntimeError("invalid secure catalogue node")
+        if time.monotonic()>=end:
+            diagnostics.append({**name,"status":"not_asked","reason":"search time spent; no rent"})
+            continue
         phase="quote_api"
         try:
             q=urllib.parse.urlencode({"hours":1,"gpu_count":1,"template_id":TEMPLATE})
-            quote=api(f"/executors/{node}/quote?"+q,key=key)
+            quote=api(f"/executors/{node}/quote?"+q,key=key,**call_time(end))
             phase="quote_identity"
             if not isinstance(quote,dict) or canonical_uuid(quote.get("executor_id"))!=node or type(quote.get("gpu_count")) is not int or quote["gpu_count"]!=1 or not finite_number(quote.get("hours")) or quote["hours"]!=1:
                 raise RuntimeError("exact quote identity unverified")
@@ -726,23 +755,32 @@ def secure_birefnet_node_quote(matching,key,receipt):
                 raise RuntimeError("exact quote resources unverified")
             phase="image_cache"
             candidate={**n,"catalogue_price":n["selected_price"],"selected_price":rate}
-            temp={}
-            verify_cached_image(candidate,key,temp)
-            confirmed.append((candidate,temp["image_preflight"],{"mode":"exact_node_get","hours":1,"gpu_count":1,"total_usd":total,"allocated_ram_gb":allocation["ram_gb"],"allocated_local_volume_gb":allocation["local_volume_gb"],"allocated_storage_gb":allocation["storage_gb"],"reservation":False}))
-            diagnostics.append({"node":node,"status":"usable","rate":rate})
+            verify_cached_image(candidate,key,temp,end)
+            confirmed.append((candidate,temp["image_preflight"],{"mode":"exact_node_get","hours":1,"gpu_count":1,"total_usd":total,"allocated_ram_gb":allocation["ram_gb"],"allocated_local_volume_gb":allocation["local_volume_gb"],"allocated_storage_gb":allocation["storage_gb"],"reservation":False}|({"volume_checked":False} if WORKLOAD=="qwen4" else {})))
+            diagnostics.append({**name,"status":"usable","rate":rate})
         except LiumAPIError as err:
             # diagnostic() retains only the sanitized provider status/code/ID.
-            diagnostics.append({"node":node,"status":"rejected","phase":phase,"reason":"provider HTTP refusal",**err.diagnostic()})
+            diagnostics.append({**name,"status":"rejected","phase":phase,"reason":"provider HTTP refusal",**err.diagnostic()})
             if err.status in (401,403):
                 record_diagnostics()
                 raise
         except (RuntimeError,ValueError,TypeError,KeyError,urllib.error.URLError,TimeoutError) as err:
             # Only known local constant messages; never remote response text.
             reason=str(err) if type(err) is RuntimeError and str(err) in fixed_reasons else type(err).__name__
-            diagnostics.append({"node":node,"status":"rejected","phase":phase,"reason":reason})
+            answer=temp.get("image_preflight",{}).get("provider_answer")
+            diagnostics.append({**name,"status":"rejected","phase":phase,"reason":reason}|({"image":answer} if answer else {}))
+        # Kept even if the step is stopped from outside.
+        if receipt is not None and receipt_path is not None:save_receipt(receipt,receipt_path)
     record_diagnostics()
     if not confirmed:raise RuntimeError("no exact secure GPU quote with verified allocation and cached image; no rent")
-    chosen,cache,info=min(confirmed,key=lambda x:offer_order(x[0]))
+    return sorted(confirmed,key=lambda x:offer_order(x[0]))
+
+def exact_quotes():
+    """Secure nodes that are asked one by one instead of through a dry run."""
+    return WORKLOAD in ("birefnet","qwen4") and TARGET_TIER=="secure"
+
+def secure_birefnet_node_quote(matching,key,receipt,receipt_path=None):
+    chosen,cache,info=secure_node_quotes(matching,key,receipt,receipt_path)[0]
     if receipt is not None:receipt.update(image_preflight=cache,exact_node_quote=info)
     print("Exact read-only node quote:",json.dumps(info,allow_nan=False),flush=True)
     return chosen
@@ -759,8 +797,8 @@ def select_live_offer(pubkey, run_id, attempt, excluded, key, receipt=None, rece
     matching = [n for n in candidates if n["id"] not in excluded]
     if not matching:
         raise RuntimeError("no fresh eligible catalogue offer; no rent")
-    if WORKLOAD=="birefnet" and TARGET_TIER=="secure":
-        chosen=secure_birefnet_node_quote(matching,key,receipt)
+    if exact_quotes():
+        chosen=(secure_qwen_node_quote if WORKLOAD=="qwen4" else secure_birefnet_node_quote)(matching,key,receipt,receipt_path)
         refuse_dry_run_pod(key,pod_name(run_id),receipt,receipt_path)
         return chosen
     try:
@@ -810,8 +848,31 @@ def qwen_ready_offer(confirmed, key, receipt):
         receipt.pop("image_preflight", None)  # never the answer for another node
         try:
             verify_cached_image(offer, key, receipt)
-            receipt["image_preflight"].update(node=offer["id"], template=TEMPLATE, tag=TAG,
-                                              checked_utc=dt.datetime.now(dt.timezone.utc).isoformat())
+            cold_gate(offer, receipt)
+            return offer
+        except LiumAPIError:
+            raise
+        except RuntimeError as err:  # our own fixed texts
+            refusal = err
+    raise refusal
+
+
+def refresh_image(offer, key, receipt):
+    """Ask again when the proof for this node is missing or too old; no answer, no rent."""
+    if image_evidence(offer, receipt) is None:
+        receipt.pop("image_preflight", None)
+        verify_cached_image(offer, key, receipt)
+
+
+def secure_qwen_node_quote(matching, key, receipt, receipt_path=None):
+    """Cheapest usable node, of all that were asked, that also passes the gate."""
+    receipt = {} if receipt is None else receipt
+    refusal = None
+    for offer, image, info in secure_node_quotes(matching, key, receipt, receipt_path):
+        receipt.update(image_preflight=image, exact_node_quote=info)
+        print("Exact read-only node quote:", json.dumps(info, allow_nan=False), flush=True)
+        try:
+            refresh_image(offer, key, receipt)
             cold_gate(offer, receipt)
             return offer
         except LiumAPIError:
@@ -1676,6 +1737,7 @@ def main():
                      disk_share_gb=pod_share(offer, "disk_free_gb"))
                 verify_cache(key, receipt)  # still there and still unattached
                 if WORKLOAD == "qwen4":
+                    refresh_image(offer, key, receipt)
                     cold_gate(offer, receipt)  # on the evidence as it is now
                 started = dt.datetime.now(dt.timezone.utc)
                 deadline = time.monotonic() + (TARGET_MINUTES-(3 if WORKLOAD == "birefnet" else 10)) * 60
