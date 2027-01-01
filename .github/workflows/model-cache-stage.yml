@@ -7,12 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: Stage approved cache or delete expired exact volume
+        description: Test the upload with 60 bytes, stage the approved cache, or delete the expired volume
         type: choice
-        options: [stage, purge]
+        options: [probe, stage, purge]
         required: true
       confirmation:
-        description: 'stage Qwen4 cache 7d max $0.08 no GPU OR delete Qwen4 cache VOLUME_UUID source run RUN_ID'
+        description: 'probe Lium volume upload 60 bytes max $0.01 then delete OR stage Qwen4 cache 7d max $0.08 no GPU OR delete Qwen4 cache VOLUME_UUID source run RUN_ID'
         type: string
         required: true
       volume_id:
@@ -43,8 +43,8 @@ jobs:
           python3 -m unittest -v test_cache test_stage_lium
           python3 cache.py --pins ../qwen4/pins.json
   stage:
-    if: github.event_name == 'workflow_dispatch' && inputs.action == 'stage' && inputs.confirmation == 'stage Qwen4 cache 7d max $0.08 no GPU' && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
-    environment: lium-lumine2
+    if: github.event_name == 'workflow_dispatch' && (inputs.action == 'stage' && inputs.confirmation == 'stage Qwen4 cache 7d max $0.08 no GPU' || inputs.action == 'probe' && inputs.confirmation == 'probe Lium volume upload 60 bytes max $0.01 then delete') && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    environment: lium-cache-management
     outputs:
       receipt: ${{ steps.receipt.outputs.receipt }}
     runs-on: ubuntu-24.04
@@ -57,11 +57,12 @@ jobs:
           persist-credentials: false
       - name: Validate before obtaining the key
         run: cd experiments/model_cache && python3 -m unittest -v test_cache test_stage_lium && python3 cache.py --pins ../qwen4/pins.json
-      - name: Create one volume and stream verified public weights (CPU only)
+      - name: Create one volume, upload the probe and for stage the verified public weights (CPU only)
         env:
-          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+          ACTION: ${{ inputs.action }}
+          LIUM_CACHE_MANAGE_KEY: ${{ secrets.LIUM_CACHE_MANAGE_KEY }}
           LIUM_CACHE_ACCOUNT_READ_KEY: ${{ secrets.LIUM_CACHE_ACCOUNT_READ_KEY }}
-        run: python3 experiments/model_cache/stage_lium.py stage
+        run: python3 experiments/model_cache/stage_lium.py "$ACTION"
         timeout-minutes: 48
       - name: Hand the receipt to the cleanup job, no keys
         id: receipt
@@ -77,9 +78,9 @@ jobs:
           if-no-files-found: ignore
           retention-days: 10
   cleanup:
-    name: Remove the incomplete volume of a failed staging run
+    name: Remove the volume of a probe or of a failed staging run
     needs: stage
-    if: always() && needs.stage.result != 'success' && needs.stage.result != 'skipped' && github.event_name == 'workflow_dispatch' && inputs.action == 'stage' && inputs.confirmation == 'stage Qwen4 cache 7d max $0.08 no GPU' && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    if: always() && needs.stage.result != 'skipped' && (needs.stage.result != 'success' || inputs.action == 'probe') && github.event_name == 'workflow_dispatch' && (inputs.action == 'stage' && inputs.confirmation == 'stage Qwen4 cache 7d max $0.08 no GPU' || inputs.action == 'probe' && inputs.confirmation == 'probe Lium volume upload 60 bytes max $0.01 then delete') && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
     environment: lium-cache-management
     runs-on: ubuntu-24.04
     timeout-minutes: 5
