@@ -143,7 +143,10 @@ def parse_sse(line, stats, text_parts=None):
         require(stats["prompt_tokens"] <= stats.get("max_prompt_tokens",MAX_PROMPT+1024) and stats["completion_tokens"] <= MAX_OUTPUT,
                 "token bound exceeded")
         cost = usage.get("cost")
-        if not (type(cost) in (int,float) and math.isfinite(cost) and 0<=cost<=stats.get("budget_estimate_usd",BUDGET)):raise ReviewFailure("invalid_usage_cost")
+        if not (type(cost) in (int,float) and math.isfinite(cost) and 0<=cost<=stats.get("budget_estimate_usd",BUDGET)):
+            if type(cost) in (int,float) and math.isfinite(cost) and cost>=0:
+                stats["reported_invalid_cost_usd"]=cost # evidence only; never qualifies as valid usage
+            raise ReviewFailure("invalid_usage_cost")
         stats["cost_usd"] = cost
         details = usage.get("completion_tokens_details")
         if isinstance(details, dict) and type(details.get("reasoning_tokens")) is int:
@@ -180,7 +183,9 @@ class Upstream:
             # Closing the underlying socket at an absolute deadline interrupts
             # even a slow-trickle read that never hits urllib's inactivity timeout.
             sock=response.fp.raw._sock
+            deadline_fired=threading.Event()
             def stop_socket():
+                deadline_fired.set()
                 try:sock.shutdown(socket.SHUT_RDWR)
                 except OSError:pass
             timer=threading.Timer(max(0,deadline-time.monotonic()),stop_socket)
@@ -189,8 +194,16 @@ class Upstream:
                 while True:
                     remaining=deadline-time.monotonic()
                     if remaining<=0:raise ReviewFailure("timeout")
-                    sock.settimeout(remaining)
-                    line=response.readline(MAX_LINE + 1)
+                    try:
+                        sock.settimeout(remaining)
+                        line=response.readline(MAX_LINE + 1)
+                    except OSError:
+                        # TLS shutdown can surface as BrokenPipeError or another
+                        # OSError instead of socket.timeout. Preserve real earlier
+                        # transport failures, but identify our deadline closure.
+                        if deadline_fired.is_set() or time.monotonic()>=deadline:
+                            raise ReviewFailure("timeout") from None
+                        raise
                     if time.monotonic()>=deadline:raise ReviewFailure("timeout")
                     if not line:return
                     if len(line)>MAX_LINE:raise ReviewFailure("oversize_sse_line")
