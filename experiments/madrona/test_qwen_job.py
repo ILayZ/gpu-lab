@@ -276,6 +276,50 @@ class QwenSelection(unittest.TestCase):
         for change in ({'allocation':{'share':1.0,'ram_gb':53,'local_volume_gb':100,'storage_gb':100}},{'total_usd':.36},{'executor_id':VOLUME},{'lines':[]}):
             with self.subTest(change=change): self.assertIn('no exact secure GPU quote',select(quotes=node_quote(**change))[0])
 
+    def test_slow_answers_stop_the_search_not_the_job(self):
+        ids=[f'00000000-0000-4000-8000-{i:012d}' for i in range(8)]
+        feed={'count':8,'nodes':[self.node|{'id':x,'price_per_gpu_hour':.2+i/100} for i,x in enumerate(ids)]}
+        def select(seconds,images=image(),hang=None):
+            clock=[1000.]; limits=[]
+            def api(path,*args,**kwargs):
+                self.assertFalse(args,'only free GET requests')
+                if path=='/public/v1/nodes': return feed
+                if path=='/pods': return []
+                limits.append(kwargs['timeout']); clock[0]+=min(seconds,kwargs['timeout'])
+                if seconds>kwargs['timeout'] or hang and hang in path: raise TimeoutError('PRIVATE')
+                return node_quote(.2+ids.index(path.split('/')[2])/100)(path) if '/quote?' in path else images(path)
+            with tempfile.TemporaryDirectory() as d,patch.object(job,'api',side_effect=api),patch.object(job.time,'monotonic',side_effect=lambda:clock[0]),patch('builtins.print') as out:
+                receipt=dict(READY); path=Path(d)/'quote-only.json'
+                try: chosen=job.select_live_offer('pub','123',1,set(),'key',receipt,path)['id']
+                except RuntimeError as err: chosen=str(err)
+                saved=json.loads(path.read_text())['exact_node_quote_candidates']
+            self.assertLessEqual(clock[0]-1000,job.SEARCH_S); self.assertLessEqual(max(limits),job.CALL_S); self.assertGreater(min(limits),0)
+            self.assertNotIn('PRIVATE',str(out.call_args_list)+str(receipt))
+            return chosen,receipt,saved
+        # Ten seconds each: three nodes fit, the cheapest wins, five were not asked.
+        chosen,receipt,saved=select(10); self.assertEqual(chosen,ids[0])
+        self.assertEqual([x['status'] for x in receipt['exact_node_quote_candidates']],['usable']*3+['not_asked']*5)
+        self.assertEqual(saved,receipt['exact_node_quote_candidates'][:3])
+        self.assertIs(receipt['exact_node_quote']['volume_checked'],False); self.assertTrue(receipt['cold_gate']['allow_paid_pod'])
+        # The time ends in the middle of a node: that node is refused, not guessed.
+        _,receipt,_=select(8); self.assertEqual([x['status'] for x in receipt['exact_node_quote_candidates']],['usable']*3+['rejected']+['not_asked']*4)
+        # Every answer hangs, or no node holds the image: no offer and no gate.
+        for kw in ({'hang':'/quote?'},{'hang':'deployment-estimate'},{'images':image(*ids)}):
+            with self.subTest(kw=list(kw)): chosen,receipt,_=select(10,**kw); self.assertIn('no exact secure GPU quote',chosen); self.assertNotIn('cold_gate',receipt)
+
+    def test_old_image_proof_is_asked_again_before_the_gate(self):
+        offer=self.node|{'selected_price':.3}
+        def stamp(age): return NODE_IMAGE|{'node':offer['id'],'template':job.TEMPLATE,'tag':job.TAG,'checked_utc':(job.dt.datetime.now(job.dt.timezone.utc)-job.dt.timedelta(seconds=age)).isoformat()}
+        for age,calls in ((10,0),(job.IMAGE_EVIDENCE_S+5,2)):
+            receipt=dict(READY,image_preflight=stamp(age))
+            with patch.object(job,'api',side_effect=image()) as api,patch('builtins.print'): job.refresh_image(offer,'key',receipt)
+            self.assertEqual(api.call_count,calls); self.assertIsNotNone(job.image_evidence(offer,receipt))
+        # The image has gone meanwhile: the old proof is not kept.
+        receipt=dict(READY,image_preflight=stamp(job.IMAGE_EVIDENCE_S+5))
+        with patch.object(job,'api',side_effect=image(offer['id'])),patch('builtins.print'),self.assertRaisesRegex(RuntimeError,'not verified cached; no rent'): job.refresh_image(offer,'key',receipt)
+        self.assertIsNone(job.image_evidence(offer,receipt))
+        self.assertLess(job.SEARCH_S,job.IMAGE_EVIDENCE_S)
+
     def test_provider_answer_about_the_image_is_recorded_as_known_fields_only(self):
         self.assertEqual(job.image_answer({'is_cached_template':'PRIVATE','estimated_seconds':'PRIVATE','is_slow_machine':None,'docker_image_size':1,'note':'PRIVATE'}),{'cached':None,'estimated_s':None,'slow_node':None,'expected_size':False})
         for bad in (None,[],'PRIVATE',{'estimated_seconds':float('nan')}): self.assertEqual(set(job.image_answer(bad).values()),{None,False})
@@ -496,8 +540,8 @@ class QwenSelection(unittest.TestCase):
             def keygen(cmd,**kwargs):
                 self.assertEqual(cmd[0],'ssh-keygen');Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
             with self.subTest(state=state,value=value),tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
-                # Import of bench.py for both gates, the rent request, then just past the 8 minute boot limit.
-                with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=with_cache(replies)) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.subprocess,'Popen') as popen,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch.object(job.time,'monotonic',side_effect=[0,0,0,481]):
+                # The clock stands still until the rent request, then it is just past the 8 minute boot limit.
+                with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=with_cache(replies)) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.subprocess,'Popen') as popen,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch.object(job.time,'monotonic',side_effect=lambda:481 if any(c.args[0].endswith('/rent') for c in api.call_args_list) else 0):
                     with self.assertRaisesRegex(RuntimeError,error):job.main()
                     popen.assert_not_called();receipt=json.loads((Path(d)/'controller.json').read_text());self.assertEqual(receipt['cleanup'],'verified_absent')
                     self.assertEqual(len([c for c in api.call_args_list if c.args[0].endswith('/rent')]),1)

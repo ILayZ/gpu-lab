@@ -108,6 +108,7 @@ jobs:
       - name: Validate before obtaining key
         run: cd experiments/madrona && python3 -m unittest -v test_job test_aloma_job test_qwen_job
       - name: Free native quote only
+        timeout-minutes: 3  # leaves time to verify absence and upload the receipt
         env:
           LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
           LIUM_CACHE_ACCOUNT_READ_KEY: ${{ secrets.LIUM_CACHE_ACCOUNT_READ_KEY }}
