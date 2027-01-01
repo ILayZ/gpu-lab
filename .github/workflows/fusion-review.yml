@@ -33,7 +33,7 @@ permissions: {}
 jobs:
   free:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     permissions:
       contents: read
     steps:
@@ -87,6 +87,35 @@ jobs:
               assert not (root/name/"review.txt").exists()
           print("3/3 length-limited CLI reviews preserved as partial")
           PY
+          for fixture in reasoning timeout insufficient; do
+            if python experiments/fusion_review/review.py --mock --mock-fixture "$fixture" --binary "$RUNNER_TEMP/fusion-cli/bin/opencode" --prompt "$RUNNER_TEMP/fusion-prompt.txt" --out "$RUNNER_TEMP/fusion-$fixture"; then
+              echo "Incomplete fixture unexpectedly succeeded"; exit 1
+            fi
+          done
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          for fixture,code in (("reasoning","reasoning_only_length"),("timeout","timeout")):
+              for name in ("deepseek","qwen","glm"):
+                  folder=root/("fusion-"+fixture)/name
+                  receipt=json.loads((folder/"receipt.json").read_text())
+                  assert receipt["status"] != "complete"
+                  assert receipt["failure_code"] == code
+                  assert receipt["stats"]["request_count"] == 1
+                  assert not (folder/"review.txt").exists()
+                  if fixture=="reasoning":
+                      assert receipt["stats"]["reasoning_tokens"]==20480 and receipt["stats"]["cost_usd"]==.001
+                      assert not (folder/"review.partial.txt").exists()
+                  else:
+                      assert (folder/"review.partial.txt").read_text()=="MOCK_REVIEW_OK"
+          failed=root/"fusion-insufficient"
+          assert json.loads((failed/"preflight.json").read_text())["status"]=="failed"
+          assert list(failed.iterdir())==[failed/"preflight.json"]
+          preflight=json.loads((root/"fusion-mock"/"preflight.json").read_text())
+          assert preflight["remaining_usd"]==.046085 and preflight["reserved_estimate_usd"]<.046085
+          print("3/3 reasoning-only, 3/3 timeout, insufficient key blocked before any request")
+          PY
 
   review:
     needs: free
@@ -103,7 +132,7 @@ jobs:
       (inputs.confirmation == format('review {0} PR {1} base {2} head {3} with 3 interns max $0.05', inputs.target_repo, inputs.pr_number, inputs.base_sha, inputs.head_sha) ||
        (inputs.target_repo == 'ILayZ/gpu-lab' && inputs.confirmation == format('review PR {0} base {1} head {2} with 3 interns max $0.05', inputs.pr_number, inputs.base_sha, inputs.head_sha)))
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     environment: fusion-pilot
     concurrency:
       group: gpu-lab-fusion-review-paid
@@ -138,6 +167,7 @@ jobs:
           chmod 700 "$root/bin/opencode"
           "$root/bin/opencode" --version | grep -Fx 'opencode v2.7.0'
       - name: Independent read-only model reviews
+        timeout-minutes: 8
         env:
           OPENROUTER_FUSION_API_KEY: ${{ secrets.OPENROUTER_FUSION_API_KEY }}
         run: python experiments/fusion_review/review.py --binary "$RUNNER_TEMP/fusion-cli/bin/opencode" --prompt "$RUNNER_TEMP/fusion-prompt.txt" --out "$RUNNER_TEMP/fusion-results"
