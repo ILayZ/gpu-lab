@@ -8,6 +8,7 @@ on:
       - 'experiments/madrona/lium_job.py'
       - 'experiments/madrona/test_qwen_job.py'
       - '.github/workflows/qwen4-gpu.yml'
+      - 'experiments/model_cache/runtime_cache.py'
   workflow_dispatch:
     inputs:
       confirmation:
@@ -30,6 +31,11 @@ on:
         default: ''
       source_run:
         description: 'Number of the successful staging run that filled this volume'
+        type: string
+        required: false
+        default: ''
+      runtime_source_run:
+        description: 'Exact successful runtime append run (required for current Qwen4 pilot)'
         type: string
         required: false
         default: ''
@@ -79,13 +85,14 @@ jobs:
           docker pull "$IMAGE"
           docker run --rm --entrypoint /bin/bash -v "$PWD/experiments/qwen4:/src:ro" "$IMAGE" -c 'set -e; mkdir -p /tmp/qwen-preflight; cp /src/bench.py /src/pins.json /src/tasks.json /tmp/qwen-preflight/; python3 -I /tmp/qwen-preflight/bench.py --cuda-runtime-preflight'
   quote-only:
-    if: github.event_name == 'workflow_dispatch' && inputs.confirmation == format('quote only Qwen4 RTX4090 {0} {1}m target max $0.35', inputs.tier, inputs.minutes) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    if: github.event_name == 'workflow_dispatch' && (inputs.runtime_source_run == '' && inputs.confirmation == format('quote only Qwen4 RTX4090 {0} {1}m target max $0.35', inputs.tier, inputs.minutes) || inputs.runtime_source_run != '' && inputs.confirmation == format('quote only Qwen4 RTX4090 {0} {1}m target max $0.35 runtime cache run {2}', inputs.tier, inputs.minutes, inputs.runtime_source_run)) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
     environment: lium-lumine2
     env:
       QWEN_TIER: ${{ inputs.tier }}
       QWEN_MINUTES: ${{ inputs.minutes }}
       QWEN_VOLUME: ${{ inputs.volume_id }}
       QWEN_SOURCE_RUN: ${{ inputs.source_run }}
+      QWEN_RUNTIME_SOURCE_RUN: ${{ inputs.runtime_source_run }}
     permissions:
       contents: read
       actions: read
@@ -105,6 +112,17 @@ jobs:
           [[ "$QWEN_SOURCE_RUN" =~ ^[0-9]{1,20}$ ]]
           test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QWEN_SOURCE_RUN" --jq '[.path,.event,.head_branch,.head_repository.full_name,.status,.conclusion]|join(" ")')" = ".github/workflows/model-cache-stage.yml workflow_dispatch main $GITHUB_REPOSITORY completed success"
           gh run download "$QWEN_SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name model-cache-receipt --dir experiments/qwen4/cache
+      - name: Receipt of the successful runtime append, no provider key
+        if: inputs.runtime_source_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$QWEN_RUNTIME_SOURCE_RUN" == 53148463957 && "$QWEN_SOURCE_RUN" == 53128873066 && "$QWEN_VOLUME" == 591960e6-9279-4943-be4f-b36b2b3b7d9a ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QWEN_RUNTIME_SOURCE_RUN" --jq '[.path,.head_branch,.event,.head_repository.full_name,.status,.conclusion,.run_attempt,.actor.id,.head_sha]|join(" ")')" = ".github/workflows/qwen4-runtime-cache.yml main workflow_dispatch $GITHUB_REPOSITORY completed success 1 23453629 f4f50e849f88875c4d3d88b0c215363680ec60ac"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QWEN_RUNTIME_SOURCE_RUN/artifacts?per_page=100" --jq '[.artifacts[]|select(.name=="runtime-cache-receipt" and .expired==false)|.id]|join(" ")')" = 18405442468
+          gh run download "$QWEN_RUNTIME_SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name runtime-cache-receipt --dir experiments/qwen4/cache
       - name: Validate before obtaining key
         run: cd experiments/madrona && python3 -m unittest -v test_job test_aloma_job test_qwen_job
       - name: Free native quote only
@@ -128,13 +146,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
   single-gpu:
-    if: github.event_name == 'workflow_dispatch' && inputs.confirmation == format('rent Qwen4 RTX4090 {0} {1}m target 1h max $0.35', inputs.tier, inputs.minutes) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    if: github.event_name == 'workflow_dispatch' && (inputs.runtime_source_run == '' && inputs.confirmation == format('rent Qwen4 RTX4090 {0} {1}m target 1h max $0.35', inputs.tier, inputs.minutes) || inputs.runtime_source_run != '' && inputs.confirmation == format('rent Qwen4 RTX4090 {0} {1}m target 1h max $0.35 runtime cache run {2}', inputs.tier, inputs.minutes, inputs.runtime_source_run)) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
     environment: lium-lumine2
     env:
       QWEN_TIER: ${{ inputs.tier }}
       QWEN_MINUTES: ${{ inputs.minutes }}
       QWEN_VOLUME: ${{ inputs.volume_id }}
       QWEN_SOURCE_RUN: ${{ inputs.source_run }}
+      QWEN_RUNTIME_SOURCE_RUN: ${{ inputs.runtime_source_run }}
     permissions:
       contents: read
       actions: read
@@ -154,6 +173,17 @@ jobs:
           [[ "$QWEN_SOURCE_RUN" =~ ^[0-9]{1,20}$ ]]
           test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QWEN_SOURCE_RUN" --jq '[.path,.event,.head_branch,.head_repository.full_name,.status,.conclusion]|join(" ")')" = ".github/workflows/model-cache-stage.yml workflow_dispatch main $GITHUB_REPOSITORY completed success"
           gh run download "$QWEN_SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name model-cache-receipt --dir experiments/qwen4/cache
+      - name: Receipt of the successful runtime append, no provider key
+        if: inputs.runtime_source_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$QWEN_RUNTIME_SOURCE_RUN" == 53148463957 && "$QWEN_SOURCE_RUN" == 53128873066 && "$QWEN_VOLUME" == 591960e6-9279-4943-be4f-b36b2b3b7d9a ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QWEN_RUNTIME_SOURCE_RUN" --jq '[.path,.head_branch,.event,.head_repository.full_name,.status,.conclusion,.run_attempt,.actor.id,.head_sha]|join(" ")')" = ".github/workflows/qwen4-runtime-cache.yml main workflow_dispatch $GITHUB_REPOSITORY completed success 1 23453629 f4f50e849f88875c4d3d88b0c215363680ec60ac"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QWEN_RUNTIME_SOURCE_RUN/artifacts?per_page=100" --jq '[.artifacts[]|select(.name=="runtime-cache-receipt" and .expired==false)|.id]|join(" ")')" = 18405442468
+          gh run download "$QWEN_RUNTIME_SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name runtime-cache-receipt --dir experiments/qwen4/cache
       - name: Validate before obtaining key
         run: cd experiments/madrona && python3 -m unittest -v test_job test_aloma_job test_qwen_job
       - name: One named rent maximum; run and remove
