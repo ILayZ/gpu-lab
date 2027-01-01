@@ -443,6 +443,28 @@ class QwenSelection(unittest.TestCase):
         receipt=self.refused_rental(type('Gate',(),{'evaluate':staticmethod(evaluate)}))
         self.assertEqual(len(seen),2); self.assertEqual(receipt['cold_gate']['reasons'],['inventory_categories_unaccounted'])
 
+    def test_missing_image_is_asked_again_right_before_the_rent_request(self):
+        def run(*answers):
+            asked=[]; answers=iter(answers)
+            base=with_cache([[dict(id=job.TEMPLATE,docker_image='daturaai/pytorch',docker_image_tag=job.TAG)],[],{'count':1,'nodes':[self.node]}]+[[]]*9)
+            def reply(path,*args,**kwargs):
+                asked.append(path)
+                if path.startswith('/executors/deployment-estimate'): return image()(path)|{'is_cached_template':False,'estimated_seconds':60}|next(answers)
+                if path.endswith('/rent'): raise RuntimeError('stop at the paid request')
+                return base(path,*args,**kwargs)
+            def keygen(cmd,**kwargs): Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
+            with tempfile.TemporaryDirectory() as d,patch.object(job,'RESULTS',Path(d)),patch.object(job,'checked_context',return_value=('123','key')),patch.object(job,'IMAGE_EXCEPTION',True),\
+                 patch.object(job,'api',side_effect=reply),patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch('builtins.print'):
+                with self.assertRaises(RuntimeError) as stop: job.main()
+                return str(stop.exception),asked,json.loads((Path(d)/'controller.json').read_text())
+        rents=lambda asked:[i for i,x in enumerate(asked) if x.endswith('/rent')]
+        for change in ({'estimated_seconds':121},{'is_slow_machine':True},{'estimated_seconds':None},{'is_cached_template':None}):
+            with self.subTest(change=change):
+                error,asked,receipt=run({},change); self.assertIn('not verified cached; no rent',error)
+                self.assertEqual(len([x for x in asked if 'deployment-estimate' in x]),2); self.assertEqual((rents(asked),receipt['attempts']),([],[]))
+        error,asked,receipt=run({},{}); rent=rents(asked); self.assertEqual(len(rent),1,error)
+        self.assertIn('deployment-estimate',asked[rent[0]-1]); self.assertEqual(receipt['cold_gate']['image_start_exception']['paid_transfer_bytes'],6491891139)
+
     def test_summary_agrees_with_selection(self):
         variants=[{},{'gpu_memory_gb':48},{'available_now':False},{'available_gpu_count':0},{'min_rentable_gpu_count':2},
                   {'min_rentable_gpu_count':True},{'disk_free_gb':99},{'ram_gb':54},{'cuda_driver':'12.7'},{'network_upload_mbps':99},
