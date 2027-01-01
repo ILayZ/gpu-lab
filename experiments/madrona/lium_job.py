@@ -59,6 +59,8 @@ POD_PREFIX = "madrona-bench-"
 PACKAGE_FILES = ("run.sh", "bench.py", "nvrtc_probe.py")
 RUN_MODE = "gpu"
 FILL_RESULTS = {"fill-report.json", "events.jsonl"}
+QWEN_BOOT_MINUTES = 8  # the image is already on the node
+IMAGE_EVIDENCE_S = 180  # from the provider's answer to the rent request
 QWEN_RESULTS = {"install.log", "versions.txt", "gpu.csv", "events.jsonl", "resources.json", "transfer.json", "qwen-report.json", "server.log"}
 ALOMA_RESULTS = {"install.log", "versions.txt", "gpu.csv", "aloma-report.json", "aloma-report.log"}
 MAX_ARTIFACT = 40 * 1024 * 1024
@@ -793,9 +795,89 @@ def select_live_offer(pubkey, run_id, attempt, excluded, key, receipt=None, rece
                   "selected_price": quotes[n["id"]]} for n in matching if n["id"] in quotes]
     if not confirmed:
         raise RuntimeError("no provider-confirmed exact GPU offer; no rent" if WORKLOAD in PICKED_GPU else "no provider-confirmed exact 4090 offer; no rent")
+    if WORKLOAD == "qwen4":
+        return qwen_ready_offer(confirmed, key, receipt)
     chosen=min(confirmed, key=offer_order)
     if WORKLOAD in PICKED_GPU:verify_cached_image(chosen,key,receipt)
     return chosen
+
+
+def qwen_ready_offer(confirmed, key, receipt):
+    """Cheapest of up to three nodes that already hold the image and pass the gate."""
+    receipt = {} if receipt is None else receipt
+    refusal = None
+    for offer in sorted(confirmed, key=offer_order)[:3]:
+        receipt.pop("image_preflight", None)  # never the answer for another node
+        try:
+            verify_cached_image(offer, key, receipt)
+            receipt["image_preflight"].update(node=offer["id"], template=TEMPLATE, tag=TAG,
+                                              checked_utc=dt.datetime.now(dt.timezone.utc).isoformat())
+            cold_gate(offer, receipt)
+            return offer
+        except LiumAPIError:
+            raise
+        except RuntimeError as err:  # our own fixed texts
+            refusal = err
+    raise refusal
+
+
+def image_evidence(offer, receipt):
+    """The fresh provider answer that exactly this node holds our image, or None."""
+    seen = receipt.get("image_preflight")
+    wanted = {"mode": "provider_reports_cached_template", "image_bytes": 6491891139,
+              "node": offer["id"], "template": TEMPLATE, "tag": TAG}
+    if not isinstance(seen, dict) or any(seen.get(k) != v for k, v in wanted.items()):
+        return None
+    try:
+        age = (dt.datetime.now(dt.timezone.utc) - utc(seen["checked_utc"])).total_seconds()
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    return wanted | {"checked_utc": seen["checked_utc"]} if 0 <= age <= IMAGE_EVIDENCE_S else None
+
+
+def cold_manifest(offer, receipt):
+    """Everything the paid hour has to move, in the format of gpulab/cold_gate.py."""
+    bench = load_module("qwen_bench", HERE / "bench.py")
+    plan = cache_manifest()
+    pins = json.loads((HERE / "pins.json").read_text())
+    runtime = f"llama-{pins['llama_tag']}-bin-ubuntu-cuda-12.8-x64.tar.gz"
+    scope = f"lium node {offer['id']}, template {TEMPLATE}, image tag {TAG}"
+    cache = receipt.get("cache") or {}
+    # The pod still compares every SHA-256 while copying.
+    verified = (cache.get("state") == "receipt_and_sizes_match" and cache.get("source_run") == SOURCE_RUN
+                and cache.get("bytes") == plan["total_bytes"])
+    artifacts = [{"id": o["name"], "kind": "weight", "source": "volume", "bytes": o["bytes"], "sha256": o["sha256"],
+                  "proof": {"verified": verified, "sha256": o["sha256"], "bytes": o["bytes"], "scope": scope,
+                            "source": "volume", "receipt": f"staging run {SOURCE_RUN}"}} for o in plan["objects"]]
+    artifacts.append({"id": runtime, "kind": "dependency", "source": "cold", "bytes": bench.RUNTIME_BYTES,
+                      "sha256": pins["binaries"][runtime]})
+    image = image_evidence(offer, receipt)
+    lock = {"template": TEMPLATE, "image_tag": TAG, "image_evidence": image, "artifacts": [[a["id"], a["bytes"], a["sha256"]] for a in artifacts]}
+    speed = offer.get("network_download_mbps")
+    return {
+        "scope": scope, "target_seconds": TARGET_MINUTES * 60, "inventory_complete": True,
+        "inventory_lock_sha256": hashlib.sha256(json.dumps(lock, sort_keys=True).encode()).hexdigest(),
+        "cold_fallback_disabled": True, "artifacts": artifacts,
+        # Nothing is transferred for an image the provider reports on this node.
+        # That is a report, not a guarantee, and the start is paid, so the boot
+        # limit is in the reserve. Without the evidence the gate blocks.
+        "not_applicable": ["image"] if image else [],
+        # The catalogue's estimate for this node, not our measurement; the gate plans with 60%.
+        "measured_mbps": {"cold": {"mbps": int(speed) if finite_number(speed) else None, "scope": scope,
+                                   "receipt": "provider catalogue estimate, not measured by us"}},
+        # The volume's speed is unknown until the first copy, so its limit counts.
+        "volume_trial": {"mode": "first_measurement", "hard_cap_seconds": bench.COPY_LIMIT_S, "cleanup_on_timeout": True},
+        "reserve_seconds": {"load": QWEN_BOOT_MINUTES * 60 + bench.RUNTIME_LIMIT_S + bench.LOAD_LIMIT_S,
+                            "inference": bench.INFERENCE_MIN_S, "cleanup": 600}}
+
+
+def cold_gate(offer, receipt):
+    """Last free decision before a rent request: too much to move means no rent."""
+    report = load_module("cold_gate", HERE.parent / "gpulab" / "cold_gate.py").evaluate(cold_manifest(offer, receipt))
+    receipt["cold_gate"] = report
+    print("Cold transfer gate:", json.dumps(report, allow_nan=False), flush=True)
+    if report["allow_paid_pod"] is not True:
+        raise RuntimeError("cold transfer gate refused: " + ", ".join(report["reasons"]) + "; no rent")
 
 
 def validate_template(rows):
@@ -1593,6 +1675,8 @@ def main():
                      node_gpus=offer.get("gpu_count"), ram_share_gb=pod_share(offer, "ram_gb"),
                      disk_share_gb=pod_share(offer, "disk_free_gb"))
                 verify_cache(key, receipt)  # still there and still unattached
+                if WORKLOAD == "qwen4":
+                    cold_gate(offer, receipt)  # on the evidence as it is now
                 started = dt.datetime.now(dt.timezone.utc)
                 deadline = time.monotonic() + (TARGET_MINUTES-(3 if WORKLOAD == "birefnet" else 10)) * 60
                 end_at = started + dt.timedelta(minutes=TARGET_MINUTES-(1 if WORKLOAD == "birefnet" else 6))
@@ -1662,7 +1746,7 @@ def main():
                     receipt["reported_hourly_price"] = price
                 if status.get("status") == "RUNNING" and identity_confirmed and volume_attached(status):
                     break
-                if status.get("status") in {"CREATION_FAILED", "DELETING", "DELETED", "TERMINATED"} or time.monotonic() > deadline - ((TARGET_MINUTES-3-5) if WORKLOAD == "birefnet" else (TARGET_MINUTES-10-8) if WORKLOAD == "cachefill" else (TARGET_MINUTES-25))*60:
+                if status.get("status") in {"CREATION_FAILED", "DELETING", "DELETED", "TERMINATED"} or time.monotonic() > deadline - ((TARGET_MINUTES-3-5) if WORKLOAD == "birefnet" else (TARGET_MINUTES-10-8) if WORKLOAD == "cachefill" else (TARGET_MINUTES-10-QWEN_BOOT_MINUTES) if WORKLOAD == "qwen4" else (TARGET_MINUTES-25))*60:
                     raise RuntimeError("boot failed or exceeded its limit")
                 time.sleep(10)
                 status = api(f"/pods/{pod_id}", key=key)

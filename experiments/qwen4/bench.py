@@ -65,6 +65,9 @@ def fetch(url, path, digest, seconds, size=None):
 # 300 Mbps selection floor and 60% planning rate it needs 11 s.
 RUNTIME_BYTES=244927963
 RUNTIME_LIMIT_S=60
+# Also counted by the controller before a rental.
+LOAD_LIMIT_S=180
+INFERENCE_MIN_S=300
 
 
 def install_binary(mode, seconds=240):
@@ -455,13 +458,13 @@ def run(seconds):
     copy_s,files=copy_weights(min(COPY_LIMIT_S,deadline-time.monotonic()-420))
     rate=sum(f['bytes'] for f in files.values())/copy_s
     atomic_json(RESULTS/'transfer.json',{'source':'volume','copy_s':copy_s,'copy_bytes_per_s':rate,'files':files})
-    require(deadline-time.monotonic()>=300,'not enough time for load and inference')
+    require(deadline-time.monotonic()>=INFERENCE_MIN_S,'not enough time for load and inference')
     args=server_args(exe,WORK/next(iter(PINS['weights'])))
     stage('load'); load=time.monotonic()
     with (RESULTS/'server.log').open('wb') as log:
         proc=subprocess.Popen(args,stdout=log,stderr=subprocess.STDOUT,env=env); SERVER_PID=proc.pid
         try:
-            wait_ready(proc,min(load+180,deadline-120))
+            wait_ready(proc,min(load+LOAD_LIMIT_S,deadline-120))
             load_s=time.monotonic()-load
             layers,gpu_mib=gpu_offload((RESULTS/'server.log').read_text(errors='replace'))
             stage('inference',load_s=round(load_s,3),offloaded_layers=layers,gpu_model_mib=gpu_mib)
