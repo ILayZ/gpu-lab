@@ -12,6 +12,7 @@ import re
 import shutil
 import signal
 import subprocess
+import struct
 import sys
 import tarfile
 import threading
@@ -25,6 +26,11 @@ RESULTS=HERE/'results'
 WORK=HERE/'work'
 BASE='http://127.0.0.1:18080'
 MAX_RESPONSE=65536
+MAX_STREAM=512*1024
+MAX_OUTPUT_CHARS=16000
+OUT_TOKENS=512
+BENCH_PROTOCOL='qwen4-contract-v2-512'
+CALL_LIMIT_S=90
 MAX_REPORT=1024*1024
 VOLUME=Path('/mnt')  # where Lium mounts the staged weights
 COPY_LIMIT_S=600  # first use measures the volume; a slow one must not eat the hour
@@ -67,7 +73,7 @@ RUNTIME_BYTES=244927963
 RUNTIME_LIMIT_S=60
 # Also counted by the controller before a rental.
 LOAD_LIMIT_S=180
-INFERENCE_MIN_S=300
+INFERENCE_MIN_S=600
 
 
 def install_binary(mode, seconds=240, runtime_cached=False):
@@ -347,20 +353,68 @@ def summarize(rows):
         for mode in MODES:
             mine=[r for r in rows if r['mode']==mode and r['id'] in ids]
             out.append({'set':group,'rule':rule,'mode':mode,'answers':len(mine),**{k:sum(r[k] for r in mine) for k in ('format_ok','schema_ok','answer_found','pass')},
+                        'limit_answers':sum(r['token_limited'] for r in mine),'completed_answers':sum(not r['token_limited'] for r in mine),
                         'correct_items':sum(r['correct'] for r in mine),'items':sum(r['total'] for r in mine),'guess_items':max(map(labels.count,labels))*REPEATS})
     return out
+
+
+def gguf_template_info(path):
+    """Inspect only the already verified small first shard, never load weights."""
+    require(path.stat().st_size<=16*1024**2,'unexpected metadata shard size')
+    sizes={0:1,1:1,2:2,3:2,4:4,5:4,6:4,7:1,10:8,11:8,12:8}
+    with path.open('rb') as f:
+        def read(n):
+            require(0<=n<=16*1024**2,'GGUF metadata bound')
+            raw=f.read(n);require(len(raw)==n,'truncated GGUF metadata');return raw
+        def u32():return struct.unpack('<I',read(4))[0]
+        def u64():return struct.unpack('<Q',read(8))[0]
+        def string():return read(u64()).decode('utf-8')
+        require(read(4)==b'GGUF' and u32()==3,'unexpected GGUF metadata format')
+        u64();count=u64();require(count<=100000,'GGUF metadata count')
+        for _ in range(count):
+            key=string();kind=u32()
+            if key=='tokenizer.chat_template':
+                require(kind==8,'invalid chat template type')
+                template=string()
+                return {'sha256':hashlib.sha256(template.encode()).hexdigest(),
+                        'enable_thinking_key':'enable_thinking' in template,
+                        'reasoning_effort_key':'reasoning_effort' in template,
+                        'think_marker':'<think>' in template,'end_think_marker':'</think>' in template}
+            if kind==8:read(u64())
+            elif kind==9:
+                elem=u32();length=u64();require(length<=1000000,'GGUF array count')
+                if elem==8:
+                    for _ in range(length):read(u64())
+                else:
+                    require(elem in sizes,'unsupported GGUF array type');read(length*sizes[elem])
+            else:
+                require(kind in sizes,'unsupported GGUF metadata type');read(sizes[kind])
+        raise RuntimeError('pinned model chat template metadata not found')
+
+
+def template_evidence(prompt,task):
+    # The pinned task text is expected to occur verbatim in the model prompt.
+    # Record only the assistant suffix, not hidden reasoning; no claim that
+    # marker absence proves the model will not generate reasoning tokens.
+    require(task['prompt'] in prompt,'rendered template omitted exact task text')
+    tail=prompt.rsplit(task['prompt'],1)[1]
+    opens=tail.count('<think>');closes=tail.count('</think>')
+    return {'sha256':hashlib.sha256(prompt.encode()).hexdigest(),
+            'think_open':opens,'think_close':closes,
+            'thinking_marker_state':'open' if opens>closes else 'closed' if closes else 'absent'}
 
 
 def complete(task, mode, repeat):
     with call('/apply-template',{'messages':[{'role':'user','content':task['prompt']}], 'chat_template_kwargs':{'enable_thinking':False,'reasoning_effort':'off'}}) as resp:
         prompt=read_json(resp)['prompt']; require(isinstance(prompt,str) and len(prompt)<=16000,'invalid prompt template')
+    evidence=template_evidence(prompt,task)
     start=time.monotonic(); first=None; chunks=[]; terminal=None
-    body={'prompt':prompt,'n_predict':128,'temperature':0,'seed':17,'cache_prompt':False,'stream':True,'timings_per_token':True}
+    body={'prompt':prompt,'n_predict':OUT_TOKENS,'temperature':0,'seed':17,'cache_prompt':False,'stream':True,'timings_per_token':True}
     if mode=='schema': body['json_schema']=answer_schema(task)
-    with call('/completion',body,timeout=90) as resp:
+    with call('/completion',body,timeout=CALL_LIMIT_S) as resp:
         n=0
         for line in resp:
-            n+=len(line); require(n<=MAX_RESPONSE,'oversized stream')
+            n+=len(line); require(n<=MAX_STREAM,'oversized stream')
             if not line.startswith(b'data:'): continue
             payload=line[5:].strip()
             if payload==b'[DONE]': break
@@ -371,14 +425,15 @@ def complete(task, mode, repeat):
             if row.get('stop') is True: terminal=row
     elapsed=time.monotonic()-start
     require(first is not None and terminal is not None and terminal.get('truncated') is not True,'incomplete completion stream')
-    text=''.join(chunks); require(len(text)<=4000,'oversized output')
+    text=''.join(chunks); require(len(text)<=MAX_OUTPUT_CHARS,'oversized output')
+    stop=terminal.get('stop_type');require(stop in ('eos','word','limit'),'unknown or missing stop reason')
     t=terminal['timings']
-    return {'id':task['id'],'mode':mode,'repeat':repeat,'response':text,**grade(task,text),'ttft_s':first,'elapsed_s':elapsed,'prompt_tokens':t['prompt_n']+t.get('cache_n',0),'cache_tokens':t.get('cache_n',0),'output_tokens':t['predicted_n'],'decode_tps':t['predicted_per_second'],'prompt_tps':t['prompt_per_second']}
+    return {'id':task['id'],'mode':mode,'repeat':repeat,'response':text,**grade(task,text),'stop_type':stop,'token_limited':stop=='limit','template':evidence,'ttft_s':first,'elapsed_s':elapsed,'prompt_tokens':t['prompt_n']+t.get('cache_n',0),'cache_tokens':t.get('cache_n',0),'output_tokens':t['predicted_n'],'decode_tps':t['predicted_per_second'],'prompt_tps':t['prompt_per_second']}
 
 
 def validate_report(raw):
     require(len(raw)<=MAX_REPORT,'oversized report')
-    r=json.loads(raw); required={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume'}
+    r=json.loads(raw); required={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume','benchmark_protocol':BENCH_PROTOCOL,'output_token_cap':OUT_TOKENS}
     require(all(r.get(k)==v for k,v in required.items()),'report identity mismatch')
     rows=r['rows']; wanted=plan(); require(len(rows)==len(wanted),'incomplete benchmark')
     for row,(task,mode,repeat) in zip(rows,wanted):
@@ -387,7 +442,13 @@ def validate_report(raw):
         for k in ('ttft_s','elapsed_s','decode_tps','prompt_tps'):
             require(type(row[k]) in (int,float) and math.isfinite(row[k]) and row[k]>0,'invalid timing')
         require(type(row['cache_tokens']) is int and 0<=row['cache_tokens']<=row['prompt_tokens'],'invalid cache count')
-        require(row['ttft_s']<=row['elapsed_s'] and type(row['output_tokens']) is int and 1<=row['output_tokens']<=128 and type(row['prompt_tokens']) is int and 0<row['prompt_tokens']<=4096,'invalid token/latency counts')
+        require(row['ttft_s']<=row['elapsed_s'] and type(row['output_tokens']) is int and 1<=row['output_tokens']<=OUT_TOKENS and type(row['prompt_tokens']) is int and 0<row['prompt_tokens']<=4096,'invalid token/latency counts')
+        require(row.get('stop_type') in ('eos','word','limit') and type(row.get('token_limited')) is bool
+                and row['token_limited']==(row['stop_type']=='limit'),'stop evidence mismatch')
+        if row['token_limited']:require(row['output_tokens']==OUT_TOKENS,'limit token count mismatch')
+        te=row.get('template');require(isinstance(te,dict) and isinstance(te.get('sha256'),str) and re.fullmatch('[0-9a-f]{64}',te['sha256']) and
+                 all(type(te.get(k)) is int and 0<=te[k]<=16000 for k in ('think_open','think_close')),'invalid template evidence')
+        require(te.get('thinking_marker_state')==('open' if te['think_open']>te['think_close'] else 'closed' if te['think_close'] else 'absent'),'template marker mismatch')
     require(type(r['passed']) is int and r['passed']==sum(row['pass'] for row in rows) and r['summary']==summarize(rows),'aggregate mismatch')
     for k in ('copy_s','load_s','copy_bytes_per_s'):
         require(type(r[k]) in (int,float) and math.isfinite(r[k]) and r[k]>0,'invalid startup timing')
@@ -503,27 +564,27 @@ def run(seconds,runtime_cached=False):
     devices=subprocess.run([str(exe),'--list-devices'],env=env,capture_output=True,text=True,check=True,timeout=20)
     require('CUDA0' in devices.stdout+devices.stderr and '4090' in devices.stdout+devices.stderr,'llama CUDA backend unavailable')
     stage('copy',mounted=os.path.ismount(VOLUME))
-    weights_limit=min(COPY_LIMIT_S,deadline-time.monotonic()-420)
+    weights_limit=min(COPY_LIMIT_S,deadline-time.monotonic()-LOAD_LIMIT_S-INFERENCE_MIN_S)
     if runtime_cached:copy_s,files=copy_weights(weights_limit,strict=True)
     else:copy_s,files=copy_weights(weights_limit)
     rate=sum(f['bytes'] for f in files.values())/copy_s
     atomic_json(RESULTS/'transfer.json',{'source':'volume','copy_s':copy_s,'copy_bytes_per_s':rate,'files':files})
-    require(deadline-time.monotonic()>=INFERENCE_MIN_S,'not enough time for load and inference')
+    require(deadline-time.monotonic()>=LOAD_LIMIT_S+INFERENCE_MIN_S,'not enough time for load and inference')
     args=server_args(exe,WORK/next(iter(PINS['weights'])))
     stage('load'); load=time.monotonic()
     with (RESULTS/'server.log').open('wb') as log:
         proc=subprocess.Popen(args,stdout=log,stderr=subprocess.STDOUT,env=env); SERVER_PID=proc.pid
         try:
-            wait_ready(proc,min(load+LOAD_LIMIT_S,deadline-120))
+            wait_ready(proc,min(load+LOAD_LIMIT_S,deadline-INFERENCE_MIN_S))
             load_s=time.monotonic()-load
             layers,gpu_mib=gpu_offload((RESULTS/'server.log').read_text(errors='replace'))
             stage('inference',load_s=round(load_s,3),offloaded_layers=layers,gpu_model_mib=gpu_mib)
             rows=[]
             for task,mode,repeat in plan():
-                require(deadline-time.monotonic()>100,'benchmark deadline reached')
+                require(deadline-time.monotonic()>CALL_LIMIT_S+40,'benchmark deadline reached')
                 rows.append(complete(task,mode,repeat))
                 event('answer',**rows[-1])  # kept if a later answer fails
-            report={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume','runtime_source':'volume' if runtime_cached else 'github','copy_s':copy_s,'load_s':load_s,'copy_bytes_per_s':rate,'offloaded_layers':layers,'gpu_model_mib':gpu_mib,'rows':rows,'passed':sum(x['pass'] for x in rows),'summary':summarize(rows)}
+            report={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume','runtime_source':'volume' if runtime_cached else 'github','benchmark_protocol':BENCH_PROTOCOL,'output_token_cap':OUT_TOKENS,'copy_s':copy_s,'load_s':load_s,'copy_bytes_per_s':rate,'offloaded_layers':layers,'gpu_model_mib':gpu_mib,'rows':rows,'passed':sum(x['pass'] for x in rows),'summary':summarize(rows)}
             for row in report['summary']: event('score',**row)
             validate_report(json.dumps(report).encode()); atomic_json(RESULTS/'qwen-report.json',report)
         finally:
@@ -546,6 +607,7 @@ if __name__=='__main__':
         with tarfile.open(WORK/cuda,'r:gz') as archive:
             require(any(Path(m.name).name=='llama-server' for m in archive.getmembers()),'missing CUDA server binary')
         first=next(iter(PINS['weights']));size,digest=PINS['weights'][first];fetch(hf_url(first),WORK/first,digest,120,size)
+        print('Pinned GGUF template metadata: '+json.dumps(gguf_template_info(WORK/first),sort_keys=True))
     elif args.server_rehearsal:
         with recorded(): server_rehearsal()
     elif args.cuda_runtime_preflight:
