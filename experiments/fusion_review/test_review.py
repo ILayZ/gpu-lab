@@ -2,6 +2,11 @@ import copy
 import http.server
 import json
 import threading
+import ssl
+import tempfile
+import subprocess
+import time
+from pathlib import Path
 import unittest
 import urllib.error
 import urllib.request
@@ -201,6 +206,59 @@ class GuardTests(unittest.TestCase):
                 self.assertEqual(err.exception.code,403)
                 self.assertEqual(guard.stats["request_count"],1)
             finally:server.shutdown();server.server_close()
+    def test_tls_stream_deadline_and_early_transport(self):
+        # Real local TLS, not a stub that directly raises TimeoutError. Test
+        # both HTTP framing styles while an incomplete SSE line is stalled.
+        with tempfile.TemporaryDirectory() as tmp:
+            cert=Path(tmp)/"cert.pem";key=Path(tmp)/"key.pem"
+            subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes",
+                            "-keyout",str(key),"-out",str(cert),"-days","1",
+                            "-subj","/CN=localhost","-addext","subjectAltName=IP:127.0.0.1"],
+                           check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+            server_context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_context.load_cert_chain(cert,key)
+            client_context=ssl.create_default_context(cafile=str(cert))
+            for chunked in (False,True):
+                with self.subTest(chunked=chunked):
+                    release=threading.Event()
+                    class Handler(http.server.BaseHTTPRequestHandler):
+                        protocol_version="HTTP/1.1"
+                        def log_message(self,*args):pass
+                        def do_GET(self):
+                            self.send_response(200)
+                            self.send_header("Content-Type","text/event-stream")
+                            if chunked:self.send_header("Transfer-Encoding","chunked")
+                            else:self.send_header("Connection","close")
+                            self.end_headers()
+                            for content in (b": keep-alive\n\n",b"data: incomplete"):
+                                data=(f"{len(content):X}\r\n".encode()+content+b"\r\n") if chunked else content
+                                self.wfile.write(data);self.wfile.flush()
+                            release.wait(5)
+                            self.close_connection=True
+                    server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Handler)
+                    server.socket=server_context.wrap_socket(server.socket,server_side=True)
+                    thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+                    upstream=Upstream("mock-only")
+                    url=f"https://127.0.0.1:{server.server_port}/"
+                    lines=[];start=time.monotonic()
+                    try:
+                        with patch.dict(DEADLINES,{MODEL:.6}),patch.object(upstream,"request",side_effect=lambda *a,**k:urllib.request.urlopen(url,context=client_context,timeout=2)):
+                            with self.assertRaises(ReviewFailure) as error:
+                                for line in upstream.lines(request_body()):lines.append(line)
+                        self.assertEqual(error.exception.code,"timeout")
+                        self.assertIn(b": keep-alive\n",lines)
+                        self.assertLess(time.monotonic()-start,2)
+                    finally:
+                        release.set();server.shutdown();server.server_close()
+        # A genuine early OSError is not relabeled by the deadline handler.
+        response=Mock();response.status=200
+        response.headers.get_content_type.return_value="text/event-stream"
+        response.readline.side_effect=BrokenPipeError("early local test")
+        response.__enter__=Mock(return_value=response);response.__exit__=Mock(return_value=False)
+        upstream=Upstream("mock-only")
+        with patch.object(upstream,"request",return_value=response),patch.dict(DEADLINES,{MODEL:5}):
+            with self.assertRaises(BrokenPipeError) as error:list(upstream.lines(request_body()))
+        self.assertEqual(failure_code(error.exception),"transport")
     def test_usage_must_be_present_with_stop(self):
         s={}
         for line in MockUpstream().lines(request_body()):
@@ -216,6 +274,10 @@ class GuardTests(unittest.TestCase):
         for fields in ({"cost":.016},{"cost":None},{"completion_tokens":MAX_OUTPUT+1}):
             with self.assertRaises(ValueError):
                 parse_sse(event(**fields),{})
+        stats={}
+        with self.assertRaises(ReviewFailure):parse_sse(event(cost=.016),stats)
+        self.assertEqual(stats["reported_invalid_cost_usd"],.016)
+        self.assertNotIn("cost_usd",stats)
         with self.assertRaises(ValueError):
             parse_sse(b'data: {"choices":[{"delta":{"tool_calls":[{}]}}]}',{})
     def test_http_single_call(self):
