@@ -20,14 +20,23 @@ class StageTests(unittest.TestCase):
     def save(self,rec):(self.dir/"r.json").write_text(json.dumps(rec))
     def cleaned(self):return json.loads((self.dir/"c.json").read_text())
     def env(self):
-        return {"GITHUB_REPOSITORY":"ILayZ/gpu-lab","GITHUB_REF":"refs/heads/main","GITHUB_WORKFLOW_REF":"ILayZ/gpu-lab/.github/workflows/model-cache-stage.yml@refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_ACTOR":"ILayZ","GITHUB_TRIGGERING_ACTOR":"ILayZ","GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","CONFIRM":s.CONFIRM_STAGE,"LIUM_API_KEY":"a","LIUM_CACHE_ACCOUNT_READ_KEY":"b"}
+        return {"GITHUB_REPOSITORY":"ILayZ/gpu-lab","GITHUB_REF":"refs/heads/main","GITHUB_WORKFLOW_REF":"ILayZ/gpu-lab/.github/workflows/model-cache-stage.yml@refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_ACTOR":"ILayZ","GITHUB_TRIGGERING_ACTOR":"ILayZ","GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","CONFIRM":s.CONFIRM_STAGE,"LIUM_CACHE_MANAGE_KEY":"a","LIUM_CACHE_ACCOUNT_READ_KEY":"b"}
     def test_owner_gate(self):
         env=self.env()
         with patch.dict(os.environ,env,clear=True):
             up,read,run=s.checked_context("stage")
             self.assertEqual((up.role,up.secret,read.role,read.secret,run),("upload","a","read","b","123"));self.assertNotIn("a",repr(up).replace("upload",""))
-        for k,bad in (("GITHUB_REF","refs/heads/dev"),("GITHUB_RUN_ATTEMPT","2"),("CONFIRM","wrong"),("GITHUB_ACTOR","not-owner"),("LIUM_CACHE_ACCOUNT_READ_KEY",""),("LIUM_CACHE_ACCOUNT_READ_KEY","a"),("LIUM_API_KEY",""),("LIUM_CACHE_MANAGE_KEY","c")):
+        for k,bad in (("GITHUB_REF","refs/heads/dev"),("GITHUB_RUN_ATTEMPT","2"),("CONFIRM","wrong"),("GITHUB_ACTOR","not-owner"),("LIUM_CACHE_ACCOUNT_READ_KEY",""),("LIUM_CACHE_ACCOUNT_READ_KEY","a"),("LIUM_CACHE_MANAGE_KEY",""),("LIUM_API_KEY","c")):
             with patch.dict(os.environ,env|{k:bad},clear=True),self.assertRaises(ValueError):s.checked_context("stage")
+    def test_probe_and_stage_need_their_own_sentence(self):
+        for say,allowed in ((s.CONFIRM_STAGE,"stage"),(s.CONFIRM_PROBE,"probe")):
+            with patch.dict(os.environ,self.env()|{"CONFIRM":say},clear=True):
+                s.checked_context("cleanup-failed")
+                for action in ("stage","probe"):
+                    if action==allowed:s.checked_context(action)
+                    else:
+                        with self.assertRaises(ValueError):s.checked_context(action)
+        self.assertIn(f"{len(s.PROBE)} bytes",s.CONFIRM_PROBE)
     def test_find_owned_no_prefix_only(self):
         row=record();rec={"description":row["description"],"requested_at":row["created_at"],"volume_id":VID}
         with patch.object(s,"listing",return_value=[row]):self.assertEqual(s.find_owned("key",rec),row)
@@ -58,7 +67,7 @@ class StageTests(unittest.TestCase):
         api.assert_not_called()
     def test_each_credential_can_only_do_its_job(self):
         v=f"/volumes/{VID}"
-        requests=[(UP,"/volumes","POST"),(UP,v+"/files?prefix=a/","GET"),(UP,v+"/uploads","POST"),(READ,"/volumes","GET"),(READ,"/pods","GET"),(MANAGE,v,"DELETE")]
+        requests=[(UP,"/volumes","POST"),(READ,v+"/files?prefix=a/","GET"),(UP,v+"/uploads","POST"),(READ,"/volumes","GET"),(READ,"/pods","GET"),(MANAGE,v,"DELETE")]
         others=[("/executors/a/rent","POST"),("/pods/"+VID,"DELETE"),("/pods","POST"),("/pods","DELETE"),("/pods?x=1","GET"),("/volumes","DELETE"),("/volumes/abc","DELETE"),("/volumes/../../pods","GET"),("/volumes/{id}","DELETE"),(v,"PATCH"),("/keys","GET"),("https://x/volumes","GET")]
         for key in (UP,READ,MANAGE):
             for path,method in {(p,m) for _,p,m in requests}|set(others):
@@ -73,16 +82,16 @@ class StageTests(unittest.TestCase):
         for line in text[text.index("\njobs:"):].splitlines():
             if line[:2]=="  " and line[2:3].isalpha():name=line.strip(" :");jobs[name]=""
             elif jobs:jobs[name]+=line+"\n"
-        uses={n:sorted({x for x in s.SECRETS.values() if "secrets."+x+" " in body}) for n,body in jobs.items()}
-        self.assertEqual(uses,{"free-transport-tests":[],"stage":["LIUM_API_KEY","LIUM_CACHE_ACCOUNT_READ_KEY"],"fill-quote":["LIUM_API_KEY"],"fill":["LIUM_API_KEY","LIUM_CACHE_ACCOUNT_READ_KEY"],"cleanup":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"],"purge":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"]})
-        for n in ("cleanup","purge"):self.assertIn("environment: lium-cache-management\n",jobs[n])
-        self.assertIn("environment: lium-lumine2\n",jobs["stage"]);self.assertIn("needs.stage.result != 'success' && needs.stage.result != 'skipped'",jobs["cleanup"])
+        uses={n:sorted({x for x in s.SECRETS if "secrets."+x+" " in body}) for n,body in jobs.items()}
+        self.assertEqual(uses,{"free-transport-tests":[],"stage":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"],"fill-quote":["LIUM_API_KEY"],"fill":["LIUM_API_KEY","LIUM_CACHE_ACCOUNT_READ_KEY"],"cleanup":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"],"purge":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"]})
+        for n in ("stage","cleanup","purge"):self.assertIn("environment: lium-cache-management\n",jobs[n])
+        self.assertIn("always() && (needs.stage.result != 'skipped' && (needs.stage.result != 'success' || inputs.action == 'probe') && ",jobs["cleanup"])
+        for sentence in (s.CONFIRM_STAGE,s.CONFIRM_PROBE):self.assertIn(f"inputs.confirmation == '{sentence}'",jobs["stage"])
         gates=lambda n:next(l for l in jobs[n].splitlines() if l.startswith("    if: "))[8:]
-        self.assertIn("github.ref == 'refs/heads/main' && github.actor == github.repository_owner",gates("stage"));self.assertEqual(gates("cleanup"),"always() && ("+" || ".join(f"needs.{n}.result != 'success' && needs.{n}.result != 'skipped' && {gates(n)}" for n in ("stage","fill"))+")")
+        self.assertIn("github.ref == 'refs/heads/main' && github.actor == github.repository_owner",gates("stage"));self.assertIn(gates("stage")+" || needs.fill.result != 'success' && needs.fill.result != 'skipped' && "+gates("fill")+")",gates("cleanup"))
         for n in ("fill","fill-quote"):self.assertIn("github.ref == 'refs/heads/main' && github.actor == github.repository_owner",gates(n));self.assertIn("environment: lium-lumine2\n",jobs[n])
-        # The program that talks to the pod never holds the account-wide key.
-        for step in jobs["fill"].split("      - "):
-            if "lium_job.py --cache-fill" in step:self.assertNotIn("LIUM_CACHE_ACCOUNT_READ_KEY",step)
+        # A free quote comes before the volume, and the key that deletes stays out.
+        self.assertLess(jobs["fill"].index("--quote-only"),jobs["fill"].index("stage_lium.py create"));self.assertNotIn("secrets.LIUM_API_KEY",jobs["stage"]+jobs["cleanup"]+jobs["purge"])
         self.assertEqual(text.count("concurrency:"),1);self.assertIn("'madrona-grenoble-rental'",text[:text.index("\njobs:")])
     def test_s3_error_body_rejected(self):
         with patch.object(s,"signed_request",return_value=(None,b"<Error><Code>Bad</Code></Error>")),self.assertRaises(ValueError):s.complete("https://x",b"x")
@@ -194,7 +203,7 @@ class StageTests(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):s.verify_tariff()
     def test_api_get_retries_but_mutation_never_retries(self):
-        for key,path in ((READ,"/volumes"),(UP,f"/volumes/{VID}/files?prefix=x/"),(READ,"/pods")):
+        for key,path in ((READ,"/volumes"),(READ,f"/volumes/{VID}/files?prefix=x/"),(READ,"/pods")):
             with patch.object(s,"api_once",side_effect=[s.HTTPFailure(502,"GET"),s.TransientTransport("reset"),[]]) as once,patch.object(s.time,"sleep"):
                 self.assertEqual(s.api(key,path),[]);self.assertEqual(once.call_count,3)
         for key,path,method in [(UP,"/volumes","POST"),(MANAGE,f"/volumes/{VID}","DELETE"),(UP,f"/volumes/{VID}/uploads","POST")]:
@@ -213,7 +222,7 @@ class StageTests(unittest.TestCase):
             if isinstance(reply,tuple):raise urllib.error.HTTPError(req.full_url,reply[0],"",{},io.BytesIO(reply[1]))
             r=io.BytesIO(json.dumps(reply).encode());r.status=200;return r
         return calls,open_
-    def run_stage(self,files=None,delete=None,volumes=None,error=s.HTTPFailure,uploads=None,put=None,fails=True,pods=lambda state:[]):
+    def run_stage(self,files=None,delete=None,volumes=None,error=s.HTTPFailure,uploads=None,put=None,fails=True,pods=lambda state:[],weights=True):
         """stage() then cleanup_failed() against a fake Lium with a fake clock.
 
         Like the real one, it answers 404 for a folder without files. files
@@ -248,7 +257,7 @@ class StageTests(unittest.TestCase):
                     r=io.BytesIO(put);r.status=200;r.headers={};return r
                 state["stored"][req.full_url.split("storage.example/")[1]]=req.data;r=io.BytesIO(b"");r.status=200;r.headers={"ETag":'"'+"0"*32+'"'};return r
             if req.full_url.endswith("/uploads"):
-                body=json.loads(req.data);calls.append(("POST","/volumes/ID/uploads"))
+                body=json.loads(req.data);calls.append(("POST","/volumes/ID/uploads"));self.keys.append((req.get_header("X-api-key"),"POST","/volumes/ID/uploads"))
                 if isinstance(uploads,tuple):raise urllib.error.HTTPError(req.full_url,uploads[0],"",{},io.BytesIO(uploads[1]))
                 r=io.BytesIO(json.dumps({"path":body["path"],"part_size_bytes":512,"part_urls":["https://storage.example/"+body["path"]],"complete_url":None,"expires_at":(s.now()+dt.timedelta(hours=1)).isoformat()}|(uploads or {})).encode());r.status=200;return r
             return open_(req,timeout)
@@ -256,6 +265,8 @@ class StageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d,contextlib.redirect_stderr(io.StringIO()) as err,contextlib.redirect_stdout(io.StringIO()):
             p=Path(d)/"r.json"
             with patch.object(s,"RECEIPT",p),patch.object(s,"scoped_pins",return_value=(objs,manifest(objs))),patch.object(s,"verify_tariff",return_value=.000014),patch.object(s.API_OPENER,"open",side_effect=provider),patch.object(s,"RangeReader",side_effect=lambda o,*a:io.BytesIO(source[o.path])),patch.object(s.time,"sleep",side_effect=sleep),patch.object(s.time,"monotonic",side_effect=lambda:state["t"]):
+                if not weights:
+                    s.stage(UP,READ,"123",weights=False);self.stored=state["stored"];probed=json.loads(p.read_text());s.cleanup_failed(READ,MANAGE,"123");return probed,calls,self.cleaned()
                 if not fails:s.stage(UP,READ,"123");self.stored=state["stored"];return json.loads(p.read_text()),calls,""
                 with self.assertRaises(error):s.stage(UP,READ,"123")
                 try:s.cleanup_failed(READ,MANAGE,"123")
@@ -271,8 +282,18 @@ class StageTests(unittest.TestCase):
         # Nothing asks for files before the first upload.
         wire=[c for c in calls if c[1]=="/volumes/ID/files" or c[0]=="PUT" or c[1].endswith("/uploads")]
         self.assertEqual(wire[0],("POST","/volumes/ID/uploads"));self.assertEqual(wire[1][0],"PUT");self.assertEqual(wire[2],("GET","/volumes/ID/files"))
+        # Files are listed with the account-wide read key, uploads go with the other.
+        self.assertEqual({k for k,m,p in self.keys if p=="/volumes/ID/files"},{"read-secret"});self.assertEqual({k for k,m,p in self.keys if m=="POST"},{"upload-secret"});self.assertNotIn("DELETE",{m for _,m,_ in self.keys})
         # The probe is neither in the manifest nor in the size the consumer compares.
         self.assertNotIn("probe",self.stored[names[-1]].decode());self.assertEqual(rec["total_bytes"],s.TOTAL+len(self.stored[names[-1]]));self.assertEqual(rec["stored_bytes"],rec["total_bytes"]+len(s.PROBE));self.assertLessEqual(rec["stored_bytes"],rec["max_bytes"])
+    def test_probe_run_writes_60_bytes_and_its_volume_is_deleted_once(self):
+        rec,calls,cleaned=self.run_stage(weights=False)
+        self.assertEqual((rec["state"],rec["stored_bytes"],rec["max_bytes"],rec["max_cost_usd"],rec["objects"]),("probed",60,60,.01,[]));self.assertEqual(list(self.stored.values()),[s.PROBE])
+        self.assertEqual([c for c in calls if c[0]!="GET"],[("POST","/volumes"),("POST","/volumes/ID/uploads"),("PUT",next(iter(self.stored)).replace(s.REV,"REV")),("DELETE","/volumes/ID")]);self.assertEqual(cleaned["cleanup"],"verified_absent")
+        # No consumer and no purge takes it for a finished cache.
+        self.save(rec)
+        with patch.object(s,"api") as api,contextlib.redirect_stderr(io.StringIO()),self.assertRaisesRegex(s.ManualDeletion,"no ready staging receipt"):s.purge(READ,MANAGE,VID,"123")
+        api.assert_not_called()
     def test_failed_probe_upload_stops_before_the_weights(self):
         for name,args,error in [("refused",{"uploads":(404,b'{"detail":"Volume not found"}')},"volume API POST /volumes/{id}/uploads: HTTP 404 (volume_not_found)"),("no balance",{"uploads":(402,b'{"detail":"SECRET"}')},"HTTP 402"),
                                 ("wrong path",{"uploads":{"path":"other"}},"ValueError"),("two parts",{"uploads":{"part_urls":["https://a.example/1","https://a.example/2"]}},"ValueError"),("no expiry",{"uploads":{"expires_at":None}},"ValueError"),

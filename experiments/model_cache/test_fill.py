@@ -1,4 +1,4 @@
-import contextlib, hashlib, io, json, os, sys, tempfile, unittest, urllib.error
+import contextlib, hashlib, io, json, os, sys, tempfile, unittest, unittest.mock, urllib.error
 from pathlib import Path
 from unittest.mock import patch
 import cache, fill, stage_lium as s
@@ -43,6 +43,18 @@ class FillTests(unittest.TestCase):
             self.assertFalse(self.manifest().exists());__import__("shutil").rmtree(self.root/"models")
         (self.root/"models").mkdir()
         with self.assertRaisesRegex(fill.Stop,"not new"):self.run_fill()
+    def test_small_write_fails_before_any_download(self):
+        opener=unittest.mock.Mock()
+        (self.root/"fill-probe.txt").write_text("someone else's")
+        with self.assertRaisesRegex(fill.Stop,"small write to the volume failed: FileExistsError"):self.run_fill(opener)
+        self.assertEqual((self.root/"fill-probe.txt").read_text(),"someone else's");(self.root/"fill-probe.txt").unlink()
+        for name,change,text in [("no fsync",{"fsync":OSError},"failed: OSError"),("still listed",{"listdir":lambda p:["fill-probe.txt"]},"still on the volume"),("other bytes",{"urandom":None},"differs")]:
+            with self.subTest(name=name):
+                if name=="other bytes":patcher=patch.object(Path,"read_bytes",return_value=b"x")
+                else:k,v=next(iter(change.items()));patcher=patch.object(fill.os,k,side_effect=v)
+                with patcher,self.assertRaisesRegex(fill.Stop,text):self.run_fill(opener)
+            (self.root/"fill-probe.txt").unlink(missing_ok=True)
+        opener.assert_not_called();self.run_fill();self.assertEqual(sorted(p.name for p in self.root.iterdir()),["models"])
     def test_slow_pod_stops_after_the_warm_up(self):
         now=[0.0]
         with patch.object(fill.time,"monotonic",side_effect=lambda:now[0]):
@@ -71,7 +83,7 @@ class SealTests(unittest.TestCase):
     """create_for_pod(), a pod's report, then seal()."""
     def setUp(self):
         d=tempfile.TemporaryDirectory();self.addCleanup(d.cleanup);self.dir=Path(d.name);(self.dir/"results").mkdir();(self.dir/"pins.json").write_text(json.dumps(PINS))
-        plan=cache.manifest(ROWS);body=json.dumps(plan,sort_keys=True,separators=(",",":")).encode();self.row=record();self.pods=[];self.files=(404,)
+        plan=cache.manifest(ROWS);body=json.dumps(plan,sort_keys=True,separators=(",",":")).encode();self.row=record();self.pods=[];self.files=None
         for name,value in (("RECEIPT",self.dir/"r.json"),("FILLED",self.dir/"results"),("PINS",self.dir/"pins.json"),("scoped_pins",lambda:(ROWS,plan)),("verify_tariff",lambda:.000014),("api",self.api)):
             x=patch.object(s,name,value);x.start();self.addCleanup(x.stop)
         x=patch.object(s.time,"sleep");x.start();self.addCleanup(x.stop)
@@ -82,31 +94,30 @@ class SealTests(unittest.TestCase):
         if path=="/volumes":return [self.row] if self.made and self.row else []
         if path=="/pods":return self.pods
         if "/files?" in path:
-            self.assertIs(key,UP)
+            self.assertIs(key,READ)
             if self.files==(404,):raise s.HTTPFailure(404,"volume API GET /volumes/{id}/files","volume_not_found")
             return {"files":[{"name":n,"size":b} for n,b in self.files.items()]}
         raise AssertionError((method,path))
     def sealed(self):
-        (self.dir/"results/controller.json").write_text(json.dumps(self.pod));(self.dir/"results/fill-report.json").write_text(json.dumps(self.report));return s.seal(UP,READ,"123")
-    def test_ready_receipt_with_and_without_the_listing(self):
-        for files,word in (((404,),"unavailable"),(self.sizes,"sizes_match")):
-            self.made=False;self.files=files;made=s.create_for_pod(UP,READ,"123");self.assertEqual((made["state"],made["fill"]),("uploading","pod"))
-            r=self.sealed();self.assertEqual((r["state"],r["filled_by"],r["file_listing"],r["total_bytes"]),("ready","pod",word,self.report["total_bytes"]));self.assertEqual(json.loads((self.dir/"r.json").read_text()),r)
+        (self.dir/"results/controller.json").write_text(json.dumps(self.pod));(self.dir/"results/fill-report.json").write_text(json.dumps(self.report));return s.seal(READ,"123")
+    def test_ready_needs_the_exact_listing(self):
+        self.files=self.sizes;made=s.create_for_pod(UP,READ,"123");self.assertEqual((made["state"],made["fill"],made["max_total_usd"]),("uploading","pod",.28))
+        r=self.sealed();self.assertEqual((r["state"],r["filled_by"],r["total_bytes"]),("ready","pod",self.report["total_bytes"]));self.assertEqual(json.loads((self.dir/"r.json").read_text()),r)
     def test_anything_else_is_a_failed_receipt(self):
         def late(k,v):return lambda:setattr(self,k,v)
         cases=[("pod not removed",lambda:self.pod.update(cleanup="unknown")),("pod failed",lambda:self.pod.update(state="partial_or_failure")),("other run",lambda:self.pod.update(pod_name="cache-fill-9")),("other bytes",lambda:self.report["objects"][0].update(sha256="0"*64)),("fewer files",lambda:self.report["objects"].pop()),("failed fill",lambda:self.report.update(state="failed")),
-               ("volume gone",late("row",None)),("still attached",late("pods",[{"id":"p","volume":{"id":VID}}])),("listed with another size",lambda:setattr(self,"files",{n:1 for n in self.sizes}))]
+               ("volume gone",late("row",None)),("still attached",late("pods",[{"id":"p","volume":{"id":VID}}])),("listing answers 404",late("files",(404,))),("one file not listed",lambda:self.files.popitem()),("listed with another size",lambda:setattr(self,"files",{n:1 for n in self.sizes}))]
         for name,change in cases:
             with self.subTest(name=name):
-                self.doCleanups();self.setUp();s.create_for_pod(UP,READ,"123");change()
+                self.doCleanups();self.setUp();self.files=dict(self.sizes);s.create_for_pod(UP,READ,"123");change()
                 with self.assertRaises((ValueError,RuntimeError)):self.sealed()
                 rec=json.loads((self.dir/"r.json").read_text());self.assertEqual((rec["state"],rec["failed_in"],rec["volume_id"]),("failed","uploading",VID))
     def test_context_binds_the_sentence_to_the_gpu(self):
-        say="fill Qwen4 cache RTX 3060 secure 1h max $0.20 volume 7d max $0.08"
+        say="fill Qwen4 cache RTX 3060 secure 1h max $0.20 volume 7d max $0.08 total max $0.28"
         env={"GITHUB_REPOSITORY":"ILayZ/gpu-lab","GITHUB_REF":"refs/heads/main","GITHUB_WORKFLOW_REF":"ILayZ/gpu-lab/.github/workflows/model-cache-stage.yml@refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_ACTOR":"ILayZ","GITHUB_TRIGGERING_ACTOR":"ILayZ","GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","FILL_GPU":"RTX 3060","FILL_TIER":"secure","CONFIRM":say}
-        up={"LIUM_API_KEY":"a","LIUM_CACHE_ACCOUNT_READ_KEY":"b"};down={"LIUM_CACHE_MANAGE_KEY":"c","LIUM_CACHE_ACCOUNT_READ_KEY":"b"}
-        for action,keys in (("create",up),("seal",up),("cleanup-failed",down)):
-            with patch.dict(os.environ,env|keys,clear=True):self.assertEqual(s.checked_context(action)[2],"123")
+        up={"LIUM_API_KEY":"a","LIUM_CACHE_ACCOUNT_READ_KEY":"b"};read={"LIUM_CACHE_ACCOUNT_READ_KEY":"b"};down={"LIUM_CACHE_MANAGE_KEY":"c","LIUM_CACHE_ACCOUNT_READ_KEY":"b"}
+        for action,keys in (("create",up),("seal",read),("cleanup-failed",down)):
+            with patch.dict(os.environ,env|keys,clear=True):self.assertEqual(s.checked_context(action)[-1],"123")
             for wrong in ({"FILL_GPU":"RTX 4090"},{"FILL_TIER":"spot"},{"CONFIRM":s.CONFIRM_STAGE}):
                 with patch.dict(os.environ,env|keys|wrong,clear=True),self.assertRaises(ValueError):s.checked_context(action)
         with patch.dict(os.environ,env|up,clear=True),self.assertRaises(ValueError):s.checked_context("stage")

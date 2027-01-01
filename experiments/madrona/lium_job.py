@@ -1846,7 +1846,7 @@ def configure_cache_fill():
     RESULTS, REMOTE = HERE / "results", "/tmp/cache-fill"
     MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN = .20, 16, 12, 60, 300
     TARGET_MINUTES, TARGET_TIER, MAX_RENT_ATTEMPTS = 60, tier, 1
-    CONFIRM = f"fill Qwen4 cache {gpu} {tier} 1h max $0.20 volume 7d max $0.08"
+    CONFIRM = f"fill Qwen4 cache {gpu} {tier} 1h max $0.20 volume 7d max $0.08 total max $0.28"
     QUOTE_CONFIRM = f"quote only Qwen4 cache fill {gpu} {tier} 1h max $0.20"
 
 

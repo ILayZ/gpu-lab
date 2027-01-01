@@ -87,22 +87,23 @@ else fails at once. Uploads start once, after that 200. The receipt records
 one of `route_missing`, `volume_not_found`, `unclassified`; provider text is
 never copied.
 
-**Three credentials, one job each.** `ROLES` in `stage_lium.py` lists every
+**Two keys, three roles.** `ROLES` in `stage_lium.py` lists every
 request the program can send:
 
-| Key | Secret | Requests | Where |
+| Role | Secret | Requests | Where |
 |---|---|---|---|
-| upload | `LIUM_API_KEY` (Rent) | create a volume, list its files, start an upload | job `stage` |
-| read | `LIUM_CACHE_ACCOUNT_READ_KEY` (Read, whole account) | list volumes, list pods | all three jobs |
+| upload | `LIUM_CACHE_MANAGE_KEY` (Manage, whole account) | create a volume, start an upload | job `stage` |
+| read | `LIUM_CACHE_ACCOUNT_READ_KEY` (Read, whole account) | list volumes, their files and pods | all three jobs |
 | manage | `LIUM_CACHE_MANAGE_KEY` (Manage) | DELETE one volume | jobs `cleanup`, `purge` |
 
 Lium's Manage scope can also change or delete other pods of the account, so that
-key exists only in the protected environment `lium-cache-management` and the
-code can send nothing but `DELETE /volumes/{id}` with it. A job that finds a
-Lium secret it does not need stops. The code cannot check that the read key
+key exists only in the protected environment `lium-cache-management`. In job
+`stage` the code can only create a volume and start uploads with it, in
+`cleanup` and `purge` only send `DELETE /volumes/{id}`. A job that finds a Lium
+secret it does not need, the rental key included, stops. The code cannot check that the read key
 really sees the whole account; that was checked once in the dashboard.
 
-`cleanup` runs after a failed or cancelled `stage`. It gets the receipt without
+`cleanup` runs after every `probe` and after a failed or cancelled `stage`. It gets the receipt without
 keys and deletes at most once, and only the volume whose ID, name, description,
 run and exact creation time match and that no pod of the account uses. Only a
 receipt still in state `checking`, written before the create request, proves that
@@ -113,7 +114,21 @@ records `unconfirmed` with the reason in `cache-cleanup.json` and asks the owner
 to look in the dashboard. Run 53035080283 used both keys: the failed volume was
 deleted and the owner's dashboard showed nothing left.
 
-**A few bytes first.** Both failed runs asked an empty new volume for its files
+**Key visibility is not the reason for the 404.** Lium's volume page asks for
+account-wide pod visibility, and runs 52963457725, 53035080283 and 53107491973
+used the rental key that sees only its own pods. Probe run 53113852692 used the
+Manage key with account-wide visibility for creation and upload and got the same
+404 "volume not found". The volume was deleted. Waiting longer before the upload
+and the listing with the Read key are untested.
+
+**Probe run.** Action `probe` with the sentence `probe Lium volume upload 60
+bytes max $0.01 then delete` does only the first part of `stage`: one new volume,
+one 60 byte file, its exact size in the listing. It reads no weights, its receipt
+ends as `probed`, which no consumer accepts, and `cleanup` deletes the volume
+after success as well as after failure. It tests the same keys and requests the
+real run uses, creation included.
+
+**A few bytes first.** The first two failed runs asked an empty new volume for its files
 and got only 404, so no upload was ever tried. Now `stage` uploads
 `upload-probe.txt` next to the weights and waits up to 60 seconds until the
 listing shows exactly that file and no folder. Then the volume's identity and
@@ -129,38 +144,40 @@ with field names and words from fixed lists.
 
 ## Filling the volume from a rented pod
 
-Three runs could not use Lium's file API for a listed volume: 404 "Volume not
-found" (last one 53107491973). The documented way is a pod with the volume at
+Four runs could not use Lium's file API for a listed volume: 404 "Volume not
+found" (last one 53113852692). The documented way is a pod with the volume at
 `/mnt`, so action `fill` does that:
 
-1. `stage_lium.py create` makes the empty volume, as before.
-2. `lium_job.py --cache-fill` rents one cheap pod with this volume and no other,
+1. A free quote. Without a usable pod nothing is created.
+2. `stage_lium.py create` makes the empty volume, with the rental key.
+3. `lium_job.py --cache-fill` rents one cheap pod with this volume and no other,
    with the same quote, identity, price, time limit and removal checks as every
-   other rental here. The pod gets no credential.
-3. `fill.py` on the pod requires a real mount and an empty `models` folder,
-   downloads the three pinned files, hashes every byte while writing, re-reads
-   both ends and writes the manifest last. After 90 seconds it stops if the
-   measured speed cannot finish in time.
-4. The pod is removed. `stage_lium.py seal` compares its report with the pins,
-   checks that no pod of the account uses the volume and writes `ready`. If
-   Lium's file listing answers, sizes must match; a 404 is recorded as
-   `file_listing: unavailable`.
-5. Any failure leaves `failed`, and the separate `cleanup` job deletes the volume.
-
-The Qwen4 job accepts a missing listing only for such a volume and still hashes
-every byte on its own pod before use.
+   other rental here. Right before the quote and the rent request it reads with
+   the account-wide Read key that the volume is this run's and that no pod of the
+   account uses it. The pod gets no credential.
+4. `fill.py` on the pod requires a real mount and an empty `models` folder,
+   writes, re-reads and removes 512 bytes, and only then downloads the three
+   pinned files. It hashes every byte while writing, re-reads both ends and
+   writes the manifest last. After 90 seconds it stops if the measured speed
+   cannot finish in time.
+5. The pod is removed. `stage_lium.py seal` compares its report with the pins,
+   checks that no pod of the account uses the volume and requires Lium's file
+   listing with the exact sizes. Any other answer, a 404 included, never becomes
+   `ready`.
+6. Any failure leaves `failed`, and the separate `cleanup` job deletes the volume.
 
 | Action | Confirmation |
 |---|---|
 | `fill-quote` (free, creates nothing) | `quote only Qwen4 cache fill RTX 3060 secure 1h max $0.20` |
-| `fill` | `fill Qwen4 cache RTX 3060 secure 1h max $0.20 volume 7d max $0.08` |
+| `fill` | `fill Qwen4 cache RTX 3060 secure 1h max $0.20 volume 7d max $0.08 total max $0.28` |
 
-Limits: price at most $0.20/hour, one rental, provider end after one hour,
+Worst case $0.28: $0.20 rental and $0.08 storage. Limits: price at most $0.20/hour, one rental, provider end after one hour,
 removal scheduled at 54 minutes, at least 300 Mbps advertised in both directions.
-Not proven before a real run: that the mount keeps a 28 GB file, its speed, and
-that closing a file means the bytes are stored. Lium's volume page promises free
-reads for new volumes while its blog speaks of a transfer charge, so get the
-rate confirmed before 33 GB are read back. Owner approval is needed each time.
+Not proven before a real run: that the mount keeps a 28 GB file, its speed,
+that closing a file means the bytes are stored, and that the file listing works
+after a pod has written. If it does not, the rental is spent without a usable
+volume. Lium's volume page (31 December) says reads and writes
+are free for volumes created since 30 December; no bill confirms it yet. Owner approval is needed each time.
 
 ## Notes for every live run
 

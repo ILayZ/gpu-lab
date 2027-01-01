@@ -12,6 +12,7 @@ MODEL="ggml-org/Qwen4-35B-A3B-GGUF"
 REV="3491e7cd686ae33d406931faf76db98fc6cb9c06"
 TOTAL=32_897_838_496
 CONFIRM_STAGE="stage Qwen4 cache 7d max $0.08 no GPU"
+CONFIRM_PROBE="probe Lium volume upload 60 bytes max $0.01 then delete"
 RECEIPT=Path(__file__).parent/"cache-receipt.json"
 CLEANUP_RECEIPT=Path(__file__).parent/"cache-cleanup.json"
 FILLED=Path(__file__).parent/"results"  # what the fill controller saved
@@ -91,10 +92,12 @@ class Key:
         require(role in ROLES and isinstance(secret,str) and bool(secret),"protected key missing")
         self.role=role;self.secret=secret
     def __repr__(self):return f"Key({self.role})"
-# Every request this program may send, by credential. No rent, no pod change,
-# no payment, no keys. "read" must be a key that sees the whole account.
-ROLES={"upload":{"POST /volumes","GET /volumes/{id}/files","POST /volumes/{id}/uploads"},
-       "read":{"GET /volumes","GET /pods"},
+# Every request this program may send, by role. No rent, no pod change, no
+# payment, no keys. Lium's volume page asks for a key with account-wide pod
+# visibility to list files, and also for Rent or Manage to upload. The rental
+# key sees only its own pods, the likely reason for the 404 of three runs.
+ROLES={"upload":{"POST /volumes","POST /volumes/{id}/uploads"},
+       "read":{"GET /volumes","GET /pods","GET /volumes/{id}/files"},
        "manage":{"DELETE /volumes/{id}"}}
 
 def api(key,path,method="GET",body=None,until=None):
@@ -232,7 +235,7 @@ def upload_small(key,vid,path,body,deadline):
     require(isinstance(plan,dict) and plan.get("path")==path and plan.get("complete_url") is None and isinstance(plan.get("part_urls"),list) and len(plan["part_urls"])==1 and parse_time(plan.get("expires_at"))>now(),"invalid small file presign")
     bounded_put(plan,deadline,plan["part_urls"][0],body)
 
-def wait_listed(upload,read,rec,path,size):
+def wait_listed(read,rec,path,size):
     """Read-only wait until the uploaded probe is listed with its exact size.
 
     Runs 52963457725 and 53035080283 asked an empty new volume for its files
@@ -245,7 +248,7 @@ def wait_listed(upload,read,rec,path,size):
     while True:
         rec["ready_polls"]+=1
         try:
-            d=api(upload,f"/volumes/{rec['volume_id']}/files?"+urllib.parse.urlencode({"prefix":path.rsplit("/",1)[0]+"/","limit":1000}),until=until)
+            d=api(read,f"/volumes/{rec['volume_id']}/files?"+urllib.parse.urlencode({"prefix":path.rsplit("/",1)[0]+"/","limit":1000}),until=until)
             require(isinstance(d,dict) and isinstance(d.get("files"),list) and not d.get("next_cursor"),"incomplete listing")
             require(time.monotonic()<until,"probe listed too late, no weights uploaded")
             # Both lists are required by the provider schema. Every weight has its
@@ -312,7 +315,7 @@ def recording(rec):
     except BaseException as e:
         rec["failed_in"]=rec["state"];rec["state"]="failed";rec["error"]=safe_error(e);write_receipt(rec);raise
 
-def new_volume(upload,read,run,extra=None):
+def new_volume(upload,read,run,extra=None,weights=True):
     """Create one empty volume; returns its receipt, the objects and the manifest."""
     # "checking" is the proof that no create request was sent: it changes to
     # "requesting" on disk before the POST.
@@ -325,7 +328,7 @@ def new_volume(upload,read,run,extra=None):
     require(not any(x["name"]==VOLUME_NAME for x in listing(read,None)),"cache name already exists, no creation")
     require(isinstance(api(read,"/pods"),list),"account-wide pod listing unavailable, no creation")
     rec={"name":VOLUME_NAME,"description":description(run),
-         "requested_at":now().isoformat(),"source_run":run,"max_bytes":TOTAL+65536,"max_cost_usd":.08,"new_volume_gb_hour_price_usd":rate,"tariff_basis":"new volume per official docs and public shared-config; response has no backend field","state":"requesting"}|(extra or {})
+         "requested_at":now().isoformat(),"source_run":run,"max_bytes":TOTAL+65536 if weights else len(PROBE),"max_cost_usd":.08 if weights else .01,"new_volume_gb_hour_price_usd":rate,"tariff_basis":"new volume per official docs and public shared-config; response has no backend field","state":"requesting"}|(extra or {})
     write_receipt(rec)
     # One create POST only. The separate cleanup job removes an incomplete upload.
     with recording(rec):
@@ -338,19 +341,23 @@ def new_volume(upload,read,run,extra=None):
         require_detached(read,row);require(verify_tariff()==rate,"tariff changed before upload");rec["expires_at"]=(parse_time(row["created_at"])+dt.timedelta(days=7)).isoformat();rec["state"]="uploading";rec["objects"]=[];write_receipt(rec)
     return rec,rows,body
 
-def stage(upload,read,run):
-    rec,rows,body=new_volume(upload,read,run)
+def stage(upload,read,run,weights=True):
+    """Create one volume and fill it; weights=False stops after the probe file."""
+    rec,rows,body=new_volume(upload,read,run,weights=weights)
     with recording(rec):
         deadline=time.monotonic()+45*60;vid=rec["volume_id"]
         # A few bytes first, next to the weights: 33 GB start only after the
         # whole path works. It stays on the volume, outside the manifest.
         probe=f"models/{MODEL}/{REV}/upload-probe.txt";rec["probe"]={"path":probe,"bytes":len(PROBE),"step":"upload"};write_receipt(rec)
         upload_small(upload,vid,probe,PROBE,deadline);rec["probe"]["step"]="listing";write_receipt(rec)
-        wait_listed(upload,read,rec,probe,len(PROBE));rec["probe"]["step"]="listed";write_receipt(rec)
+        wait_listed(read,rec,probe,len(PROBE));rec["probe"]["step"]="listed";write_receipt(rec)
         # The wait can take a minute: same volume and still nobody else's?
         row=find_owned(read,rec)
         if row is None or row["created_at"]!=rec["created_at"]:raise UploadStopped("volume changed during the probe, no weights uploaded")
         require_detached(read,row)
+        if not weights:
+            # Never "ready": no consumer takes it, and the cleanup job deletes it.
+            rec["stored_bytes"]=len(PROBE);rec["state"]="probed";write_receipt(rec);return rec
         for o in rows:
             require(time.monotonic()<deadline,"upload deadline")
             # No "absent" question here: every weight has its own folder, and an
@@ -359,20 +366,20 @@ def stage(upload,read,run):
             plan=api(upload,f"/volumes/{vid}/uploads","POST",{"path":o.path,"size_bytes":o.size})
             part,_,_=upload_plan(o,plan)
             t=time.monotonic();receipt=verified_upload(o,RangeReader(o,part,deadline,plan),plan,put=lambda url,data:bounded_put(plan,deadline,url,data),complete=lambda url,data:(presign_guard(plan,deadline),complete(url,data)),deadline=deadline)
-            receipt["seconds"]=time.monotonic()-t;check_file(upload,vid,o.path,o.size);rec["objects"].append(receipt);write_receipt(rec)
+            receipt["seconds"]=time.monotonic()-t;check_file(read,vid,o.path,o.size);rec["objects"].append(receipt);write_receipt(rec)
             print(f"Verified {o.name}: {o.size} bytes",flush=True)
         path=f"models/{MODEL}/{REV}/manifest.json"
         require(time.monotonic()<deadline,"upload deadline")
-        check_file(upload,vid,path,len(body),absent=True)
-        upload_small(upload,vid,path,body,deadline);check_file(upload,vid,path,len(body))
+        check_file(read,vid,path,len(body),absent=True)
+        upload_small(upload,vid,path,body,deadline);check_file(read,vid,path,len(body))
         rec["manifest_path"]=path;rec["manifest_sha256"]=hashlib.sha256(body).hexdigest();rec["total_bytes"]=TOTAL+len(body);rec["stored_bytes"]=TOTAL+len(body)+len(PROBE);rec["state"]="ready";write_receipt(rec)
         return rec
 
 def create_for_pod(upload,read,run):
     """An empty volume that a rented pod will fill instead of the upload API."""
-    return new_volume(upload,read,run,{"fill":"pod"})[0]
+    return new_volume(upload,read,run,{"fill":"pod","max_total_usd":.28})[0]
 
-def seal(upload,read,run):
+def seal(read,run):
     """After the fill pod is gone: turn its verified report into a ready receipt."""
     rec=load_receipt(run);require(rec is not None and rec.get("state")=="uploading" and rec.get("fill")=="pod","no volume of this fill")
     with recording(rec):
@@ -384,15 +391,10 @@ def seal(upload,read,run):
         row=poll_owned(read,rec)
         if row is None or row["created_at"]!=rec["created_at"]:raise UploadStopped("volume changed during the fill")
         require_detached(read,row)
-        # The pod wrote and hashed the bytes. Lium's own listing is a second
-        # witness where it works; it answered 404 for volumes that exist.
-        sizes={o["path"]:o["bytes"] for o in report["objects"]}|{report["manifest_path"]:report["total_bytes"]-sum(o["bytes"] for o in report["objects"])}
-        try:
-            for path,size in sizes.items():check_file(upload,rec["volume_id"],path,size)
-            rec["file_listing"]="sizes_match"
-        except HTTPFailure as e:
-            if e.status!=404:raise
-            rec["file_listing"]="unavailable"
+        # The pod wrote and hashed the bytes, Lium's listing is the independent
+        # witness. Without it, a 404 included, the volume never becomes ready.
+        for path,size in ({o["path"]:o["bytes"] for o in report["objects"]}|{report["manifest_path"]:report["total_bytes"]-sum(o["bytes"] for o in report["objects"])}).items():check_file(read,rec["volume_id"],path,size)
+        require(report["total_bytes"]<=rec["max_bytes"],"more bytes than the cap")
         rec|={"filled_by":"pod","objects":report["objects"],"manifest_path":report["manifest_path"],"manifest_sha256":report["manifest_sha256"],"total_bytes":report["total_bytes"],"stored_bytes":report["total_bytes"],"state":"ready"}
         write_receipt(rec)
     return rec
@@ -427,7 +429,7 @@ def cleanup_failed(read,manage,run):
         # A lost receipt or an empty listing cannot rule out a created volume.
         if rec is None:raise ManualDeletion("no staging receipt arrived, a volume may exist")
         if rec.get("state")=="checking":return "nothing_created"
-        # Even a "ready" volume of a failed run goes: consumers accept only a
+        # A probe volume always goes. Even a "ready" volume of a failed run goes: consumers accept only a
         # successful run, so it would cost money and never be used.
         result["volume_id"]=rec.get("volume_id")
         return delete_owned(read,manage,rec)
@@ -448,30 +450,38 @@ def purge(read,manage,vid,source_run):
     return recorded({"source_run":source_run,"volume_id":vid},work)
 
 # Which secrets each action gets. Any other Lium secret in the environment is
-# refused, so a wrong workflow cannot quietly widen a job.
-SECRETS={"upload":"LIUM_API_KEY","read":"LIUM_CACHE_ACCOUNT_READ_KEY","manage":"LIUM_CACHE_MANAGE_KEY"}
-NEEDS={"stage":("upload","read"),"create":("upload","read"),"seal":("upload","read"),"cleanup-failed":("read","manage"),"purge":("read","manage")}
+# refused, so a wrong workflow cannot quietly widen a job. Upload and deletion
+# share one key, but a job gets only the role it needs and never both. The fill
+# creates its volume with the rental key it has anyway, so that the job with a
+# rented pod never holds the key that can delete.
+RENTAL_KEY="LIUM_API_KEY";READ_KEY="LIUM_CACHE_ACCOUNT_READ_KEY";MANAGE_KEY="LIUM_CACHE_MANAGE_KEY"
+SECRETS=(RENTAL_KEY,READ_KEY,MANAGE_KEY)
+NEEDS={"stage":(("upload",MANAGE_KEY),("read",READ_KEY)),"probe":(("upload",MANAGE_KEY),("read",READ_KEY)),
+       "create":(("upload",RENTAL_KEY),("read",READ_KEY)),"seal":(("read",READ_KEY),),
+       "cleanup-failed":(("read",READ_KEY),("manage",MANAGE_KEY)),"purge":(("read",READ_KEY),("manage",MANAGE_KEY))}
 def checked_context(action,vid=None,source_run=None):
     env=os.environ
     require(env.get("GITHUB_REPOSITORY")=="ILayZ/gpu-lab" and env.get("GITHUB_REF")=="refs/heads/main" and env.get("GITHUB_WORKFLOW_REF")=="ILayZ/gpu-lab/.github/workflows/model-cache-stage.yml@refs/heads/main","protected main workflow only")
     require(env.get("GITHUB_EVENT_NAME")=="workflow_dispatch" and env.get("GITHUB_ACTOR")=="ILayZ" and env.get("GITHUB_TRIGGERING_ACTOR")=="ILayZ" and env.get("GITHUB_RUN_ATTEMPT")=="1","first owner dispatch only")
-    filling=f"fill Qwen4 cache {env.get('FILL_GPU')} {env.get('FILL_TIER')} 1h max $0.20 volume 7d max $0.08"
-    expected=filling if action in ("create","seal") or action=="cleanup-failed" and env.get("FILL_GPU") else CONFIRM_STAGE if action in ("stage","cleanup-failed") else f"delete Qwen4 cache {vid} source run {source_run}"
-    require(env.get("CONFIRM")==expected,"explicit confirmation required")
+    filling=f"fill Qwen4 cache {env.get('FILL_GPU')} {env.get('FILL_TIER')} 1h max $0.20 volume 7d max $0.08 total max $0.28"
+    expected={"stage":(CONFIRM_STAGE,),"probe":(CONFIRM_PROBE,),"create":(filling,),"seal":(filling,),
+              "cleanup-failed":(filling,) if env.get("FILL_GPU") else (CONFIRM_STAGE,CONFIRM_PROBE)}.get(action,(f"delete Qwen4 cache {vid} source run {source_run}",))
+    require(env.get("CONFIRM") in expected,"explicit confirmation required")
     run=env.get("GITHUB_RUN_ID","");require(re.fullmatch(r"[0-9]+",run) is not None,"invalid run")
-    require(not any(env.get(name) for role,name in SECRETS.items() if role not in NEEDS[action]),"unexpected credential for this action")
-    keys=[Key(role,env.get(SECRETS[role])) for role in NEEDS[action]]
+    require(not any(env.get(name) for name in set(SECRETS)-{name for _,name in NEEDS[action]}),"unexpected credential for this action")
+    keys=[Key(role,env.get(name)) for role,name in NEEDS[action]]
     require(len({k.secret for k in keys})==len(keys),"credentials must be separate")
     return *keys,run
 if __name__=="__main__":
-    p=argparse.ArgumentParser();p.add_argument("action",choices=("stage","create","seal","cleanup-failed","purge"));p.add_argument("--volume-id");p.add_argument("--source-run");a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument("action",choices=tuple(NEEDS));p.add_argument("--volume-id");p.add_argument("--source-run");a=p.parse_args()
     try:
         vid=canonical_uuid(a.volume_id) if a.action=="purge" else None
-        first,second,run=checked_context(a.action,vid,a.source_run)
-        if a.action=="create":print(f"Empty volume created: {create_for_pod(first,second,run)['volume_id']}")
-        elif a.action in ("stage","seal"):r=(stage if a.action=="stage" else seal)(first,second,run);print(f"Cache ready: {r['volume_id']}, {r['total_bytes']} bytes, expires {r['expires_at']}")
-        elif a.action=="cleanup-failed":print(cleanup_failed(first,second,run)["cleanup"])
-        else:print(purge(first,second,vid,a.source_run)["cleanup"])
+        *keys,run=checked_context(a.action,vid,a.source_run)
+        if a.action=="create":print(f"Empty volume created: {create_for_pod(*keys,run)['volume_id']}")
+        elif a.action in ("stage","seal"):r=(stage if a.action=="stage" else seal)(*keys,run);print(f"Cache ready: {r['volume_id']}, {r['total_bytes']} bytes, expires {r['expires_at']}")
+        elif a.action=="probe":r=stage(*keys,run,weights=False);print(f"Probe of {r['stored_bytes']} bytes uploaded and listed; the cleanup job deletes the volume")
+        elif a.action=="cleanup-failed":print(cleanup_failed(*keys,run)["cleanup"])
+        else:print(purge(*keys,vid,a.source_run)["cleanup"])
     except Exception as e:
         # Never print presigned URLs/keys or remote error body.
         print("Cache job failed:",type(e).__name__,str(e) if isinstance(e,(HTTPFailure,ManualDeletion,UploadStopped)) else "check bounded receipt",file=sys.stderr)

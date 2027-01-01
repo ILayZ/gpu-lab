@@ -86,10 +86,21 @@ def copy(obj,dst,progress,opener=open_range):
         f.seek(max(0,obj.size-EDGE));need(f.read()==tail,"file end on the volume differs")
     return {"path":obj.path,"bytes":obj.size,"sha256":obj.digest,"seconds":round(time.monotonic()-t,1)}
 
+def small_write(root):
+    """A few bytes there and back before 33 GB: the mount must really store files."""
+    path=root/"fill-probe.txt";body=os.urandom(512)
+    try:
+        with os.fdopen(os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o644),"wb") as f:f.write(body);f.flush();os.fsync(f.fileno())
+        same=path.read_bytes()==body
+        path.unlink()
+    except OSError as e:raise Stop(f"small write to the volume failed: {type(e).__name__}") from None
+    need(same,"small file on the volume differs");need(not path.exists() and path.name not in os.listdir(root),"small file is still on the volume")
+
 def fill(cache,pins,root,deadline,event,opener=open_range):
     rows=cache.read_plan(pins);plan=cache.manifest(rows)
     base=root/"models"
     need(not base.exists() and not base.is_symlink(),"volume is not new")
+    small_write(root);event("small_write")
     progress=Progress(plan["total_bytes"],deadline-RESERVE_S,event);objects=[]
     for o in rows:
         event("file",name=o.name,bytes=o.size)
