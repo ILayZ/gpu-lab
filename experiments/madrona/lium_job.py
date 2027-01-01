@@ -61,11 +61,13 @@ POD_PREFIX = "madrona-bench-"
 PACKAGE_FILES = ("run.sh", "bench.py", "nvrtc_probe.py")
 RUN_MODE = "gpu"
 FILL_RESULTS = {"fill-report.json", "events.jsonl"}
-QWEN_BOOT_MINUTES = 8  # the image is on the node or promised within IMAGE_START_S
+QWEN_BOOT_MINUTES = 8  # the image is already on the node
+BIREFNET_BOOT_MINUTES, BIREFNET_WORK_S, BIREFNET_CLEANUP_S = 5, 240, 180
 IMAGE_START_S = 120  # longest start the provider may estimate
 IMAGE_BYTES = 6491891139
-# An image that is not on the node is refused unless this launch names the
-# owner's exception: workflow input, environment and confirmation sentence.
+# An image that is not on the node is refused. The owner allowed one BiRefNet
+# run without it; such a launch names the exception in the workflow input, the
+# environment and the confirmation sentence. No other workload can.
 IMAGE_START_CHOICES = ("cached only", "owner exception 120s")
 IMAGE_EXCEPTION = False
 QWEN_NODES = 10  # free questions, three requests each
@@ -710,14 +712,13 @@ def image_answer(estimate):
     return {"cached":flag("is_cached_template"),"estimated_s":seconds if finite_number(seconds) else None,
             "slow_node":flag("is_slow_machine"),"expected_size":estimate.get("docker_image_size")==6491891139}
 
-def boot_limit_s():
-    return 60*(5 if WORKLOAD=="birefnet" else QWEN_BOOT_MINUTES)
-
 def image_exception(offer, seconds):
     """What the exception costs at most: the pull is paid and bounded by the boot limit."""
-    return {"name":f"{WORKLOAD} image start, owner 2027-01-01","image_cached":False,"paid_transfer_bytes":IMAGE_BYTES,
-            "estimated_seconds":seconds,"limit_seconds":IMAGE_START_S,"slow_node":False,"boot_limit_seconds":boot_limit_s(),
-            "max_start_usd":round(offer["selected_price"]*boot_limit_s()/3600,4)}
+    boot=BIREFNET_BOOT_MINUTES*60
+    return {"name":"one BiRefNet rental, owner 2027-01-01","image_cached":False,"paid_transfer_bytes":IMAGE_BYTES,
+            "estimated_seconds":seconds,"limit_seconds":IMAGE_START_S,"slow_node":False,"boot_limit_seconds":boot,
+            "max_start_usd":round(offer["selected_price"]*boot/3600,4),
+            "max_rental_usd":offer["selected_price"]}  # the provider removes the pod after an hour at the latest
 
 def allow_image_exception():
     """Read this launch's choice; the default is strict."""
@@ -726,7 +727,7 @@ def allow_image_exception():
     if choice not in IMAGE_START_CHOICES:raise SystemExit("unknown image start choice; no rent")
     IMAGE_EXCEPTION=choice==IMAGE_START_CHOICES[1]
     if IMAGE_EXCEPTION:
-        if TARGET_TIER!="secure":raise SystemExit("image start exception is for secure nodes only; no rent")
+        if WORKLOAD!="birefnet" or TARGET_TIER!="secure":raise SystemExit("image start exception is for secure BiRefNet only; no rent")
         CONFIRM+=" image exception 120s";QUOTE_CONFIRM+=" image exception 120s"
 
 def allocation_answer(allocation, gpu_count):
@@ -763,7 +764,7 @@ def verify_cached_image(offer, key, receipt, end=None):
     q=urllib.parse.urlencode({"template_id":TEMPLATE,"executor_id":offer["id"]})
     estimate=api("/executors/deployment-estimate?"+q,key=key,**call_time(end))
     cached=estimate.get("is_cached_template") if isinstance(estimate,dict) else None
-    known=cached is True or cached is False and IMAGE_EXCEPTION
+    known=cached is True or cached is False and IMAGE_EXCEPTION and WORKLOAD=="birefnet"
     if not known or estimate.get("docker_image_size")!=6491891139 or not finite_number(estimate.get("estimated_seconds")) or not 0<=estimate["estimated_seconds"]<=IMAGE_START_S or estimate.get("is_slow_machine") is not False:
         if receipt is not None:receipt["image_preflight"]={"mode":"cache_not_verified","image_bytes":6491891139,"matches_default":default,"provider_answer":image_answer(estimate)}
         raise RuntimeError("6.49GB template not verified cached; no rent")
@@ -861,8 +862,10 @@ def exact_quotes():
 
 def secure_birefnet_node_quote(matching,key,receipt,receipt_path=None):
     chosen,cache,info=secure_node_quotes(matching,key,receipt,receipt_path)[0]
-    if receipt is not None:receipt.update(image_preflight=cache,exact_node_quote=info)
+    receipt={} if receipt is None else receipt
+    receipt.update(image_preflight=cache,exact_node_quote=info)
     print("Exact read-only node quote:",json.dumps(info,allow_nan=False),flush=True)
+    cold_gate(chosen,receipt)
     return chosen
 
 def select_live_offer(pubkey, run_id, attempt, excluded, key, receipt=None, receipt_path=None, explain=False):
@@ -963,9 +966,9 @@ def secure_qwen_node_quote(matching, key, receipt, receipt_path=None):
 
 
 def image_evidence(offer, receipt):
-    """The fresh provider answer that exactly this node starts our image soon, or None."""
+    """The fresh provider answer about our image on exactly this node, or None."""
     seen = receipt.get("image_preflight")
-    modes = ("provider_reports_cached_template",) + (("provider_estimates_image_start",) if IMAGE_EXCEPTION else ())
+    modes = ("provider_reports_cached_template",) + (("provider_estimates_image_start",) if IMAGE_EXCEPTION and WORKLOAD == "birefnet" else ())
     if not isinstance(seen, dict) or seen.get("mode") not in modes:
         return None
     wanted = {"mode": seen["mode"], "image_bytes": 6491891139,
@@ -1023,8 +1026,7 @@ def cold_manifest(offer, receipt):
         artifacts.append({"id": runtime, "kind": "dependency", "source": "cold", "bytes": bench.RUNTIME_BYTES,
                           "sha256": pins["binaries"][runtime]})
     image = image_evidence(offer, receipt)
-    exception = receipt["image_preflight"].get("exception") if image else None
-    lock = {"template": TEMPLATE, "image_tag": TAG, "image_evidence": image, "image_exception": exception,
+    lock = {"template": TEMPLATE, "image_tag": TAG, "image_evidence": image,
             "runtime_run": RUNTIME_SOURCE_RUN,
             "artifacts": [[a["id"],a["source"],a["bytes"],a["sha256"],a.get("proof")] for a in artifacts]}
     speed = offer.get("network_download_mbps")
@@ -1034,10 +1036,8 @@ def cold_manifest(offer, receipt):
         "cold_fallback_disabled": True, "artifacts": artifacts,
         # Nothing is transferred for an image the provider reports on this node.
         # That is a report, not a guarantee, and the start is paid, so the boot
-        # limit is in the reserve. An image that is not there is a paid pull and
-        # only passes as the named exception. Without evidence the gate blocks.
-        "not_applicable": ["image"] if image and not exception else [],
-        **({"image_start_exception": exception | {"scope": scope}} if exception else {}),
+        # limit is in the reserve. Without the evidence the gate blocks.
+        "not_applicable": ["image"] if image else [],
         # The catalogue's estimate for this node, not our measurement; the gate plans with 60%.
         "measured_mbps": {"cold": {"mbps": int(speed) if finite_number(speed) else None, "scope": scope,
                                    "receipt": "provider catalogue estimate, not measured by us"}},
@@ -1052,9 +1052,32 @@ def cold_manifest(offer, receipt):
                             "inference":bench.INFERENCE_MIN_S,"cleanup":600}}
 
 
+def birefnet_manifest(offer, receipt):
+    """The paid quarter of an hour of BiRefNet in the same format."""
+    items = load_module("birefnet_fetch", HERE / "fetch.py").ITEMS
+    wheels = load_module("birefnet_wheels", HERE / "fetch_wheels.py").preflight()
+    scope = f"lium node {offer['id']}, template {TEMPLATE}, image tag {TAG}"
+    artifacts = [{"id": name, "kind": "weight", "source": "cold", "bytes": size, "sha256": sha} for name, _, size, sha in items]
+    artifacts += [{"id": w["filename"], "kind": "dependency", "source": "cold", "bytes": w["bytes"], "sha256": w["sha256"]} for w in wheels]
+    image = image_evidence(offer, receipt)
+    exception = receipt["image_preflight"].get("exception") if image else None
+    lock = {"template": TEMPLATE, "image_tag": TAG, "image_evidence": image, "image_exception": exception, "artifacts": artifacts}
+    speed = offer.get("network_download_mbps")
+    return {
+        "scope": scope, "target_seconds": TARGET_MINUTES * 60, "inventory_complete": True,
+        "inventory_lock_sha256": hashlib.sha256(json.dumps(lock, sort_keys=True).encode()).hexdigest(),
+        "cold_fallback_disabled": True, "artifacts": artifacts,
+        # An image that is not on the node is a paid pull, never "not applicable".
+        "not_applicable": ["image"] if image and not exception else [],
+        **({"image_start_exception": exception | {"scope": scope}} if exception else {}),
+        "measured_mbps": {"cold": {"mbps": int(speed) if finite_number(speed) else None, "scope": scope,
+                                   "receipt": "provider catalogue estimate, not measured by us"}},
+        "reserve_seconds": {"load": BIREFNET_BOOT_MINUTES*60, "inference": BIREFNET_WORK_S, "cleanup": BIREFNET_CLEANUP_S}}
+
+
 def cold_gate(offer, receipt):
     """Last free decision before a rent request: too much to move means no rent."""
-    report = load_module("cold_gate", HERE.parent / "gpulab" / "cold_gate.py").evaluate(cold_manifest(offer, receipt))
+    report = load_module("cold_gate", HERE.parent / "gpulab" / "cold_gate.py").evaluate((birefnet_manifest if WORKLOAD == "birefnet" else cold_manifest)(offer, receipt))
     receipt["cold_gate"] = report
     print("Cold transfer gate:", json.dumps(report, allow_nan=False), flush=True)
     if report["allow_paid_pod"] is not True:
@@ -1859,6 +1882,9 @@ def main():
                 if WORKLOAD == "qwen4":
                     refresh_image(offer, key, receipt)
                     cold_gate(offer, receipt)  # on the evidence as it is now
+                elif WORKLOAD == "birefnet" and TARGET_TIER == "secure":
+                    verify_cached_image(offer, key, receipt)  # asked again right before the rent request
+                    cold_gate(offer, receipt)
                 started = dt.datetime.now(dt.timezone.utc)
                 deadline = time.monotonic() + (TARGET_MINUTES-(3 if WORKLOAD == "birefnet" else 10)) * 60
                 end_at = started + dt.timedelta(minutes=TARGET_MINUTES-(1 if WORKLOAD == "birefnet" else 6))
@@ -1928,7 +1954,7 @@ def main():
                     receipt["reported_hourly_price"] = price
                 if status.get("status") == "RUNNING" and identity_confirmed and volume_attached(status):
                     break
-                if status.get("status") in {"CREATION_FAILED", "DELETING", "DELETED", "TERMINATED"} or time.monotonic() > deadline - ((TARGET_MINUTES-3-5) if WORKLOAD == "birefnet" else (TARGET_MINUTES-10-8) if WORKLOAD == "cachefill" else (TARGET_MINUTES-10-QWEN_BOOT_MINUTES) if WORKLOAD == "qwen4" else (TARGET_MINUTES-25))*60:
+                if status.get("status") in {"CREATION_FAILED", "DELETING", "DELETED", "TERMINATED"} or time.monotonic() > deadline - ((TARGET_MINUTES-3-BIREFNET_BOOT_MINUTES) if WORKLOAD == "birefnet" else (TARGET_MINUTES-10-8) if WORKLOAD == "cachefill" else (TARGET_MINUTES-10-QWEN_BOOT_MINUTES) if WORKLOAD == "qwen4" else (TARGET_MINUTES-25))*60:
                     raise RuntimeError("boot failed or exceeded its limit")
                 time.sleep(10)
                 status = api(f"/pods/{pod_id}", key=key)
@@ -2157,7 +2183,7 @@ def configure_qwen():
     if RUNTIME_SOURCE_RUN:
         suffix=f" runtime cache run {RUNTIME_SOURCE_RUN}"
         CONFIRM+=suffix;QUOTE_CONFIRM+=suffix
-    allow_image_exception()
+    allow_image_exception()  # refuses: not for this workload
 
 
 

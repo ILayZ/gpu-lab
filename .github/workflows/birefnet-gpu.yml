@@ -4,6 +4,7 @@ on:
     paths:
       - 'experiments/birefnet/**'
       - 'experiments/madrona/lium_job.py'
+      - 'experiments/gpulab/cold_gate.py'
       - 'experiments/madrona/test_birefnet_job.py'
       - '.github/workflows/birefnet-gpu.yml'
   workflow_dispatch:

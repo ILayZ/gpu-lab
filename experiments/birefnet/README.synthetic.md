@@ -101,7 +101,7 @@ or >20% target runtime. 200Mbps minimum yields ~104.4s conservative
 transfer; cheapest RTX3060 model selected only after exact free quote.
 If the provider template cache is not verified, even if it is the standard
 Fast Deploy image, do not rent under this cold limit. Volume
-stage still takes real time; general cold-transfer gate #49 separate.
+stage still takes real time.
 
 Public default-image lookup for Braham RTX3060 driver 615.71.09
 used full NVIDIA GeForce RTX 3060 SKU; provider returned default CUDA13.0.2
@@ -111,9 +111,12 @@ for every image before any named rent (default metadata alone, including
 pre_pull=False, is not proof). It must give the exact template size, a
 non-slow machine and an estimate <=120s; otherwise fail closed without rent.
 Without a cached image that is a refusal too, unless the launch names the
-exception: `image_start: owner exception 120s` and a confirmation ending in
+exception the owner gave for one rental on 2027-01-01: `image_start: owner exception 120s` and a confirmation ending in
 ` image exception 120s`. Quote 53151385888 had refused a node with 60s. The
-paid pull is then recorded and bounded by the 5 minute boot limit.
+paid pull is then recorded and bounded by the 5 minute boot limit. Every
+secure launch asks again right before the rent request and passes gate #49:
+1.57 GB at 60% of the catalogue speed, 300s boot, 240s work and 180s cleanup
+have to fit into 900s. The 240s are our plan, not a measurement.
 Provider cached indication is not a permanent guarantee; physical boot
 deadline still enforced. If no qualifying node, validate the actual
 default CUDA13 image separately instead of relaxing owner threshold.

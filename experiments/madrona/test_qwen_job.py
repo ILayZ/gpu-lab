@@ -177,7 +177,7 @@ class QwenSelection(unittest.TestCase):
         text=(Path(job.__file__).parents[2]/'.github/workflows/qwen4-gpu.yml').read_text()
         for phrase in (job.QUOTE_CONFIRM,job.CONFIRM):
             self.assertTrue(phrase.endswith('max $0.35'))
-            self.assertEqual(text.count("format('"+phrase.replace('secure 60m','{0} {1}m')+"{2}'"),1)
+            self.assertEqual(text.count("format('"+phrase.replace('secure 60m','{0} {1}m')+"'"),1)
         self.assertNotIn('$0.30',text)
 
     def test_pod_output_is_echoed_once_and_inert(self):
@@ -320,48 +320,14 @@ class QwenSelection(unittest.TestCase):
         self.assertIsNone(job.image_evidence(offer,receipt))
         self.assertLess(job.SEARCH_S,job.IMAGE_EVIDENCE_S)
 
-    def test_missing_image_passes_only_as_the_named_exception(self):
-        def ask(allowed=True,**changes):
-            def reply(path,**kwargs):
-                row=image()(path)
-                return row if isinstance(row,list) else row|{'is_cached_template':False,'estimated_seconds':60}|changes
-            receipt=dict(READY)
-            with patch.object(job,'IMAGE_EXCEPTION',allowed),patch.object(job,'api',side_effect=reply),patch('builtins.print'): job.verify_cached_image(offer,'key',receipt); job.cold_gate(offer,receipt)
-            return receipt
+    def test_qwen_never_takes_the_image_exception(self):
         offer=self.node|{'id':test_job.NODE,'selected_price':.3,'selected_tier':'secure'}
-        receipt=ask(); gate=receipt['cold_gate']; row=gate['image_start_exception']
-        self.assertTrue(gate['allow_paid_pod']); self.assertEqual(receipt['image_preflight']['mode'],'provider_estimates_image_start')
-        self.assertEqual({k:row[k] for k in ('image_cached','paid_transfer_bytes','estimated_seconds','limit_seconds','slow_node','boot_limit_seconds','max_start_usd')},{'image_cached':False,'paid_transfer_bytes':6491891139,'estimated_seconds':60,'limit_seconds':120,'slow_node':False,'boot_limit_seconds':480,'max_start_usd':.04})
-        self.assertIn('qwen4',row['name']); self.assertIn(test_job.NODE,row['scope'])
-        ask(estimated_seconds=job.IMAGE_START_S)
-        refused='not verified cached; no rent'
-        with self.assertRaisesRegex(RuntimeError,refused): ask(allowed=False)
-        for bad in ({'estimated_seconds':job.IMAGE_START_S+1},{'estimated_seconds':None},{'estimated_seconds':-1},{'is_slow_machine':True},{'is_slow_machine':None},{'docker_image_size':1},{'is_cached_template':None},{'is_cached_template':0}):
-            with self.subTest(bad=bad),self.assertRaisesRegex(RuntimeError,refused): ask(**bad)
-        # Evidence taken under the exception is worth nothing without it, for another node or when old.
-        self.assertIsNone(job.image_evidence(offer,receipt))
-        with patch.object(job,'IMAGE_EXCEPTION',True):
-            self.assertIsNotNone(job.image_evidence(offer,receipt)); self.assertIsNone(job.image_evidence(offer|{'id':VOLUME},receipt))
-            old=(job.dt.datetime.now(job.dt.timezone.utc)-job.dt.timedelta(seconds=job.IMAGE_EVIDENCE_S+5)).isoformat()
-            self.assertIsNone(job.image_evidence(offer,receipt|{'image_preflight':receipt['image_preflight']|{'checked_utc':old}}))
-        # An image that is there is never reported as an exception.
-        with patch.object(job,'IMAGE_EXCEPTION',True),patch.object(job,'api',side_effect=image()),patch('builtins.print'):
-            receipt=dict(READY); job.verify_cached_image(offer,'key',receipt); job.cold_gate(offer,receipt)
-        self.assertIsNone(receipt['cold_gate']['image_start_exception']); self.assertNotIn('exception',receipt['image_preflight'])
-
-    def test_exception_must_be_named_in_this_launch(self):
-        self.assertFalse(job.IMAGE_EXCEPTION); plain=(job.CONFIRM,job.QUOTE_CONFIRM)
-        for value in ('','cached only'):
-            with patch.dict(os.environ,{'IMAGE_START':value}): job.allow_image_exception()
-            self.assertFalse(job.IMAGE_EXCEPTION); self.assertEqual((job.CONFIRM,job.QUOTE_CONFIRM),plain)
-        with patch.dict(os.environ,{'IMAGE_START':'yes'}),self.assertRaisesRegex(SystemExit,'no rent'): job.allow_image_exception()
-        with patch.dict(os.environ,{'IMAGE_START':'owner exception 120s'}):
-            with patch.object(job,'TARGET_TIER','spot'),self.assertRaisesRegex(SystemExit,'secure nodes only'): job.allow_image_exception()
-            job.allow_image_exception()
-        self.assertTrue(job.IMAGE_EXCEPTION); self.assertEqual((job.CONFIRM,job.QUOTE_CONFIRM),tuple(x+' image exception 120s' for x in plain))
-        for name in ('qwen4-gpu','birefnet-gpu'):
-            text=(job.HERE.parents[1]/f'.github/workflows/{name}.yml').read_text()
-            self.assertIn("default: 'cached only'",text); self.assertEqual(text.count('IMAGE_START: ${{ inputs.image_start }}'),2)
+        def missing(path,**kwargs):
+            row=image()(path); return row if isinstance(row,list) else row|{'is_cached_template':False,'estimated_seconds':60}
+        for allowed in (False,True):
+            with patch.object(job,'IMAGE_EXCEPTION',allowed),patch.object(job,'api',side_effect=missing),self.assertRaisesRegex(RuntimeError,'not verified cached; no rent'): job.verify_cached_image(offer,'key',dict(READY))
+        with patch.dict(os.environ,{'IMAGE_START':'owner exception 120s'}),self.assertRaisesRegex(SystemExit,'secure BiRefNet only; no rent'): job.allow_image_exception()
+        self.assertNotIn('image_start',(job.HERE.parents[1]/'.github/workflows/qwen4-gpu.yml').read_text())
 
     def test_refused_allocation_shows_the_offer_and_the_need(self):
         full={'share':1.0,'ram_gb':55,'local_volume_gb':100,'storage_gb':100}; need={'ram_gb':54,'local_volume_gb':100,'storage_gb':100,'share':1.0}
