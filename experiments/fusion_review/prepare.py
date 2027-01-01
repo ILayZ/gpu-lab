@@ -92,6 +92,19 @@ def parse_scope(scope, repo):
         result.append((path, first, last))
     return result
 
+# Defense in depth for QBT: reject obvious literal credentials and trade-like
+# CSV rows. This is not a comprehensive private-data classifier.
+QBT_LITERAL_SECRET = re.compile(
+    r"""(?im)\b(?:[a-z0-9_]*(?:key|secret|token|password|credential)[a-z0-9_]*)\b["']?"""
+    r"""(?:[ \t]*:[ \t]*(?:str|bytes))?[ \t]*(?:=|:)[ \t]*(?:[rubf]{0,2})"""
+    r"""(?:["'][^"'\r\n]{24,}["'])"""
+)
+QBT_TRADE_ROW = re.compile(
+    r"(?m)\b\d{4}-\d{2}-\d{2}(?:T[^,\s]+)?[ \t]*,[ \t]*"
+    r"[A-Z0-9/_.-]{2,20}[ \t]*,[ \t]*[+-]?\d+(?:\.\d+)?[ \t]*,"
+    r"[ \t]*(?:[A-Z]{3}[ \t]+)?[+-]?\d+(?:\.\d+)?"
+)
+
 def make_prompt(meta, files, number, base, head, repo=REPO, scope=""):
     checked_pr(meta, number, base, head, repo)
     require(isinstance(files, list) and len(files) == meta["changed_files"], "incomplete changed-files list")
@@ -113,6 +126,9 @@ def make_prompt(meta, files, number, base, head, repo=REPO, scope=""):
                 sum(x.startswith("-") for x in lines) == f["deletions"], "incomplete text patch")
         require(not re.search(r"(?:sk-or-v1-[0-9a-f]{64}|gh[pousr]_[A-Za-z0-9]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)", patch),
                 "credential-like string in public patch")
+        if repo == QBT:
+            require(not (QBT_LITERAL_SECRET.search(patch) or QBT_TRADE_ROW.search(patch)),
+                    "credential or trade-like literal in QBT patch")
         if selected:
             first,last = scope_by_path[path]
             require(last <= len(lines), "scope beyond verified patch")
@@ -132,6 +148,7 @@ def make_prompt(meta, files, number, base, head, repo=REPO, scope=""):
         focus = ("For QBT focus on future leakage, valuation-only/no-trade guards, funding/cost/accounting, "
                  "replay evidence and concrete regression scenarios. This is a PARTIAL review: "
                  "only explicitly selected public patch lines follow, other files/lines are omitted. "
+                 "Numbers on the left are patch-line numbers, not source-file line numbers. "
                  "Do not infer correctness or context from omitted lines.\n")
     coverage = (f"{len(parts)} explicit patch excerpts of {len(files)} changed files; scope {scope}"
                 if selected else f"{len(files)} complete GitHub text patches")

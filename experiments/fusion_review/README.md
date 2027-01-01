@@ -48,14 +48,17 @@ Later coding acceptance criteria: independent fixed base/spec, three isolated wr
 ### QBT focused review
 
 QBT is public (stable ID 1467130510); only exact open or merged PRs targeting
-`develop` are eligible. No private holdings/transactions, broker or account data,
-JSON fixtures, credentials, or GitHub token are sent. The anonymous API supplies
-complete file patches; selected source files must pass path, patch completeness,
-credential and identity checks. Because large QBT PRs exceed the 12 KiB bound,
+`develop` are eligible. Only selected public Python patches are eligible; no private account access,
+JSON fixtures or GitHub token are provided. The anonymous API supplies complete
+file patches. Selected source files must pass path, completeness, identity and
+heuristic credential/trade-literal checks. These checks are not a guarantee of
+privacy: the responsible human dispatcher must inspect the exact selected text
+before dispatch and refuse any personal transaction, account data or credentials. Because large QBT PRs exceed the 12 KiB bound,
 a dispatcher must specify explicit inclusive 1-based PATCH line intervals
 `FILE@FIRST-LAST` (up to four distinct allowlisted Python files, comma-separated).
 Every selected range appears in the prompt with its starting hunk header, and
-the prompt explicitly labels the review PARTIAL. Omitted lines/files are not
+the prompt explicitly labels the review PARTIAL and identifies the left-side
+numbers as patch-line numbers, not source-file line numbers. Omitted lines/files are not
 reviewed. No truncation or expansion of the selected scope is automatic.
 The exact scope is part of the confirmation:
 

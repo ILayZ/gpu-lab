@@ -156,6 +156,7 @@ class PrepTests(unittest.TestCase):
         p=make_prompt(m,f,"41",BASE,HEAD,QBT,scope)
         self.assertIn("PARTIAL review",p)
         self.assertIn("2: -old",p)
+        self.assertIn("patch-line numbers, not source-file line numbers",p)
         self.assertNotIn("+new",p)
         self.assertNotIn("PRIVATE_FINANCIAL_DATA",p)
         self.assertIn("patch lines 2-2 of 3",p)
@@ -195,6 +196,20 @@ class PrepTests(unittest.TestCase):
         f[0]["patch"]="@@ -1 +1 @@\n-old\n+"+"sk-or-v1-"+"1"*64
         with self.assertRaises(ValueError):
             make_prompt(m,f,"41",BASE,HEAD,QBT,scope)
+
+    def test_qbt_rejects_literal_secrets_and_trade_rows_even_outside_excerpt(self):
+        m=meta(QBT);m["base"]["ref"]="develop"
+        f=files();f[0]["filename"]="apps/agents/tests/test_rx_import.py"
+        for line in ('API_KEY = "' + "x"*64 + '"',
+                     'access_token: str = "' + "x"*30 + '"',
+                     "'client_secret': '" + "x"*24 + "'",
+                     'row = "2026-11-02,BTC,0.5123,EUR 41000"'):
+            f[0]["patch"]="@@ -1 +1 @@\n-old\n+"+line
+            with self.subTest(line_type=line.split()[0]),self.assertRaises(ValueError):
+                make_prompt(m,f,"41",BASE,HEAD,QBT,"apps/agents/tests/test_rx_import.py@2-2")
+        f[0]["patch"]='@@ -1 +1 @@\n-old\n+key = "market_price"'
+        self.assertIn("PARTIAL review",make_prompt(m,f,"41",BASE,HEAD,QBT,
+                                                   "apps/agents/tests/test_rx_import.py@1-3"))
 
     def test_qbt_prepare_anonymous_read_and_recheck(self):
         scope="apps/agents/lab_rl_report.py@1-3"
