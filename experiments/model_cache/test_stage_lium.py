@@ -20,18 +20,20 @@ class StageTests(unittest.TestCase):
     def save(self,rec):(self.dir/"r.json").write_text(json.dumps(rec))
     def cleaned(self):return json.loads((self.dir/"c.json").read_text())
     def env(self):
-        return {"GITHUB_REPOSITORY":"ILayZ/gpu-lab","GITHUB_REF":"refs/heads/main","GITHUB_WORKFLOW_REF":"ILayZ/gpu-lab/.github/workflows/model-cache-stage.yml@refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_ACTOR":"ILayZ","GITHUB_TRIGGERING_ACTOR":"ILayZ","GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","CONFIRM":s.CONFIRM_STAGE,"LIUM_CACHE_MANAGE_KEY":"a","LIUM_CACHE_ACCOUNT_READ_KEY":"b"}
+        return {"GITHUB_REPOSITORY":"ILayZ/gpu-lab","GITHUB_REF":"refs/heads/main","GITHUB_WORKFLOW_REF":"ILayZ/gpu-lab/.github/workflows/model-cache-stage.yml@refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_ACTOR":"ILayZ","GITHUB_TRIGGERING_ACTOR":"ILayZ","GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","CONFIRM":s.CONFIRM_STAGE,"LIUM_CACHE_UPLOAD_READ_MANAGE_KEY":"a","LIUM_CACHE_ACCOUNT_READ_KEY":"b"}
     def test_owner_gate(self):
         env=self.env()
         with patch.dict(os.environ,env,clear=True):
             up,read,run=s.checked_context("stage")
             self.assertEqual((up.role,up.secret,read.role,read.secret,run),("upload","a","read","b","123"));self.assertNotIn("a",repr(up).replace("upload",""))
-        for k,bad in (("GITHUB_REF","refs/heads/dev"),("GITHUB_RUN_ATTEMPT","2"),("CONFIRM","wrong"),("GITHUB_ACTOR","not-owner"),("LIUM_CACHE_ACCOUNT_READ_KEY",""),("LIUM_CACHE_ACCOUNT_READ_KEY","a"),("LIUM_CACHE_MANAGE_KEY",""),("LIUM_API_KEY","c")):
+        for k,bad in (("GITHUB_REF","refs/heads/dev"),("GITHUB_RUN_ATTEMPT","2"),("CONFIRM","wrong"),("GITHUB_ACTOR","not-owner"),("LIUM_CACHE_ACCOUNT_READ_KEY",""),("LIUM_CACHE_ACCOUNT_READ_KEY","a"),("LIUM_CACHE_UPLOAD_READ_MANAGE_KEY",""),("LIUM_API_KEY","c"),("LIUM_CACHE_MANAGE_KEY","c")):
             with patch.dict(os.environ,env|{k:bad},clear=True),self.assertRaises(ValueError):s.checked_context("stage")
     def test_probe_and_stage_need_their_own_sentence(self):
         for say,allowed in ((s.CONFIRM_STAGE,"stage"),(s.CONFIRM_PROBE,"probe")):
             with patch.dict(os.environ,self.env()|{"CONFIRM":say},clear=True):
-                s.checked_context("cleanup-failed")
+                # Deletion has its own key and refuses the one for uploads.
+                with self.assertRaises(ValueError):s.checked_context("cleanup-failed")
+                with patch.dict(os.environ,{"LIUM_CACHE_UPLOAD_READ_MANAGE_KEY":"","LIUM_CACHE_MANAGE_KEY":"c"}):self.assertEqual([k.role for k in s.checked_context("cleanup-failed")[:2]],["read","manage"])
                 for action in ("stage","probe"):
                     if action==allowed:s.checked_context(action)
                     else:
@@ -83,7 +85,7 @@ class StageTests(unittest.TestCase):
             if line[:2]=="  " and line[2:3].isalpha():name=line.strip(" :");jobs[name]=""
             elif jobs:jobs[name]+=line+"\n"
         uses={n:sorted({x for x in s.SECRETS if "secrets."+x+" " in body}) for n,body in jobs.items()}
-        self.assertEqual(uses,{"free-transport-tests":[],"stage":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"],"fill-quote":["LIUM_API_KEY"],"fill":["LIUM_API_KEY","LIUM_CACHE_ACCOUNT_READ_KEY"],"cleanup":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"],"purge":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"]})
+        self.assertEqual(uses,{"free-transport-tests":[],"stage":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_UPLOAD_READ_MANAGE_KEY"],"fill-quote":["LIUM_API_KEY"],"fill":["LIUM_API_KEY","LIUM_CACHE_ACCOUNT_READ_KEY"],"cleanup":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"],"purge":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"]})
         for n in ("stage","cleanup","purge"):self.assertIn("environment: lium-cache-management\n",jobs[n])
         self.assertIn("always() && (needs.stage.result != 'skipped' && (needs.stage.result != 'success' || inputs.action == 'probe') && ",jobs["cleanup"])
         for sentence in (s.CONFIRM_STAGE,s.CONFIRM_PROBE):self.assertIn(f"inputs.confirmation == '{sentence}'",jobs["stage"])

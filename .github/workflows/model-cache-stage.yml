@@ -75,7 +75,7 @@ jobs:
       - name: Create one volume, upload the probe and for stage the verified public weights (CPU only)
         env:
           ACTION: ${{ inputs.action }}
-          LIUM_CACHE_MANAGE_KEY: ${{ secrets.LIUM_CACHE_MANAGE_KEY }}
+          LIUM_CACHE_UPLOAD_READ_MANAGE_KEY: ${{ secrets.LIUM_CACHE_UPLOAD_READ_MANAGE_KEY }}
           LIUM_CACHE_ACCOUNT_READ_KEY: ${{ secrets.LIUM_CACHE_ACCOUNT_READ_KEY }}
         run: python3 experiments/model_cache/stage_lium.py "$ACTION"
         timeout-minutes: 48
