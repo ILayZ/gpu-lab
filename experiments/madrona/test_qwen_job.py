@@ -104,7 +104,7 @@ class QwenSelection(unittest.TestCase):
         for field,value in [('tier','spot'),('price_per_gpu_hour',.401),('ram_gb',29.9),('disk_free_gb',39),('network_download_mbps',None),('network_download_mbps',299)]:
             self.assertEqual(offers(self.node|{field:value}),[])
         payload=job.dryrun_payload('pub','123');self.assertTrue(payload['dry_run']);self.assertEqual(payload['min_ram_gb'],30);self.assertEqual(job.MIN_RAM,30);self.assertEqual(job.MIN_ALLOC_RAM,30);self.assertEqual(payload['min_disk_gb'],40);self.assertEqual(payload['min_download_mbps'],300);self.assertEqual(payload['max_price_per_gpu_hour'],.40)
-        paid=job.provision_payload('pub','123',offer);self.assertEqual(paid['expected_price_per_gpu_hour'],.34);self.assertEqual(paid['termination_hours'],1);self.assertFalse(paid['move_on_failed_start'])
+        paid=job.provision_payload('pub','123',offer);self.assertEqual(paid['expected_price_per_gpu_hour'],.39);self.assertEqual(paid['termination_hours'],1);self.assertFalse(paid['move_on_failed_start'])
         self.assertFalse(job.valid_price(.401))
 
     def test_cache_volume_is_required_and_requested(self):
@@ -593,7 +593,7 @@ class QwenSelection(unittest.TestCase):
             with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=with_cache(replies)) as api,patch.object(job.subprocess,'run',side_effect=fake_run),patch.object(job.subprocess,'Popen',side_effect=fake_popen),patch.object(job,'validate_qwen_results') as validate,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'):
                 job.main();validate.assert_called_once_with(Path(d))
                 receipt=json.loads((Path(d)/'controller.json').read_text());self.assertEqual(receipt['state'],'finished');self.assertEqual(receipt['cleanup'],'verified_absent');self.assertEqual(receipt['target_minutes'],60);self.assertEqual(receipt['price_cap_usd_per_hour'],.40);self.assertEqual(receipt['max_requested_hours'],1);self.assertLessEqual(receipt['price_cap_usd_per_hour']*receipt['max_requested_hours'],.40)
-                rents=[c for c in api.call_args_list if c.args[0].endswith('/rent')];self.assertEqual(len(rents),1);self.assertEqual(rents[0].args[2]['expected_price_per_gpu_hour'],.34)
+                rents=[c for c in api.call_args_list if c.args[0].endswith('/rent')];self.assertEqual(len(rents),1);self.assertEqual(rents[0].args[2]['expected_price_per_gpu_hour'],.39)
                 schedule=[c for c in api.call_args_list if c.args[0].endswith('/schedule-removal')];self.assertEqual(len(schedule),1)
                 self.assertAlmostEqual((job.utc(schedule[0].args[2]['removal_scheduled_at'])-job.utc(receipt['request_utc'])).total_seconds(),54*60)
                 self.assertTrue(any(c.args[:2]==(f'/pods/{pod}?expected_name={name}','DELETE') for c in api.call_args_list))
