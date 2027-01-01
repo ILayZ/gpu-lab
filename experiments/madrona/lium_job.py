@@ -738,9 +738,9 @@ def allocation_answer(allocation, gpu_count):
     need={"ram_gb":MIN_ALLOC_RAM,"local_volume_gb":MIN_DISK,"storage_gb":MIN_DISK}
     got={k:number(k) for k in (*need,"share")}
     short=[k for k,least in need.items() if not at_least(got[k],least)]
-    # Lium sends storage_gb: null for some nodes and we do not know why. Qwen4
-    # may go on if the local volume is large enough: the pod measures its free
-    # disk before the first copy and stops below the same limit.
+    # Lium sends storage_gb: null for some nodes; its definition is not verified.
+    # Qwen4 keeps everything on the local volume (/root), so that size decides,
+    # and the pod measures it before the first copy and stops below the limit.
     unknown=WORKLOAD=="qwen4" and TARGET_TIER=="secure" and "storage_gb" in allocation and allocation["storage_gb"] is None and "local_volume_gb" not in short
     if unknown:short.remove("storage_gb")
     share=1/gpu_count
@@ -2186,7 +2186,8 @@ def configure_qwen():
     if RUNTIME_SOURCE_RUN:
         PACKAGE_FILES+=("../model_cache/runtime_cache.py",);RUN_MODE="cuda-cache"
     HERE = HERE.parent / "qwen4"
-    RESULTS, REMOTE = HERE / "results", "/tmp/qwen4-bench"
+    # /root is the local volume, whose size the quote states; /tmp is not.
+    RESULTS, REMOTE = HERE / "results", "/root/qwen4-bench"
     MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN = .35, 55, 54, 100, 300
     TARGET_MINUTES, TARGET_TIER, MAX_RENT_ATTEMPTS = int(minutes), tier, 1
     CONFIRM = f"rent Qwen4 RTX4090 {tier} {minutes}m target 1h max $0.35"

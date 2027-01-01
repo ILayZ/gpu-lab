@@ -364,7 +364,8 @@ class QwenSelection(unittest.TestCase):
         self.assertEqual(job.allocation_answer(full|{'ram_gb':53},1)['failed'],['ram_gb'])
         for field,value in (('WORKLOAD','birefnet'),('TARGET_TIER','spot')):
             with patch.object(job,field,value): self.assertEqual(job.allocation_answer(full,1)['failed'],['storage_gb'])
-        # The pod itself refuses a small disk, before it copies anything.
+        # The files go to the local volume, and the pod refuses a small one before it copies anything.
+        self.assertEqual(job.REMOTE,'/root/qwen4-bench')
         bench=(job.HERE/'bench.py').read_text(); self.assertIn('disk>=100*10**9',bench); self.assertEqual(job.MIN_DISK,100)
         node='00000000-0000-4000-8000-000000000001'; receipt=dict(READY); feed={'count':1,'nodes':[self.node|{'id':node}]}
         def reply(path,**kwargs):
