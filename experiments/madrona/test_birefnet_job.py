@@ -30,14 +30,14 @@ class BiRefNetSelection(unittest.TestCase):
         good={"is_cached_template":True,"docker_image_size":6491891139,"estimated_seconds":20,"is_slow_machine":False}
         for defaults,expected in [(default,True),(nondefault,False)]:
             with patch.object(job,"api",side_effect=[defaults,good]) as api:
-                receipt={};job.verify_birefnet_image(offer,"fake",receipt)
+                receipt={};job.verify_cached_image(offer,"fake",receipt)
                 self.assertEqual(api.call_count,2)
                 self.assertEqual(receipt["image_preflight"]["mode"],"provider_reports_cached_template")
                 self.assertIs(receipt["image_preflight"]["matches_default"],expected)
                 self.assertNotIn("billable_image_pull_bytes",receipt["image_preflight"])
             for change in ({"is_cached_template":False},{"estimated_seconds":None},{"docker_image_size":None},{"is_slow_machine":True},{"estimated_seconds":121}):
                 with patch.object(job,"api",side_effect=[defaults,good|change]),self.assertRaisesRegex(RuntimeError,"not verified cached"):
-                    job.verify_birefnet_image(offer,"fake",{})
+                    job.verify_cached_image(offer,"fake",{})
     def test_runner_continues_after_model_failure(self):
         with tempfile.TemporaryDirectory() as t:
             d=Path(t);shutil.copy(job.HERE/"run.sh",d/"run.sh")

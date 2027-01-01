@@ -20,6 +20,7 @@ class FillTests(unittest.TestCase):
         d=tempfile.TemporaryDirectory();self.addCleanup(d.cleanup);self.root=Path(d.name);self.events=[]
         x=patch.object(fill.time,"sleep");x.start();self.addCleanup(x.stop)
     def run_fill(self,opener=lambda o,start:io.BytesIO(BLOBS[o.name][start:]),left=3600):
+        if not (self.root/"models").exists() and not (self.root/"fill-probe").exists():fill.write_marker(self.root)
         return fill.fill(cache,PINS,self.root,fill.time.monotonic()+left,lambda stage,**f:self.events.append((stage,f)),opener)
     def manifest(self):return self.root/f"models/example/model/{'a'*40}/manifest.json"
     def test_filled_volume_is_what_the_qwen4_pod_reads(self):
@@ -43,18 +44,24 @@ class FillTests(unittest.TestCase):
             self.assertFalse(self.manifest().exists());__import__("shutil").rmtree(self.root/"models")
         (self.root/"models").mkdir()
         with self.assertRaisesRegex(fill.Stop,"not new"):self.run_fill()
-    def test_small_write_fails_before_any_download(self):
+    def test_nothing_is_downloaded_without_the_marker_of_phase_1(self):
         opener=unittest.mock.Mock()
-        (self.root/"fill-probe.txt").write_text("someone else's")
-        with self.assertRaisesRegex(fill.Stop,"small write to the volume failed: FileExistsError"):self.run_fill(opener)
-        self.assertEqual((self.root/"fill-probe.txt").read_text(),"someone else's");(self.root/"fill-probe.txt").unlink()
-        for name,change,text in [("no fsync",{"fsync":OSError},"failed: OSError"),("still listed",{"listdir":lambda p:["fill-probe.txt"]},"still on the volume"),("other bytes",{"urandom":None},"differs")]:
-            with self.subTest(name=name):
-                if name=="other bytes":patcher=patch.object(Path,"read_bytes",return_value=b"x")
-                else:k,v=next(iter(change.items()));patcher=patch.object(fill.os,k,side_effect=v)
-                with patcher,self.assertRaisesRegex(fill.Stop,text):self.run_fill(opener)
-            (self.root/"fill-probe.txt").unlink(missing_ok=True)
-        opener.assert_not_called();self.run_fill();self.assertEqual(sorted(p.name for p in self.root.iterdir()),["models"])
+        def run():return fill.fill(cache,PINS,self.root,fill.time.monotonic()+3600,lambda *a,**k:None,opener)
+        with self.assertRaisesRegex(fill.Stop,"phase 1 is missing"):run()
+        for name,patcher,text in [("other bytes",patch.object(Path,"read_bytes",return_value=b"x"),"differs"),("cannot delete",patch.object(Path,"unlink",side_effect=OSError),"stays"),("still listed",patch.object(fill.os,"listdir",return_value=["fill-probe"]),"still on the volume")]:
+            __import__("shutil").rmtree(self.root/"fill-probe",ignore_errors=True);fill.write_marker(self.root)
+            with self.subTest(name=name),patcher,self.assertRaisesRegex(fill.Stop,text):run()
+        opener.assert_not_called()
+    def test_marker_needs_a_new_volume_that_stores_it(self):
+        with patch.object(fill.os,"fsync",side_effect=OSError),self.assertRaisesRegex(fill.Stop,"small write to the volume failed: OSError"):fill.write_marker(self.root)
+        with self.assertRaisesRegex(fill.Stop,"not new"):fill.write_marker(self.root)
+        __import__("shutil").rmtree(self.root/"fill-probe")
+        with patch.object(Path,"read_bytes",return_value=b"x"),self.assertRaisesRegex(fill.Stop,"differs"):fill.write_marker(self.root)
+        self.assertEqual(len(fill.MARK),512)
+    def test_marker_mode_never_downloads(self):
+        out=self.root/"out";vol=self.root/"vol";vol.mkdir()
+        with patch.object(fill,"RESULTS",out),patch.object(fill,"VOLUME",vol),patch.object(fill.os.path,"ismount",return_value=True),patch.object(fill.urllib.request,"urlopen") as op,contextlib.redirect_stdout(io.StringIO()):self.assertEqual(fill.main("marker",60),0)
+        op.assert_not_called();self.assertEqual((vol/fill.MARKER).read_bytes(),fill.MARK);self.assertEqual(json.loads((out/"fill-report.json").read_text()),{"state":"marker_written"})
     def test_slow_pod_stops_after_the_warm_up(self):
         now=[0.0]
         with patch.object(fill.time,"monotonic",side_effect=lambda:now[0]):
@@ -76,7 +83,7 @@ class FillTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(fill.Stop,"wrong download range"):fill.open_range(ROWS[0],4)
     def test_missing_mount_fails_before_any_download(self):
-        with patch.object(fill,"RESULTS",self.root),patch.object(fill,"VOLUME",self.root),patch.object(fill.urllib.request,"urlopen") as op,contextlib.redirect_stdout(io.StringIO()):self.assertEqual(fill.main(600),1)
+        with patch.object(fill,"RESULTS",self.root),patch.object(fill,"VOLUME",self.root),patch.object(fill.urllib.request,"urlopen") as op,contextlib.redirect_stdout(io.StringIO()):self.assertEqual(fill.main("fill",600),1)
         op.assert_not_called();self.assertEqual(json.loads((self.root/"fill-report.json").read_text()),{"state":"failed","error":"volume is not mounted"})
 
 class SealTests(unittest.TestCase):

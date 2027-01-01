@@ -477,6 +477,7 @@ def staging_receipt(plan):
     return proof
 
 
+LISTING_SECONDS = 90  # for a file the pod has just written
 CACHE_READ_SECRET = "LIUM_CACHE_ACCOUNT_READ_KEY"  # Read scope, whole account; never sent to a pod
 
 
@@ -646,7 +647,7 @@ def refuse_dry_run_pod(key, name, receipt=None, path=None):
         raise RuntimeError("dry run created a pod; do not rent")
 
 
-def verify_birefnet_image(offer, key, receipt):
+def verify_cached_image(offer, key, receipt):
     """The tested CUDA12.8 image is >2GB: reject an unknown billable cold pull.
     Default-image API is keyed by exact full GPU name and driver; every
     image must have provider-reported cached template. That is an estimate,
@@ -671,7 +672,7 @@ def verify_birefnet_image(offer, key, receipt):
         raise RuntimeError("6.49GB template not verified cached; no rent")
     info={"mode":"provider_reports_cached_template","image_bytes":6491891139,"deployment_estimated_s":estimate["estimated_seconds"],"matches_default":default,"cache_guarantee":False}
     if receipt is not None:receipt["image_preflight"]=info
-    print("BiRefNet image preflight:",json.dumps(info,allow_nan=False),flush=True)
+    print("Image preflight:",json.dumps(info,allow_nan=False),flush=True)
 
 def secure_birefnet_node_quote(matching,key,receipt):
     """Exact-node pricing GET, not a rent-by-spec alternative selection.
@@ -724,7 +725,7 @@ def secure_birefnet_node_quote(matching,key,receipt):
             phase="image_cache"
             candidate={**n,"catalogue_price":n["selected_price"],"selected_price":rate}
             temp={}
-            verify_birefnet_image(candidate,key,temp)
+            verify_cached_image(candidate,key,temp)
             confirmed.append((candidate,temp["image_preflight"],{"mode":"exact_node_get","hours":1,"gpu_count":1,"total_usd":total,"allocated_ram_gb":allocation["ram_gb"],"allocated_local_volume_gb":allocation["local_volume_gb"],"allocated_storage_gb":allocation["storage_gb"],"reservation":False}))
             diagnostics.append({"node":node,"status":"usable","rate":rate})
         except LiumAPIError as err:
@@ -793,7 +794,7 @@ def select_live_offer(pubkey, run_id, attempt, excluded, key, receipt=None, rece
     if not confirmed:
         raise RuntimeError("no provider-confirmed exact GPU offer; no rent" if WORKLOAD in PICKED_GPU else "no provider-confirmed exact 4090 offer; no rent")
     chosen=min(confirmed, key=offer_order)
-    if WORKLOAD == "birefnet":verify_birefnet_image(chosen,key,receipt)
+    if WORKLOAD in PICKED_GPU:verify_cached_image(chosen,key,receipt)
     return chosen
 
 
@@ -961,6 +962,48 @@ class Telemetry:
             save_receipt(self.receipt)
         except OSError as err:
             print("Telemetry receipt:", type(err).__name__, flush=True)
+
+
+def prove_listing(ssh, receipt):
+    """Before 33 GB: the pod writes 512 bytes and Lium must list exactly them.
+
+    The upload API answered 404 for volumes that exist. If the listing does the
+    same for a file written by a pod, the volume could never become ready, so
+    the rental ends here. The Read key stays on this runner.
+    """
+    fill = load_module("cache_fill", HERE / "fill.py")
+    done = subprocess.run(ssh + [f"timeout 60 bash {REMOTE}/run.sh marker 60"], env=child_env(),
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=75)
+    if done.returncode:
+        raise RuntimeError("small write to the volume failed; no download")
+    mark(receipt, "marker_written")
+    reader = os.environ.get(CACHE_READ_SECRET)
+    query = urllib.parse.urlencode({"prefix": fill.MARKER.rsplit("/", 1)[0] + "/", "limit": 1000})
+    end = time.monotonic() + LISTING_SECONDS
+    proof = receipt["listing_proof"] = {"state": "not_listed", "polls": 0}
+    while True:
+        proof["polls"] += 1
+        try:
+            page = api(f"/volumes/{VOLUME_ID}/files?{query}", key=reader)
+        except LiumAPIError as err:
+            proof["last_status"] = err.status
+            save_receipt(receipt)
+            if err.status != 404:
+                raise
+        else:
+            proof["last_status"] = 200
+            if not isinstance(page, dict) or not isinstance(page.get("files"), list) or page.get("next_cursor"):
+                raise RuntimeError("incomplete listing of the small file; no download")
+            if page["files"]:
+                file = page["files"][0]
+                if len(page["files"]) != 1 or not isinstance(file, dict) or file.get("name") != fill.MARKER or type(file.get("size")) is not int or file["size"] != len(fill.MARK):
+                    raise RuntimeError("small file is listed differently; no download")
+                proof["state"] = "listed"
+                mark(receipt, "marker_listed", polls=proof["polls"])
+                return
+        if time.monotonic() >= end:
+            raise RuntimeError("Lium does not list a file written by the pod; no download")
+        time.sleep(5)
 
 
 def run_remote(command, log, limit, telemetry):
@@ -1618,8 +1661,8 @@ def main():
                     receipt["reported_hourly_price"] = price
                 if status.get("status") == "RUNNING" and identity_confirmed and volume_attached(status):
                     break
-                if status.get("status") in {"CREATION_FAILED", "DELETING", "DELETED", "TERMINATED"} or time.monotonic() > deadline - ((TARGET_MINUTES-3-5) if WORKLOAD == "birefnet" else (TARGET_MINUTES-25))*60:
-                    raise RuntimeError("boot failed or exceeded 15 minutes")
+                if status.get("status") in {"CREATION_FAILED", "DELETING", "DELETED", "TERMINATED"} or time.monotonic() > deadline - ((TARGET_MINUTES-3-5) if WORKLOAD == "birefnet" else (TARGET_MINUTES-10-8) if WORKLOAD == "cachefill" else (TARGET_MINUTES-25))*60:
+                    raise RuntimeError("boot failed or exceeded its limit")
                 time.sleep(10)
                 status = api(f"/pods/{pod_id}", key=key)
             mark(receipt, "pod_running")
@@ -1647,10 +1690,13 @@ def main():
             receipt["state"] = "running"
             save_receipt(receipt)
             # Remote stdout goes to remote.log; the job log gets an inert, bounded echo.
+            if WORKLOAD == "cachefill":
+                telemetry = Telemetry(ssh, receipt)
+                prove_listing(ssh, receipt)
             left = int(deadline - time.monotonic()) - 90
             if left < 60:
                 raise RuntimeError("not enough time for benchmark")
-            telemetry = Telemetry(ssh, receipt)
+            telemetry = telemetry or Telemetry(ssh, receipt)
             mark(receipt, "benchmark_started", limit_s=left)
             with (RESULTS / "remote.log").open("wb") as log:
                 remote_args = f"{RUN_MODE} {left}" if WORKLOAD in ("qwen4", "cachefill") else RUN_MODE

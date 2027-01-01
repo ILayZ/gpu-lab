@@ -2,6 +2,9 @@
 
 No credential and no GPU work. Every file is hashed while it is written, the
 manifest goes last, so an unfinished volume is never taken for a ready one.
+
+`marker` writes a small file, then the runner checks that Lium lists it. Only
+then it starts `fill`, which needs that file, removes it and downloads.
 """
 import hashlib, http.client, importlib.util, json, os, sys, time, urllib.error, urllib.request
 from pathlib import Path
@@ -13,6 +16,8 @@ VOLUME=Path("/mnt")
 EDGE=1024*1024          # re-read from both ends of every file after closing it
 REPORT_S=15
 WARMUP_S=90             # then a transfer that cannot finish in time stops early
+MARKER="fill-probe/marker.txt"
+MARK=b"GPU Lab cache fill marker\n".ljust(512,b".")
 RESERVE_S=60            # manifest, last checks and the copy of the results
 TRANSPORT=(urllib.error.URLError,TimeoutError,ConnectionError,http.client.HTTPException)
 
@@ -86,21 +91,31 @@ def copy(obj,dst,progress,opener=open_range):
         f.seek(max(0,obj.size-EDGE));need(f.read()==tail,"file end on the volume differs")
     return {"path":obj.path,"bytes":obj.size,"sha256":obj.digest,"seconds":round(time.monotonic()-t,1)}
 
-def small_write(root):
-    """A few bytes there and back before 33 GB: the mount must really store files."""
-    path=root/"fill-probe.txt";body=os.urandom(512)
+def write_marker(root):
+    """Phase 1, before any download: 512 known bytes that the runner must see listed."""
+    path=root/MARKER
+    need(not (root/"models").exists() and not path.parent.exists(),"volume is not new")
     try:
-        with os.fdopen(os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o644),"wb") as f:f.write(body);f.flush();os.fsync(f.fileno())
-        same=path.read_bytes()==body
-        path.unlink()
+        path.parent.mkdir()
+        with os.fdopen(os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o644),"wb") as f:f.write(MARK);f.flush();os.fsync(f.fileno())
+        same=path.read_bytes()==MARK
     except OSError as e:raise Stop(f"small write to the volume failed: {type(e).__name__}") from None
-    need(same,"small file on the volume differs");need(not path.exists() and path.name not in os.listdir(root),"small file is still on the volume")
+    need(same,"small file on the volume differs")
+
+def remove_marker(root):
+    """Phase 2 starts only from the marker of phase 1 and leaves nothing of it."""
+    path=root/MARKER
+    try:
+        need(path.read_bytes()==MARK,"small file on the volume differs")
+        path.unlink();path.parent.rmdir()
+    except OSError as e:raise Stop(f"small file of phase 1 is missing or stays: {type(e).__name__}") from None
+    need(not path.exists() and path.parent.name not in os.listdir(root),"small file is still on the volume")
 
 def fill(cache,pins,root,deadline,event,opener=open_range):
     rows=cache.read_plan(pins);plan=cache.manifest(rows)
     base=root/"models"
     need(not base.exists() and not base.is_symlink(),"volume is not new")
-    small_write(root);event("small_write")
+    remove_marker(root);event("marker_removed")
     progress=Progress(plan["total_bytes"],deadline-RESERVE_S,event);objects=[]
     for o in rows:
         event("file",name=o.name,bytes=o.size)
@@ -123,17 +138,19 @@ def validate(directory,cache,pins):
     if not good:raise RuntimeError("fill report differs from the pinned weights")
     return r
 
-def main(limit):
+def main(mode,limit):
     deadline=time.monotonic()+limit;RESULTS.mkdir(exist_ok=True);event=Events(RESULTS/"events.jsonl");report={"state":"failed"}
     try:
-        event("start",limit_s=limit)
+        event("start",mode=mode,limit_s=limit)
         # Without the mount the files would land on the pod's own disk and vanish.
         need(os.path.ismount(VOLUME),"volume is not mounted")
         event("volume",filesystem=next((l.split()[2] for l in Path("/proc/mounts").read_text().splitlines() if l.split()[1]==str(VOLUME)),"unknown"))
+        if mode=="marker":
+            write_marker(VOLUME);event("marker_written",bytes=len(MARK));report={"state":"marker_written"};return 0
         report=fill(load_cache(),json.loads((HERE/"pins.json").read_text()),VOLUME,deadline,event)
         event("filled",bytes=report["total_bytes"]);return 0
     except Exception as e:
         report["error"]=str(e) if isinstance(e,Stop) else type(e).__name__;event("failed",error=report["error"]);return 1
     finally:(RESULTS/"fill-report.json").write_text(json.dumps(report,indent=2))
 
-if __name__=="__main__":sys.exit(main(int(sys.argv[1])))
+if __name__=="__main__":sys.exit(main(sys.argv[1],int(sys.argv[2])))

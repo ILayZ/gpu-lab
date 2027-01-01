@@ -155,16 +155,20 @@ found" (last one 53113852692). The documented way is a pod with the volume at
    other rental here. Right before the quote and the rent request it reads with
    the account-wide Read key that the volume is this run's and that no pod of the
    account uses it. The pod gets no credential.
-4. `fill.py` on the pod requires a real mount and an empty `models` folder,
-   writes, re-reads and removes 512 bytes, and only then downloads the three
-   pinned files. It hashes every byte while writing, re-reads both ends and
+4. **Two phases on the same pod.** `run.sh marker` requires a real mount and a
+   new volume, writes and re-reads 512 known bytes. The controller then waits up
+   to 90 seconds until Lium's file listing, read with the Read key on the runner,
+   shows exactly that file and size. A 404, another size or any other answer ends
+   the rental before a byte of the weights is requested.
+5. `run.sh fill` needs that file, removes it, checks that it is gone and only then
+   downloads the three pinned files. It hashes every byte while writing, re-reads both ends and
    writes the manifest last. After 90 seconds it stops if the measured speed
    cannot finish in time.
-5. The pod is removed. `stage_lium.py seal` compares its report with the pins,
+6. The pod is removed. `stage_lium.py seal` compares its report with the pins,
    checks that no pod of the account uses the volume and requires Lium's file
    listing with the exact sizes. Any other answer, a 404 included, never becomes
    `ready`.
-6. Any failure leaves `failed`, and the separate `cleanup` job deletes the volume.
+7. Any failure leaves `failed`, and the separate `cleanup` job deletes the volume.
 
 | Action | Confirmation |
 |---|---|
@@ -172,11 +176,11 @@ found" (last one 53113852692). The documented way is a pod with the volume at
 | `fill` | `fill Qwen4 cache RTX 3060 secure 1h max $0.20 volume 7d max $0.08 total max $0.28` |
 
 Worst case $0.28: $0.20 rental and $0.08 storage. Limits: price at most $0.20/hour, one rental, provider end after one hour,
-removal scheduled at 54 minutes, at least 300 Mbps advertised in both directions.
+removal scheduled at 54 minutes, at least 300 Mbps advertised in both directions, the 6.5 GB image reported as
+already on the node (checked before the rent request), 8 minutes to start.
 Not proven before a real run: that the mount keeps a 28 GB file, its speed,
 that closing a file means the bytes are stored, and that the file listing works
-after a pod has written. If it does not, the rental is spent without a usable
-volume. Lium's volume page (31 December) says reads and writes
+after a pod has written. If it does not, the rental ends within minutes. Lium's volume page (31 December) says reads and writes
 are free for volumes created since 30 December; no bill confirms it yet. Owner approval is needed each time.
 
 ## Notes for every live run
