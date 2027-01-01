@@ -45,6 +45,18 @@ def staged(**changes):
     return reply
 
 
+def image(*without):
+    """Fake free answers on whether a node already holds the 6.49 GB image."""
+    def reply(path,**kwargs):
+        if path.startswith('/executors/default-docker-image?'): return [{'docker_image':'other'}]
+        node=job.urllib.parse.parse_qs(path.split('?')[1])['executor_id'][0]
+        return {'is_cached_template':node not in without,'docker_image_size':6491891139,'estimated_seconds':20,'is_slow_machine':False}
+    return reply
+
+
+READY={'cache':{'state':'receipt_and_sizes_match','source_run':'123','bytes':32897838496}}
+
+
 def with_cache(replies):
     """The scripted replies, with the free cache check answered separately."""
     rest=iter(replies); cache=staged(); state={'pods':False}
@@ -52,6 +64,7 @@ def with_cache(replies):
         if path=='/volumes': state['pods']=True  # the next /pods belongs to the check
         elif path=='/pods' and state['pods']: state['pods']=False; return cache(path)
         if path.startswith('/volumes'): return cache(path)
+        if path.startswith('/executors/de'): return image()(path)
         return next(rest)
     return reply
 
@@ -60,7 +73,7 @@ class QwenSelection(unittest.TestCase):
     def setUp(self):
         names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN')
         restore=patch.multiple(job,**{n:getattr(job,n) for n in names});restore.start();self.addCleanup(restore.stop)
-        with patch.dict(os.environ,{'QWEN_TIER':'secure','QWEN_MINUTES':'30','QWEN_VOLUME':VOLUME,'QWEN_SOURCE_RUN':'123'},clear=True):job.configure_qwen()
+        with patch.dict(os.environ,{'QWEN_TIER':'secure','QWEN_MINUTES':'60','QWEN_VOLUME':VOLUME,'QWEN_SOURCE_RUN':'123'},clear=True):job.configure_qwen()
         # A receipt outside the repository; everything else keeps the real folder.
         reads=patch.dict(os.environ,{'LIUM_CACHE_ACCOUNT_READ_KEY':'account-read'}); reads.start(); self.addCleanup(reads.stop)
         self.home=Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree,self.home)
@@ -69,10 +82,10 @@ class QwenSelection(unittest.TestCase):
             with patch.object(job,'HERE',self.home): return real(plan)
         reader=patch.object(job,'staging_receipt',proof); reader.start(); self.addCleanup(reader.stop)
         write_proof(self.home)
-        self.node=test_job.SafetyTests().node()|{'tier':'secure','price_per_gpu_hour':.35,'ram_gb':55,'disk_free_gb':100,'network_download_mbps':300,'gpu_count':1}
+        self.node=test_job.SafetyTests().node()|{'tier':'secure','price_per_gpu_hour':.35,'ram_gb':55,'disk_free_gb':100,'network_download_mbps':300,'gpu_count':1,'gpu_driver':'595.58.03'}
 
     def test_price_tier_resources_and_quote(self):
-        self.assertEqual(job.MAX_RENT_ATTEMPTS,1);self.assertEqual(job.TARGET_MINUTES,30)
+        self.assertEqual(job.MAX_RENT_ATTEMPTS,1);self.assertEqual(job.TARGET_MINUTES,60)
         self.assertEqual(job.pod_name('123'),'qwen4-bench-123')
         self.assertTrue(all((job.HERE/p).is_file() for p in job.PACKAGE_FILES))
         def offers(node): return job.candidate_offers({'count':1,'nodes':[node]})
@@ -153,7 +166,7 @@ class QwenSelection(unittest.TestCase):
         text=(Path(job.__file__).parents[2]/'.github/workflows/qwen4-gpu.yml').read_text()
         for phrase in (job.QUOTE_CONFIRM,job.CONFIRM):
             self.assertTrue(phrase.endswith('max $0.35'))
-            self.assertEqual(text.count("format('"+phrase.replace('secure 30m','{0} {1}m')+"'"),1)
+            self.assertEqual(text.count("format('"+phrase.replace('secure 60m','{0} {1}m')+"'"),1)
         self.assertNotIn('$0.30',text)
 
     def test_pod_output_is_echoed_once_and_inert(self):
@@ -215,8 +228,59 @@ class QwenSelection(unittest.TestCase):
             'rejected_by':{'disk_share':1,'not_in_catalogue':1,'ram_share':1,'tier':1},'provider_choice':['tier']})
         text=' '.join(str(x) for call in out.call_args_list for x in call.args)
         self.assertIn('Provider quote summary:',text); self.assertNotIn('00000000-0000',text)
-        with patch.object(job,'api',side_effect=[feed,reply(b,a),[]]),patch.object(job,'native_summary',side_effect=KeyError),patch('builtins.print'):
-            self.assertEqual(job.select_live_offer('pub','123',1,set(),'key',{},path)['id'],a)
+        with patch.object(job,'api',side_effect=with_cache([feed,reply(b,a),[]])),patch.object(job,'native_summary',side_effect=KeyError),patch('builtins.print'):
+            self.assertEqual(job.select_live_offer('pub','123',1,set(),'key',dict(READY),path)['id'],a)
+
+    def test_image_must_already_be_on_the_node(self):
+        offers=[self.node|{'id':f'00000000-0000-4000-8000-{i:012d}','selected_price':.3+i/100,'selected_tier':'secure'} for i in range(4)]; ids=[o['id'] for o in offers]
+        def pick(*without):
+            with patch.object(job,'api',side_effect=image(*without)) as api,patch('builtins.print'):
+                receipt=dict(READY)
+                try: return job.qwen_ready_offer(offers,'key',receipt)['id'],receipt
+                finally: self.asked=len(api.call_args_list)
+        self.assertEqual(pick()[0],ids[0]); self.assertEqual(self.asked,2)
+        # The next cheapest node may hold it; at most three are asked.
+        chosen,receipt=pick(*ids[:2]); self.assertEqual(chosen,ids[2]); self.assertEqual(receipt['image_preflight']['mode'],'provider_reports_cached_template')
+        with self.assertRaisesRegex(RuntimeError,'not verified cached; no rent'): pick(*ids[:3])
+        self.assertEqual(self.asked,6)
+        refused=job.LiumAPIError.__new__(job.LiumAPIError); RuntimeError.__init__(refused,'x')
+        with patch.object(job,'api',side_effect=refused) as api,self.assertRaises(job.LiumAPIError): job.qwen_ready_offer(offers,'key',dict(READY))
+        self.assertEqual(api.call_count,1)
+
+    def test_cold_gate_counts_every_limit_and_blocks_before_rent(self):
+        offer=self.node|{'selected_price':.3,'selected_tier':'secure'}
+        def gate(receipt=READY,**change):
+            receipt=dict(receipt)
+            with patch('builtins.print'): job.cold_gate(offer|change,receipt)
+            return receipt['cold_gate']
+        report=gate()
+        self.assertEqual(report['bytes_by_source'],{'cold':244927963,'volume':32897838496,'local':0,'provider_free':0})
+        # 11 s download at 60% of 300 Mbps, and the whole copy limit: its speed is unknown.
+        self.assertEqual((report['seconds_by_source']['cold'],report['seconds_by_source']['volume'],report['paid_transfer_budget_seconds']),(11,None,611))
+        self.assertEqual(report['reserve_seconds'],8*60+60+180+300+600)
+        for receipt in ({},{'cache':{'state':'not_verified'}},{'cache':READY['cache']|{'source_run':'124'}},{'cache':READY['cache']|{'bytes':1}}):
+            with self.subTest(receipt=receipt),self.assertRaisesRegex(RuntimeError,'verified_source_evidence_missing.*no rent'): gate(receipt)
+        for speed in (None,0,.5,float('nan'),True,'300'):
+            with self.subTest(speed=speed),self.assertRaisesRegex(RuntimeError,'cold:measured_throughput_unknown.*no rent'): gate(network_download_mbps=speed)
+        with self.assertRaisesRegex(RuntimeError,'cold_time_exceeds_120s.*no rent'): gate(network_download_mbps=20)
+        with patch.object(job,'TARGET_MINUTES',30),self.assertRaisesRegex(RuntimeError,'paid_transfer_plus_reserve_exceeds_target; no rent'): gate()
+
+    def test_gate_limits_are_the_ones_the_pod_enforces(self):
+        text=(job.HERE/'bench.py').read_text()
+        for used in ('min(COPY_LIMIT_S,','min(RUNTIME_LIMIT_S,','min(load+LOAD_LIMIT_S,','>=INFERENCE_MIN_S,'): self.assertEqual(text.count(used),1,used)
+        self.assertEqual(Path(job.__file__).read_text().count('(TARGET_MINUTES-10-QWEN_BOOT_MINUTES) if WORKLOAD == "qwen4"'),1)
+        self.assertIn("- 'experiments/gpulab/cold_gate.py'",(Path(job.__file__).parents[2]/'.github/workflows/qwen4-gpu.yml').read_text())
+
+    def test_refused_gate_sends_no_rent_request(self):
+        template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG); quote=test_job.SafetyTests().quote(); quote['price_per_hour']=.35
+        refusal={'allow_paid_pod':False,'reasons':['too_slow']}
+        gate=type('Gate',(),{'evaluate':staticmethod(lambda manifest:refusal)}); real=job.load_module
+        def keygen(cmd,**kwargs): Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
+        with tempfile.TemporaryDirectory() as d,patch.object(job,'RESULTS',Path(d)),patch.object(job,'checked_context',return_value=('123','key')),patch.object(job,'load_module',side_effect=lambda n,p:gate if n=='cold_gate' else real(n,p)),\
+             patch.object(job,'api',side_effect=with_cache([[template],[],{'count':1,'nodes':[self.node]},quote,[],[],[]])) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch('builtins.print'):
+            with self.assertRaisesRegex(RuntimeError,'cold transfer gate refused: too_slow; no rent'): job.main()
+            self.assertEqual(json.loads((Path(d)/'controller.json').read_text())['cold_gate'],refusal)
+        self.assertFalse([c for c in api.call_args_list if c.args[0].endswith('/rent')])
 
     def test_summary_agrees_with_selection(self):
         variants=[{},{'gpu_memory_gb':48},{'available_now':False},{'available_gpu_count':0},{'min_rentable_gpu_count':2},
@@ -329,10 +393,10 @@ class QwenSelection(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
             with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=with_cache(replies)) as api,patch.object(job.subprocess,'run',side_effect=fake_run),patch.object(job.subprocess,'Popen',side_effect=fake_popen),patch.object(job,'validate_qwen_results') as validate,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'):
                 job.main();validate.assert_called_once_with(Path(d))
-                receipt=json.loads((Path(d)/'controller.json').read_text());self.assertEqual(receipt['state'],'finished');self.assertEqual(receipt['cleanup'],'verified_absent');self.assertEqual(receipt['target_minutes'],30);self.assertEqual(receipt['price_cap_usd_per_hour'],.35);self.assertEqual(receipt['max_requested_hours'],1);self.assertLessEqual(receipt['price_cap_usd_per_hour']*receipt['max_requested_hours'],.35)
+                receipt=json.loads((Path(d)/'controller.json').read_text());self.assertEqual(receipt['state'],'finished');self.assertEqual(receipt['cleanup'],'verified_absent');self.assertEqual(receipt['target_minutes'],60);self.assertEqual(receipt['price_cap_usd_per_hour'],.35);self.assertEqual(receipt['max_requested_hours'],1);self.assertLessEqual(receipt['price_cap_usd_per_hour']*receipt['max_requested_hours'],.35)
                 rents=[c for c in api.call_args_list if c.args[0].endswith('/rent')];self.assertEqual(len(rents),1);self.assertEqual(rents[0].args[2]['expected_price_per_gpu_hour'],.34)
                 schedule=[c for c in api.call_args_list if c.args[0].endswith('/schedule-removal')];self.assertEqual(len(schedule),1)
-                self.assertAlmostEqual((job.utc(schedule[0].args[2]['removal_scheduled_at'])-job.utc(receipt['request_utc'])).total_seconds(),24*60)
+                self.assertAlmostEqual((job.utc(schedule[0].args[2]['removal_scheduled_at'])-job.utc(receipt['request_utc'])).total_seconds(),54*60)
                 self.assertTrue(any(c.args[:2]==(f'/pods/{pod}?expected_name={name}','DELETE') for c in api.call_args_list))
 
 
@@ -363,7 +427,8 @@ class QwenSelection(unittest.TestCase):
             def keygen(cmd,**kwargs):
                 self.assertEqual(cmd[0],'ssh-keygen');Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
             with self.subTest(state=state,value=value),tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
-                with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=with_cache(replies)) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.subprocess,'Popen') as popen,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch.object(job.time,'monotonic',side_effect=[0,1000]):
+                # Import of bench.py, the rent request, then just past the 8 minute boot limit.
+                with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=with_cache(replies)) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.subprocess,'Popen') as popen,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch.object(job.time,'monotonic',side_effect=[0,0,481]):
                     with self.assertRaisesRegex(RuntimeError,error):job.main()
                     popen.assert_not_called();receipt=json.loads((Path(d)/'controller.json').read_text());self.assertEqual(receipt['cleanup'],'verified_absent')
                     self.assertEqual(len([c for c in api.call_args_list if c.args[0].endswith('/rent')]),1)

@@ -28,10 +28,10 @@ The llama.cpp archive (245 MB) is still downloaded: run 52941643376 spent 6.5 se
 - [llama.cpp b13816](https://github.com/ggml-org/llama.cpp/releases/tag/b13816), tag resolves to `2fead039fe2fd66454700420662ccb7132ef6f09`; [publisher attestation](https://github.com/ggml-org/llama.cpp/attestations/88941218) pins CPU and CUDA 12.8 prebuilt archive SHA-256. No costly runtime source compilation. `--help` and `--version` checked; exact CUDA runtime must report a 4090 and positive GPU layer offload before full inference. `--fit on --lazy-mode auto` allows host/disk placement as actually supported; no throughput promise or claim of all tensors fitting VRAM. MTP optimization deliberately deferred until baseline measured.
 
 ## Manual authorization boundary
-New `Qwen4 standalone contract smoke` workflow, PR checks without any provider key. Free native quote on `main` only, explicit owner and first attempt; shared concurrency with Madrona/ALoMa. Select `tier=secure` (default) or `spot` only with separate explicit owner approval, `minutes=30` (default) or `60`. Examples of exact confirmation strings:
+New `Qwen4 standalone contract smoke` workflow, PR checks without any provider key. Free native quote on `main` only, explicit owner and first attempt; shared concurrency with Madrona/ALoMa. Select `tier=secure` (default) or `spot` only with separate explicit owner approval, `minutes=60` (default); `30` no longer passes the transfer gate. Examples of exact confirmation strings:
 
-- `quote only Qwen4 RTX4090 secure 30m target max $0.35`
-- `rent Qwen4 RTX4090 secure 30m target 1h max $0.35`
+- `quote only Qwen4 RTX4090 secure 60m target max $0.35`
+- `rent Qwen4 RTX4090 secure 60m target 1h max $0.35`
 - `quote only Qwen4 RTX4090 spot 60m target max $0.35`
 - `rent Qwen4 RTX4090 spot 60m target 1h max $0.35`
 
@@ -42,6 +42,23 @@ The free quote prints a `Catalogue summary:` line, also saved in `quote-only.jso
 Fresh public + native quote: one RTX 4090 exactly 24GB, ≥55GB catalogue CPU RAM and ≥54GiB provider-native allocated RAM, >=100GB free disk, >=300Mbps download, driver CUDA >=12.8, selected actual rental tier, <=$0.35/hour even with provider tolerance (raised from $0.30 for Qwen4 only: free quote 52892396364 found 0 of 37 nodes qualifying, 13 blocked by price alone, cheapest $0.34). On 2026-12-30, the documented free named GET `/executors/{uuid}/quote?gpu_count=1&hours=1&volume_gb=0&backup_gb=0&template_id=…` returned actual pod RAM 54.5–54.7GiB for six listed 63GB single-GPU hosts (two Argentine nodes, four Ukrainian nodes), despite all having one-hour price $0.30. OpenAPI `JobQuoteAllocation.ram_gb` explicitly means GiB inside the pod after the host reserve. Native 55GiB rejected them; 54GiB preserves at least 4GiB above the real 50GiB floor. This is not a bypass: authenticated native dry-run remains mandatory. Exact template-local-volume allocations were 124–357GB. Actual pod also verifies one named physical 4090 with >=22.5GiB free VRAM, >=50GiB RAM/40GiB available (including cgroup cap), >=100GB free disk. **Provider TTL is 1h even in 30-minute-target mode**; schedule removal at 24/54 minutes from POST, controller deadlines 20/50 minutes, exact guarded removal on success or failure. Absolute GPU exposure cap $0.35 (no backups, migration, extra ports or retries; the cache volume is billed separately). No paid launch until accepted exact-head CI, separate owner authorization, free native quote/account check (zero charge), shared daily cap ($1, at least $0.35 available after existing spend/reservations) and external watchdog bound to `qwen4-bench-<runID>`/UUID. Qwen4 tests never activate Phase C. No permanent service created.
 
 No automatic continuation or second rental. Results: per-shard copy seconds+SHA, hardware resource and GPU/CPU/memory samples, pinned binary version, load latency, per-request TTFT/total/decode/prompt rates and token counts, decision score, log and local SHA manifest. Failed transfer/inference preserves partial telemetry before exact removal; upload follows removal on the runner, so not an independently durable pre-DELETE receipt. Actual GPU inference unavailable until separately authorized; free CPU preflight checks pinned release CLI and one small metadata shard only.
+
+**Before a rental.** Two free checks follow the provider's quote, also in `quote only`:
+
+1. The 6.49 GB image must already be on the node (`verify_cached_image`, the provider's own estimate, no guarantee). Up to three nodes are asked, cheapest first. The boot limit is therefore 8 minutes, not 15.
+2. `experiments/gpulab/cold_gate.py` adds up everything the paid hour has to move. The volume has not been measured, so its full copy limit counts:
+
+| Stage | Seconds |
+|---|---|
+| Boot limit | 480 |
+| llama.cpp archive: 11 s forecast at 300 Mbps, 60 s limit also reserved | 71 |
+| Copy from the volume, limit | 600 |
+| Model load, limit | 180 |
+| Inference, minimum | 300 |
+| Removal | 600 |
+| **Total of 3600** | **2231** |
+
+The download forecast uses the provider's catalogue speed for the node, not our own measurement. The verdict is kept in the receipt as `cold_gate`; a refusal means no rent request. Not proven by a live run yet.
 
 **GPU check.** The pinned server prints `offloaded N/N layers to GPU` only at `--log-verbosity 4`, and a build without any GPU prints it too. `gpu_offload()` therefore also requires a non-zero `CUDA0 … model buffer size`. The free CI step `bench.py --server-rehearsal` starts the real pinned CPU server with the same arguments and a 19 MB toy model, streams every prompt in both modes, requires every schema answer to have the right format, and confirms that a CPU server is rejected as GPU. It says nothing about Qwen4 quality or speed, and run 52941643376 showed the CUDA0 line on a physical card. The workflow defaults to the 60-minute target.
 
