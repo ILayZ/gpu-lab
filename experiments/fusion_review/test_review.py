@@ -5,13 +5,15 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from unittest.mock import Mock, patch
+import prepare as prep
 from prepare import *
 from review import *
 
 BASE, HEAD = "a"*40, "b"*40
-def meta():
+def meta(repo=REPO):
     def side(sha):
-        return {"sha":sha, "repo":{"full_name":REPO,"private":False},"ref":"main"}
+        return {"sha":sha, "repo":{"full_name":repo,"id":REPOSITORIES[repo],"private":False},"ref":"main"}
     return {"number":41, "state":"open", "base":side(BASE), "head":side(HEAD), "changed_files":1}
 def files():
     return [{"filename":"experiments/qwen4/bench.py","status":"modified",
@@ -33,10 +35,11 @@ class PrepTests(unittest.TestCase):
             with self.subTest(key=key),self.assertRaises(ValueError):
                 make_prompt(m,files(),"41",BASE,HEAD)
         for side in ("base","head"):
-            for mutation in ("sha","repo","private"):
+            for mutation in ("sha","repo","id","private"):
                 m=meta()
                 if mutation=="sha":m[side]["sha"]="c"*40
                 elif mutation=="repo":m[side]["repo"]["full_name"]="other/repo"
+                elif mutation=="id":m[side]["repo"]["id"]=1
                 else:m[side]["repo"]["private"]=True
                 with self.subTest(side=side,mutation=mutation),self.assertRaises(ValueError):
                     make_prompt(m,files(),"41",BASE,HEAD)
@@ -55,6 +58,90 @@ class PrepTests(unittest.TestCase):
             f=files();f[0]["patch"]="@@ -1 +1 @@\n-old\n+"+line
             with self.assertRaises(ValueError):
                 make_prompt(meta(),f,"41",BASE,HEAD)
+
+    def test_game_pilot_exact_binding_and_path_scope(self):
+        f=files();f[0]["filename"]="bot/route.py"
+        prompt=make_prompt(meta(GAME_PILOT),f,"41",BASE,HEAD,GAME_PILOT)
+        self.assertIn("Exact ILayZ/game-pilot PR #41",prompt)
+        self.assertIn("synthetic tests do not establish live success",prompt)
+        for repo in (REPO,"ILayZ/veritaslab","ilayz/game-pilot","ILayZ/game-pilot/../gpu-lab"):
+            with self.subTest(repo=repo),self.assertRaises(ValueError):
+                make_prompt(meta(GAME_PILOT),f,"41",BASE,HEAD,repo)
+        for path in ("gp42_polygon.py","bot/gp12_candidate.py","docs/GP42_POLYGON.md",
+                     ".github/workflows/tests.yml","tests/test_route.py"):
+            self.assertTrue(valid_path(path,GAME_PILOT),path)
+        for path in ("route.json","docs/routes/route.md","tests/raw.json","bot/private/key.py",
+                     "docs/recordings/a.md","bot/results/a.py","docs/session.txt","bot/frame.png",
+                     "experiments/bench.py","docs/../bot/route.py","unknown.py"):
+            self.assertFalse(valid_path(path,GAME_PILOT),path)
+        self.assertFalse(valid_path("bot/route.py",REPO))
+
+    def test_confirmation_identity_and_legacy(self):
+        prefix=f"PR 41 base {BASE} head {HEAD} with 3 interns max $0.05"
+        for repo in REPOSITORIES:
+            check_confirmation(repo,"41",BASE,HEAD,f"review {repo} {prefix}")
+        check_confirmation(REPO,"41",BASE,HEAD,f"review {prefix}")
+        for confirm in (f"review {prefix}",f"review {REPO} {prefix}",
+                        f"review {GAME_PILOT.lower()} {prefix}",
+                        f"review {GAME_PILOT} {prefix}".replace(BASE,"c"*40),
+                        f"review {GAME_PILOT} {prefix}".replace("$0.05","$0.50")):
+            with self.subTest(confirm=confirm),self.assertRaises(ValueError):
+                check_confirmation(GAME_PILOT,"41",BASE,HEAD,confirm)
+
+    def test_game_pilot_anonymous_public_fetch(self):
+        opener=Mock()
+        response=Mock()
+        response.read.return_value=b'{}'
+        opener.open.return_value.__enter__ = Mock(return_value=response)
+        opener.open.return_value.__exit__ = Mock(return_value=False)
+        with patch.object(prep.urllib.request,"build_opener",return_value=opener):
+            prep.fetch(GAME_PILOT,"41","not-a-real-token",files=True)
+            req=opener.open.call_args.args[0]
+            self.assertEqual(req.full_url,"https://api.github.com/repos/ILayZ/game-pilot/pulls/41/files?per_page=100")
+            self.assertFalse(req.has_header("Authorization"))
+            prep.fetch(REPO,"41","not-a-real-token")
+            req=opener.open.call_args.args[0]
+            self.assertEqual(req.get_header("Authorization"),"Bearer not-a-real-token")
+            with self.assertRaises(ValueError):
+                prep.fetch("other/repo","41","not-a-real-token")
+            with self.assertRaises(ValueError):
+                prep.fetch(GAME_PILOT,"41/../42","not-a-real-token")
+            self.assertEqual(opener.open.call_count,2)
+
+    def test_prepare_game_pilot_moved_or_incomplete_fails_before_output(self):
+        confirmation=f"review {GAME_PILOT} PR 41 base {BASE} head {HEAD} with 3 interns max $0.05"
+        initial=meta(GAME_PILOT)
+        f=files();f[0]["filename"]="bot/route.py"
+        def execute(response, target, confirm=confirmation):
+            with patch.object(prep,"fetch",side_effect=response) as get:
+                prep.prepare(GAME_PILOT,"41",BASE,HEAD,target,"fake",confirm)
+                return get
+        output=Mock()
+        get=execute([initial,f,copy.deepcopy(initial)],output)
+        self.assertEqual([x.args[:2] for x in get.call_args_list],[(GAME_PILOT,"41")]*3)
+        self.assertIn("Exact ILayZ/game-pilot PR #41",output.write_text.call_args.args[0])
+        for bad in ("sha","repo","id","private","changed_files"):
+            after=copy.deepcopy(initial)
+            if bad=="changed_files":after["changed_files"]=2
+            elif bad=="sha":after["head"]["sha"]="c"*40
+            elif bad=="repo":after["head"]["repo"]["full_name"]=REPO
+            elif bad=="id":after["head"]["repo"]["id"]=REPOSITORIES[REPO]
+            else:after["head"]["repo"]["private"]=True
+            target=Mock()
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                execute([initial,f,after],target)
+            target.write_text.assert_not_called()
+        target=Mock()
+        invalid=copy.deepcopy(f);invalid[0]["patch"]="@@ -1 +1 @@\n-old"
+        with self.assertRaises(ValueError):
+            execute([initial,invalid],target)
+        target.write_text.assert_not_called()
+        target=Mock()
+        with patch.object(prep,"fetch") as get:
+            with self.assertRaises(ValueError):
+                prep.prepare(GAME_PILOT,"41",BASE,HEAD,target,"fake","invalid")
+            get.assert_not_called()
+        target.write_text.assert_not_called()
 
 class GuardTests(unittest.TestCase):
     def test_bound(self):
