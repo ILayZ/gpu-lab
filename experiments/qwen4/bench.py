@@ -25,6 +25,10 @@ TASKS=json.loads((HERE/'tasks.json').read_text())
 RESULTS=HERE/'results'
 WORK=HERE/'work'
 LOCAL_VOLUME='/root'  # where the template mounts the pod's local volume
+# Run 52941643376: all 41 layers on the card, 2.8 GB server memory while answering,
+# 33.4 GB written. The 12 GB n-gram table is read from disk; the rest is spare,
+# so that the table can stay in the page cache.
+MIN_RAM_BYTES,MIN_FREE_RAM_BYTES,MIN_FREE_DISK_BYTES=28*1024**3,24*1024**3,36*10**9
 BASE='http://127.0.0.1:18080'
 MAX_RESPONSE=65536
 MAX_STREAM=512*1024
@@ -128,7 +132,7 @@ def local_volume(table=None):
     encrypted='crypt' in found.get('fstype','') or '/dev/mapper/' in found.get('source','')
     event('local_volume',mount=found.get('mount'),fstype=found.get('fstype'),looks_encrypted=encrypted,free_bytes=free)
     require(found.get('mount')==LOCAL_VOLUME and found['fstype']!='overlay','work directory is not on the local volume')
-    require(free>=100*10**9,'local volume has less than 100 GB free')
+    require(free>=MIN_FREE_DISK_BYTES,'local volume has less than 36 GB free')
     return free
 
 
@@ -152,7 +156,7 @@ def resources():
         limit=int(cg.read_text());ram=min(ram,limit);avail=min(avail,limit-int(used.read_text()))
     disk=local_volume()
     event('host',ram_bytes=ram,available_bytes=avail,disk_bytes=disk,cpus=len(os.sched_getaffinity(0)))
-    require(ram>=50*1024**3 and avail>=40*1024**3,'pod resource preflight failed')
+    require(ram>=MIN_RAM_BYTES and avail>=MIN_FREE_RAM_BYTES,'pod resource preflight failed')
     return {'gpu':name,'vram_mib':total,'vram_free_mib':free,'driver':driver,'ram_bytes':ram,'available_bytes':avail,'disk_bytes':disk,'cpus':len(os.sched_getaffinity(0))}
 
 
@@ -491,7 +495,7 @@ def validate_directory(dest):
         require(item['bytes']==size and item['sha256']==digest,'weight receipt mismatch')
     require(transfer['source']=='volume' and transfer['copy_bytes_per_s']==report['copy_bytes_per_s'],'transfer rate receipt mismatch')
     res=json.loads((dest/'resources.json').read_text())
-    require(res['gpu']=='NVIDIA GeForce RTX 4090' and 24000<=res['vram_mib']<=25000 and res['vram_free_mib']>=22500 and res['ram_bytes']>=50*1024**3 and res['available_bytes']>=40*1024**3 and res['disk_bytes']>=100*10**9,'resource receipt mismatch')
+    require(res['gpu']=='NVIDIA GeForce RTX 4090' and 24000<=res['vram_mib']<=25000 and res['vram_free_mib']>=22500 and res['ram_bytes']>=MIN_RAM_BYTES and res['available_bytes']>=MIN_FREE_RAM_BYTES and res['disk_bytes']>=MIN_FREE_DISK_BYTES,'resource receipt mismatch')
     version=(dest/'versions.txt').read_text();require(PINS['llama_commit'][:7] in version and PINS['model_revision'] in version and sha(HERE/'pins.json') in version,'version receipt mismatch')
     with (dest/'gpu.csv').open() as f:
         rows=list(csv.DictReader(f))

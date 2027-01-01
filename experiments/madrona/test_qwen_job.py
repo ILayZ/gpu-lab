@@ -101,9 +101,9 @@ class QwenSelection(unittest.TestCase):
         self.assertTrue(all((job.HERE/p).is_file() for p in job.PACKAGE_FILES))
         def offers(node): return job.candidate_offers({'count':1,'nodes':[node]})
         offer=offers(self.node)[0]
-        for field,value in [('tier','spot'),('price_per_gpu_hour',.351),('ram_gb',54.7),('disk_free_gb',99),('network_download_mbps',None),('network_download_mbps',299)]:
+        for field,value in [('tier','spot'),('price_per_gpu_hour',.351),('ram_gb',29.9),('disk_free_gb',39),('network_download_mbps',None),('network_download_mbps',299)]:
             self.assertEqual(offers(self.node|{field:value}),[])
-        payload=job.dryrun_payload('pub','123');self.assertTrue(payload['dry_run']);self.assertEqual(payload['min_ram_gb'],54);self.assertEqual(job.MIN_RAM,55);self.assertEqual(job.MIN_ALLOC_RAM,54);self.assertEqual(payload['min_disk_gb'],100);self.assertEqual(payload['min_download_mbps'],300);self.assertEqual(payload['max_price_per_gpu_hour'],.35)
+        payload=job.dryrun_payload('pub','123');self.assertTrue(payload['dry_run']);self.assertEqual(payload['min_ram_gb'],30);self.assertEqual(job.MIN_RAM,30);self.assertEqual(job.MIN_ALLOC_RAM,30);self.assertEqual(payload['min_disk_gb'],40);self.assertEqual(payload['min_download_mbps'],300);self.assertEqual(payload['max_price_per_gpu_hour'],.35)
         paid=job.provision_payload('pub','123',offer);self.assertEqual(paid['expected_price_per_gpu_hour'],.34);self.assertEqual(paid['termination_hours'],1);self.assertFalse(paid['move_on_failed_start'])
         self.assertFalse(job.valid_price(.351))
 
@@ -210,17 +210,17 @@ class QwenSelection(unittest.TestCase):
         self.assertEqual(got['only_blocker'],{'identity':{'nodes':1,'cheapest_usd_per_hour':.35},
             'network':{'nodes':1,'cheapest_usd_per_hour':.35},'price':{'nodes':3,'cheapest_usd_per_hour':.36},
             'tier':{'nodes':1,'cheapest_usd_per_hour':.22}})
-        self.assertEqual(got['limits'],{'tier':'secure','max_usd_per_hour':.35,'min_download_mbps':300,'min_disk_gb':100,'min_ram_gb':55})
+        self.assertEqual(got['limits'],{'tier':'secure','max_usd_per_hour':.35,'min_download_mbps':300,'min_disk_gb':40,'min_ram_gb':30})
         self.assertNotIn('PRIVATE',json.dumps(got))
 
     def test_one_gpu_share_of_a_whole_node(self):
         def ids(**change):
             return [n['id'] for n in job.candidate_offers({'count':1,'nodes':[self.node|change]})]
-        # Shaped like run 52899912753: enough for the node, half of it for one GPU.
-        half={'gpu_count':2,'ram_gb':62,'disk_free_gb':172}
+        # Enough for the node, half of it for one GPU, as in run 52899912753.
+        half={'gpu_count':2,'ram_gb':58,'disk_free_gb':78}
         self.assertEqual(list(job.rejections(self.node|half)),['disk_share','ram_share'])
         self.assertEqual(ids(**half),[])
-        self.assertEqual(len(ids(gpu_count=2,ram_gb=110,disk_free_gb=200)),1)
+        self.assertEqual(len(ids(gpu_count=2,ram_gb=60,disk_free_gb=80)),1)
         for unknown in (None,0,-1,True,'1',1.0):
             self.assertEqual(ids(gpu_count=unknown),[],unknown)
         with patch.object(job,'TARGET_TIER',None):  # other jobs keep their rules
@@ -231,7 +231,7 @@ class QwenSelection(unittest.TestCase):
         tmp=tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup); path=Path(tmp.name)/'receipt.json'
         # Spot still goes through the provider's dry run.
         spot=patch.object(job,'TARGET_TIER','spot'); spot.start(); self.addCleanup(spot.stop)
-        feed={'count':3,'nodes':[self.node|{'id':a,'tier':'spot'},self.node|{'id':b},self.node|{'id':c,'tier':'spot','gpu_count':2}]}
+        feed={'count':3,'nodes':[self.node|{'id':a,'tier':'spot'},self.node|{'id':b},self.node|{'id':c,'tier':'spot','gpu_count':3}]}
         def reply(node,*more):
             return {'success':True,'dry_run':True,'pod_id':None,'selected_executor':{'id':node},'price_per_hour':.3,
                     'alternatives_considered':[{'id':x,'price_per_hour':.3} for x in more]}
@@ -273,7 +273,7 @@ class QwenSelection(unittest.TestCase):
         self.assertEqual(select(quotes=priced)[0],ids[0])
         with patch.object(job,'MIN_DOWN',10): chosen,receipt,_,_=select(quotes=priced,speed={ids[0]:20}); self.assertEqual((chosen,receipt['image_preflight']['node']),(ids[1],ids[1]))
         with patch.object(job,'TARGET_MINUTES',30): self.assertRegex(select(quotes=priced)[0],'^cold transfer gate refused: .*; no rent$')
-        for change in ({'allocation':{'share':1.0,'ram_gb':53,'local_volume_gb':100,'storage_gb':100}},{'total_usd':.36},{'executor_id':VOLUME},{'lines':[]}):
+        for change in ({'allocation':{'share':1.0,'ram_gb':29,'local_volume_gb':100,'storage_gb':100}},{'total_usd':.36},{'executor_id':VOLUME},{'lines':[]}):
             with self.subTest(change=change): self.assertIn('no exact secure GPU quote',select(quotes=node_quote(**change))[0])
 
     def test_slow_answers_stop_the_search_not_the_job(self):
@@ -359,9 +359,9 @@ class QwenSelection(unittest.TestCase):
         full={'share':1.0,'ram_gb':54.6,'local_volume_gb':161,'storage_gb':None}  # free quote 53170394050
         answer=job.allocation_answer(full,1); self.assertEqual((answer['failed'],answer['container_limit'],answer['offered']['storage_gb']),([],'not stated',None))
         missing={k:v for k,v in full.items() if k!='storage_gb'}
-        for bad in (full|{'local_volume_gb':99},full|{'local_volume_gb':None},full|{'storage_gb':99},full|{'storage_gb':'PRIVATE'},full|{'storage_gb':float('nan')},missing):
+        for bad in (full|{'local_volume_gb':39},full|{'local_volume_gb':None},full|{'storage_gb':9},full|{'storage_gb':'PRIVATE'},full|{'storage_gb':float('nan')},missing):
             answer=job.allocation_answer(bad,1); self.assertIn('storage_gb',answer['failed']); self.assertNotIn('container_limit',answer)
-        self.assertEqual(job.allocation_answer(full|{'ram_gb':53},1)['failed'],['ram_gb'])
+        self.assertEqual(job.allocation_answer(full|{'ram_gb':29},1)['failed'],['ram_gb'])
         for field,value in (('WORKLOAD','birefnet'),('TARGET_TIER','spot')):
             with patch.object(job,field,value): self.assertEqual(job.allocation_answer(full,1)['failed'],['storage_gb'])
         self.assertEqual(job.REMOTE,'/root/qwen4-bench')
@@ -373,14 +373,14 @@ class QwenSelection(unittest.TestCase):
         quote=receipt['exact_node_quote']; self.assertEqual((quote['allocated_storage_gb'],quote['allocated_local_volume_gb'],quote['container_limit']),(None,161,'not stated')); self.assertIn('not measured',quote['data_on'])
 
     def test_refused_allocation_shows_the_offer_and_the_need(self):
-        full={'share':1.0,'ram_gb':55,'local_volume_gb':100,'storage_gb':100}; need={'ram_gb':54,'local_volume_gb':100,'storage_gb':100,'share':1.0}
+        full={'share':1.0,'ram_gb':30,'local_volume_gb':40,'storage_gb':10}; need=full|{}
         self.assertEqual(job.allocation_answer(full,1),{'offered':full,'needed':need,'failed':[]})
-        for change,failed in (({'ram_gb':48},['ram_gb']),({'local_volume_gb':None,'storage_gb':90},['local_volume_gb','storage_gb']),({'share':.5},['share']),({'share':'PRIVATE','note':'PRIVATE'},['share'])):
+        for change,failed in (({'ram_gb':29},['ram_gb']),({'local_volume_gb':39},['local_volume_gb']),({'local_volume_gb':None,'storage_gb':9},['local_volume_gb','storage_gb']),({'share':.5},['share']),({'share':'PRIVATE','note':'PRIVATE'},['share'])):
             answer=job.allocation_answer(full|change,1); self.assertEqual(answer['failed'],failed); self.assertNotIn('PRIVATE',str(answer))
         for bad in (None,[],'PRIVATE',{'ram_gb':float('nan')},{'ram_gb':10**400,'storage_gb':-1,'share':True}): self.assertEqual(len(job.allocation_answer(bad,1)['failed']),4)
         node='00000000-0000-4000-8000-000000000001'; receipt=dict(READY); feed={'count':1,'nodes':[self.node|{'id':node}]}
-        with patch.object(job,'api',side_effect=lambda path,**k:feed if path=='/public/v1/nodes' else node_quote(allocation=full|{'ram_gb':48})(path)),patch('builtins.print'),self.assertRaisesRegex(RuntimeError,'no exact secure'): job.select_live_offer('pub','123',1,set(),'key',receipt)
-        row=receipt['exact_node_quote_candidates'][0]; self.assertEqual((row['phase'],row['allocation']['failed'],row['allocation']['offered']['ram_gb']),('quote_allocation',['ram_gb'],48))
+        with patch.object(job,'api',side_effect=lambda path,**k:feed if path=='/public/v1/nodes' else node_quote(allocation=full|{'ram_gb':29})(path)),patch('builtins.print'),self.assertRaisesRegex(RuntimeError,'no exact secure'): job.select_live_offer('pub','123',1,set(),'key',receipt)
+        row=receipt['exact_node_quote_candidates'][0]; self.assertEqual((row['phase'],row['allocation']['failed'],row['allocation']['offered']['ram_gb']),('quote_allocation',['ram_gb'],29))
 
     def test_provider_answer_about_the_image_is_recorded_as_known_fields_only(self):
         self.assertEqual(job.image_answer({'is_cached_template':'PRIVATE','estimated_seconds':'PRIVATE','is_slow_machine':None,'docker_image_size':1,'note':'PRIVATE'}),{'cached':None,'estimated_s':None,'slow_node':None,'expected_size':False})
@@ -484,9 +484,9 @@ class QwenSelection(unittest.TestCase):
 
     def test_summary_agrees_with_selection(self):
         variants=[{},{'gpu_memory_gb':48},{'available_now':False},{'available_gpu_count':0},{'min_rentable_gpu_count':2},
-                  {'min_rentable_gpu_count':True},{'disk_free_gb':99},{'ram_gb':54},{'cuda_driver':'12.7'},{'network_upload_mbps':99},
+                  {'min_rentable_gpu_count':True},{'disk_free_gb':39},{'ram_gb':29},{'cuda_driver':'12.7'},{'network_upload_mbps':99},
                   {'network_download_mbps':299},{'tier':'spot'},{'tier':[]},{'price_per_gpu_hour':.351},{'price_per_gpu_hour':float('nan')},
-                  {'gpu_count':2,'disk_free_gb':200},{'gpu_count':2,'ram_gb':110}]
+                  {'gpu_count':2,'disk_free_gb':80},{'gpu_count':2,'ram_gb':60,'disk_free_gb':78}]
         for change in variants:
             feed={'count':1,'nodes':[self.node|change]}
             with self.subTest(change=change):

@@ -32,8 +32,8 @@ class ContractSmoke(unittest.TestCase):
         free,seen=check(overlay+volume)
         self.assertEqual((free,seen),(161*10**9,{'mount':'/root','fstype':'ext4','looks_encrypted':True,'free_bytes':161*10**9}))
         self.assertFalse(check(overlay+volume.replace('/dev/mapper/pod-1','/dev/sda1'))[1]['looks_encrypted'])
-        self.assertEqual(check(overlay+volume,free=100*10**9)[0],100*10**9)
-        self.assertIn('less than 100 GB',check(overlay+volume,free=100*10**9-1)[0])
+        self.assertEqual(check(overlay+volume,free=36*10**9)[0],36*10**9)
+        self.assertIn('less than 36 GB',check(overlay+volume,free=36*10**9-1)[0])
         wrong='not on the local volume'
         for table,work in ((overlay,'/root/qwen4-bench/work'),(overlay+volume,'/tmp/qwen4-bench/work'),(overlay+volume,'/rootless/work'),('','/root/work'),
                            (overlay+volume.replace('ext4','overlay'),'/root/work'),(overlay+volume+volume.replace(' /root ',' /root/qwen4-bench '),'/root/qwen4-bench/work')):
