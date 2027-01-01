@@ -110,9 +110,10 @@ The native quote and paid entrypoint demand authenticated deployment-estimate
 for every image before any named rent (default metadata alone, including
 pre_pull=False, is not proof). It must give the exact template size, a
 non-slow machine and an estimate <=120s; otherwise fail closed without rent.
-Since the owner's decision of 2027-01-01 `cached: false` is accepted within
-that estimate: quote 53151385888 had refused a node with 60s. The pull is then
-part of the paid start, bounded by the 5 minute boot limit.
+Without a cached image that is a refusal too, unless the launch names the
+exception: `image_start: owner exception 120s` and a confirmation ending in
+` image exception 120s`. Quote 53151385888 had refused a node with 60s. The
+paid pull is then recorded and bounded by the 5 minute boot limit.
 Provider cached indication is not a permanent guarantee; physical boot
 deadline still enforced. If no qualifying node, validate the actual
 default CUDA13 image separately instead of relaxing owner threshold.

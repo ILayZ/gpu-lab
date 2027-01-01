@@ -6,7 +6,7 @@ import test_job
 
 class BiRefNetSelection(unittest.TestCase):
     def setUp(self):
-        names=("WORKLOAD","POD_PREFIX","PACKAGE_FILES","RUN_MODE","HERE","RESULTS","REMOTE","CONFIRM","QUOTE_CONFIRM","MAX_RENT_ATTEMPTS","MAX_PRICE","MIN_RAM","MIN_ALLOC_RAM","MIN_DISK","MIN_DOWN","TARGET_MINUTES","TARGET_TIER","TARGET_GPU")
+        names=("IMAGE_EXCEPTION","WORKLOAD","POD_PREFIX","PACKAGE_FILES","RUN_MODE","HERE","RESULTS","REMOTE","CONFIRM","QUOTE_CONFIRM","MAX_RENT_ATTEMPTS","MAX_PRICE","MIN_RAM","MIN_ALLOC_RAM","MIN_DISK","MIN_DOWN","TARGET_MINUTES","TARGET_TIER","TARGET_GPU")
         restore=patch.multiple(job,**{n:getattr(job,n) for n in names})
         restore.start();self.addCleanup(restore.stop)
         with patch.dict(os.environ,{"BIREFNET_GPU":"RTX 3060","BIREFNET_TIER":"secure"},clear=True):job.configure_birefnet()
@@ -80,6 +80,32 @@ exit 0
             self.assertEqual(api.call_count,2)
         with patch.object(job,"api",side_effect=[feed,q,default,good|{"is_cached_template":False,"estimated_seconds":121}]),self.assertRaisesRegex(RuntimeError,"no exact secure GPU quote"):
             job.select_live_offer("pub","123",1,set(),"key",{})
+    def test_image_exception_and_allocation_diagnostics(self):
+        node="00000000-0000-4000-8000-000000000001"
+        feed={"count":1,"nodes":[self.node|{"id":node,"gpu_driver":"615.71.09"}]}
+        full={"share":1.0,"ram_gb":24,"local_volume_gb":40,"storage_gb":40}
+        q={"executor_id":node,"gpu_count":1,"hours":1,"price_per_hour":.15,"total_usd":.15,"lines":[{"item":"compute","unit":"hour","rate_usd":.15,"quantity":1,"amount_usd":.15}],"allocation":full}
+        default=[{"docker_image":"daturaai/pytorch","docker_image_tag":job.TAG,"pre_pull":False}]
+        missing={"is_cached_template":False,"docker_image_size":6491891139,"estimated_seconds":60,"is_slow_machine":False}
+        # Strict by default, accepted only when this launch names the exception.
+        with patch.object(job,"api",side_effect=[feed,q,default,missing]),self.assertRaisesRegex(RuntimeError,"no exact secure GPU quote"):
+            job.select_live_offer("pub","123",1,set(),"key",{})
+        with patch.dict(os.environ,{"BIREFNET_GPU":"RTX 3060","BIREFNET_TIER":"secure","IMAGE_START":"owner exception 120s"},clear=True):job.allow_image_exception()
+        self.assertTrue(job.CONFIRM.endswith("max $0.30 image exception 120s"))
+        receipt={}
+        with patch.object(job,"api",side_effect=[feed,q,default,missing,[]]):offer=job.select_live_offer("pub","123",1,set(),"key",receipt)
+        row=receipt["image_preflight"]["exception"]
+        self.assertEqual(offer["id"],node);self.assertIn("birefnet",row["name"]);self.assertIs(row["image_cached"],False)
+        self.assertEqual((row["paid_transfer_bytes"],row["estimated_seconds"],row["boot_limit_seconds"],row["max_start_usd"]),(6491891139,60,300,.0125))
+        for change in ({"estimated_seconds":121},{"is_slow_machine":True}):
+            with patch.object(job,"api",side_effect=[feed,q,default,missing|change]),self.assertRaisesRegex(RuntimeError,"no exact secure GPU quote"):
+                job.select_live_offer("pub","123",1,set(),"key",{})
+        for change,failed in (({"ram_gb":15},["ram_gb"]),({"storage_gb":None},["storage_gb"]),({"share":.5},["share"]),({"local_volume_gb":"PRIVATE"},["local_volume_gb"])):
+            receipt={}
+            with patch.object(job,"api",side_effect=[feed,q|{"allocation":full|change}]),self.assertRaisesRegex(RuntimeError,"no exact secure GPU quote"):
+                job.select_live_offer("pub","123",1,set(),"key",receipt)
+            row=receipt["exact_node_quote_candidates"][0]
+            self.assertEqual(row["allocation"]["failed"],failed);self.assertEqual(row["allocation"]["needed"]["ram_gb"],16);self.assertNotIn("PRIVATE",json.dumps(receipt))
     def test_direct_quote_redacted_failure_diagnostics(self):
         a,b="00000000-0000-4000-8000-000000000001","00000000-0000-4000-8000-000000000002"
         feed={"count":2,"nodes":[self.node|{"id":a,"gpu_driver":"615.71.09"},self.node|{"id":b,"gpu_driver":"615.71.09"}]}

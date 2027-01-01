@@ -54,6 +54,29 @@ class Tests(unittest.TestCase):
         m["not_applicable"] = []
         self.assertIn("cold_bytes_exceeds_2GB_cache_required",evaluate(m)["reasons"])
 
+    def test_named_image_exception(self):
+        row = dict(name="exp, owner 2027-01-01", scope=SCOPE, image_cached=False, paid_transfer_bytes=6_491_891_139,
+                   estimated_seconds=60, limit_seconds=120, slow_node=False, boot_limit_seconds=480)
+        def report(change=None, load=500, absent=("dependency",)):
+            m = manifest(artifact("model","weight",100), target=3600)
+            m["not_applicable"] = list(absent)
+            m["reserve_seconds"]["load"] = load
+            if change is not None: m["image_start_exception"] = {**row, **change}
+            return evaluate(m)
+        ok = report({})
+        self.assertTrue(ok["allow_paid_pod"])
+        self.assertEqual(ok["image_start_exception"]["paid_transfer_bytes"], 6_491_891_139)
+        self.assertIn("inventory_categories_unaccounted", report()["reasons"])
+        for change in ({"name":""},{"scope":"other"},{"image_cached":True},{"image_cached":None},{"slow_node":None},{"slow_node":True},
+                       {"paid_transfer_bytes":0},{"estimated_seconds":121},{"estimated_seconds":None},{"estimated_seconds":float("nan")},
+                       {"limit_seconds":121},{"boot_limit_seconds":100},{"boot_limit_seconds":None}):
+            with self.subTest(change=change):
+                self.assertIn("invalid_image_start_exception", report(change)["reasons"])
+        self.assertIn("invalid_image_start_exception", report({}, load=479)["reasons"])
+        self.assertIn("invalid_image_start_exception", report({}, absent=("dependency","image"))["reasons"])
+        m = manifest(artifact("model","weight",100)); m["image_start_exception"] = "yes"
+        self.assertIn("invalid_image_start_exception", evaluate(m)["reasons"])
+
     def test_qwen_32_9_gb(self):
         m = manifest(artifact("Qwen weights","weight",32_897_838_496),rate=1000)
         self.assertFalse(evaluate(m)["allow_paid_pod"])

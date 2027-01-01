@@ -21,6 +21,11 @@ on:
         description: 'quote only BiRefNet GPU TIER 15m target max $0.30 OR rent BiRefNet GPU TIER 15m target 1h max $0.30'
         type: string
         required: true
+      image_start:
+        description: 'cached only = the image must be on the node; the exception also accepts a start the provider estimates within 120 s'
+        type: choice
+        options: ['cached only', 'owner exception 120s']
+        default: 'cached only'
 permissions:
   contents: read
 jobs:
@@ -37,7 +42,7 @@ jobs:
           python3 -m unittest -v test_job test_aloma_job test_qwen_job test_birefnet_job
           bash -n ../birefnet/run.sh ../birefnet/preflight-cuda.sh
   quote-only:
-    if: github.event_name == 'workflow_dispatch' && inputs.confirmation == format('quote only BiRefNet {0} {1} 15m target max $0.30', inputs.gpu, inputs.tier) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    if: github.event_name == 'workflow_dispatch' && inputs.confirmation == format('quote only BiRefNet {0} {1} 15m target max $0.30{2}', inputs.gpu, inputs.tier, inputs.image_start == 'owner exception 120s' && ' image exception 120s' || '') && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
     environment: lium-lumine2
     concurrency:
       group: madrona-grenoble-rental
@@ -47,6 +52,7 @@ jobs:
     env:
       BIREFNET_GPU: ${{ inputs.gpu }}
       BIREFNET_TIER: ${{ inputs.tier }}
+      IMAGE_START: ${{ inputs.image_start }}
       CONFIRM: ${{ inputs.confirmation }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -71,7 +77,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
   single-gpu:
-    if: github.event_name == 'workflow_dispatch' && inputs.confirmation == format('rent BiRefNet {0} {1} 15m target 1h max $0.30', inputs.gpu, inputs.tier) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    if: github.event_name == 'workflow_dispatch' && inputs.confirmation == format('rent BiRefNet {0} {1} 15m target 1h max $0.30{2}', inputs.gpu, inputs.tier, inputs.image_start == 'owner exception 120s' && ' image exception 120s' || '') && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
     environment: lium-lumine2
     concurrency:
       group: madrona-grenoble-rental
@@ -81,6 +87,7 @@ jobs:
     env:
       BIREFNET_GPU: ${{ inputs.gpu }}
       BIREFNET_TIER: ${{ inputs.tier }}
+      IMAGE_START: ${{ inputs.image_start }}
       CONFIRM: ${{ inputs.confirmation }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683

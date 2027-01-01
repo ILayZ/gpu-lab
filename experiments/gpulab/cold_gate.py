@@ -26,6 +26,18 @@ def seconds(n, mbps):
 def ceil(x):
     return -(-x.numerator // x.denominator)
 
+def image_exception(row, scope, reserve):
+    """A named, explicitly launched exception: the image is pulled during a paid start."""
+    estimate = row.get("estimated_seconds") if isinstance(row, dict) else None
+    limit = row.get("limit_seconds") if isinstance(row, dict) else None
+    boot = row.get("boot_limit_seconds") if isinstance(row, dict) else None
+    return (positive_int(limit) and limit <= MAX_COLD_SECONDS and positive_int(boot) and boot >= limit
+            and type(estimate) in (int, float) and 0 <= estimate <= limit
+            and nonempty(row.get("name")) and nonempty(scope) and row.get("scope") == scope
+            and row.get("image_cached") is False and row.get("slow_node") is False
+            and positive_int(row.get("paid_transfer_bytes"))
+            and isinstance(reserve, dict) and positive_int(reserve.get("load")) and reserve["load"] >= boot)
+
 def evaluate(manifest):
     """Report a deterministic disposition; a valid manifest is not an authorization."""
     fail = []
@@ -98,6 +110,13 @@ def evaluate(manifest):
     if not isinstance(absent, list) or any(not isinstance(x, str) or x not in CATEGORIES for x in absent):
         fail.append("invalid_not_applicable")
         absent = []
+    exception = manifest.get("image_start_exception")
+    if exception is not None:
+        # Not "nothing to transfer": the bytes are paid and reported, and the
+        # whole boot limit, not the estimate, is in the load reserve.
+        if not image_exception(exception, scope, reserve) or "image" in categories | set(absent):
+            fail.append("invalid_image_start_exception")
+        categories = categories | {"image"}
     if categories & set(absent) or categories | set(absent) != CATEGORIES:
         fail.append("inventory_categories_unaccounted")
     rates = manifest.get("measured_mbps")
@@ -167,7 +186,8 @@ def evaluate(manifest):
             "paid_transfer_budget_seconds": None if paid_budget is None else ceil(paid_budget),
             "reserve_seconds": reserve_total,
             "volume_trial_hard_cap_seconds": volume_trial_cap,
-            "provider_free_deadline_seconds": free_deadline if totals["provider_free"] else None}
+            "provider_free_deadline_seconds": free_deadline if totals["provider_free"] else None,
+            "image_start_exception": exception}
 
 def unique_object(pairs):
     obj = {}

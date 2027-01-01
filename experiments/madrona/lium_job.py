@@ -63,6 +63,11 @@ RUN_MODE = "gpu"
 FILL_RESULTS = {"fill-report.json", "events.jsonl"}
 QWEN_BOOT_MINUTES = 8  # the image is on the node or promised within IMAGE_START_S
 IMAGE_START_S = 120  # longest start the provider may estimate
+IMAGE_BYTES = 6491891139
+# An image that is not on the node is refused unless this launch names the
+# owner's exception: workflow input, environment and confirmation sentence.
+IMAGE_START_CHOICES = ("cached only", "owner exception 120s")
+IMAGE_EXCEPTION = False
 QWEN_NODES = 10  # free questions, three requests each
 SEARCH_S = 90  # all questions together: shorter than IMAGE_EVIDENCE_S and the quote step
 CALL_S = 10
@@ -705,10 +710,29 @@ def image_answer(estimate):
     return {"cached":flag("is_cached_template"),"estimated_s":seconds if finite_number(seconds) else None,
             "slow_node":flag("is_slow_machine"),"expected_size":estimate.get("docker_image_size")==6491891139}
 
+def boot_limit_s():
+    return 60*(5 if WORKLOAD=="birefnet" else QWEN_BOOT_MINUTES)
+
+def image_exception(offer, seconds):
+    """What the exception costs at most: the pull is paid and bounded by the boot limit."""
+    return {"name":f"{WORKLOAD} image start, owner 2027-01-01","image_cached":False,"paid_transfer_bytes":IMAGE_BYTES,
+            "estimated_seconds":seconds,"limit_seconds":IMAGE_START_S,"slow_node":False,"boot_limit_seconds":boot_limit_s(),
+            "max_start_usd":round(offer["selected_price"]*boot_limit_s()/3600,4)}
+
+def allow_image_exception():
+    """Read this launch's choice; the default is strict."""
+    global IMAGE_EXCEPTION, CONFIRM, QUOTE_CONFIRM
+    choice=os.getenv("IMAGE_START") or IMAGE_START_CHOICES[0]
+    if choice not in IMAGE_START_CHOICES:raise SystemExit("unknown image start choice; no rent")
+    IMAGE_EXCEPTION=choice==IMAGE_START_CHOICES[1]
+    if IMAGE_EXCEPTION:
+        if TARGET_TIER!="secure":raise SystemExit("image start exception is for secure nodes only; no rent")
+        CONFIRM+=" image exception 120s";QUOTE_CONFIRM+=" image exception 120s"
+
 def allocation_answer(allocation, gpu_count):
     """The offered share of a node against what we need: our numbers and its numbers."""
     allocation=allocation if isinstance(allocation,dict) else {}
-    number=lambda k:allocation[k] if finite_number(allocation.get(k)) else None
+    number=lambda k:allocation[k] if type(allocation.get(k)) in (int,float) and 0<=allocation[k]<=10**9 else None
     need={"ram_gb":MIN_ALLOC_RAM,"local_volume_gb":MIN_DISK,"storage_gb":MIN_DISK}
     got={k:number(k) for k in (*need,"share")}
     short=[k for k,least in need.items() if not at_least(got[k],least)]
@@ -718,9 +742,8 @@ def allocation_answer(allocation, gpu_count):
 
 def verify_cached_image(offer, key, receipt, end=None):
     """The tested CUDA12.8 image is >2GB: reject an unknown billable cold pull.
-    Owner's rule of 2027-01-01 for BiRefNet and Qwen4: an image that is not on
-    the node is accepted too if the provider estimates a start within
-    IMAGE_START_S on a node it does not call slow. Our boot limit still holds.
+    Only a launch that names the owner's exception accepts an image that is not
+    on the node: start estimated within IMAGE_START_S, node not called slow.
     Default-image API is keyed by exact full GPU name and driver; every
     image needs the exact provider estimate. That is an estimate, not a
     guarantee; actual boot remains bounded.
@@ -740,11 +763,12 @@ def verify_cached_image(offer, key, receipt, end=None):
     q=urllib.parse.urlencode({"template_id":TEMPLATE,"executor_id":offer["id"]})
     estimate=api("/executors/deployment-estimate?"+q,key=key,**call_time(end))
     cached=estimate.get("is_cached_template") if isinstance(estimate,dict) else None
-    known=cached is True or cached is False and WORKLOAD in ("birefnet","qwen4")
+    known=cached is True or cached is False and IMAGE_EXCEPTION
     if not known or estimate.get("docker_image_size")!=6491891139 or not finite_number(estimate.get("estimated_seconds")) or not 0<=estimate["estimated_seconds"]<=IMAGE_START_S or estimate.get("is_slow_machine") is not False:
         if receipt is not None:receipt["image_preflight"]={"mode":"cache_not_verified","image_bytes":6491891139,"matches_default":default,"provider_answer":image_answer(estimate)}
         raise RuntimeError("6.49GB template not verified cached; no rent")
     info={"mode":"provider_reports_cached_template" if cached else "provider_estimates_image_start","image_bytes":6491891139,"deployment_estimated_s":estimate["estimated_seconds"],"matches_default":default,"cache_guarantee":False}
+    if not cached:info["exception"]=image_exception(offer,estimate["estimated_seconds"])
     if receipt is not None:
         receipt["image_preflight"]=info|{"node":offer["id"],"template":TEMPLATE,"tag":TAG,"checked_utc":dt.datetime.now(dt.timezone.utc).isoformat()}
     print("Image preflight:",json.dumps(info,allow_nan=False),flush=True)
@@ -778,7 +802,7 @@ def secure_node_quotes(matching,key,receipt,receipt_path=None):
         node=canonical_uuid(n.get("id"))
         # The Qwen4 log is public and needs no node identity.
         name={"candidate":number} if WORKLOAD=="qwen4" else {"node":node}
-        temp={}
+        temp={};share=None
         if node is None or n.get("tier")!="secure" or list(rejections(n)):
             raise RuntimeError("invalid secure catalogue node")
         if time.monotonic()>=end:
@@ -823,7 +847,7 @@ def secure_node_quotes(matching,key,receipt,receipt_path=None):
             # Only known local constant messages; never remote response text.
             reason=str(err) if type(err) is RuntimeError and str(err) in fixed_reasons else type(err).__name__
             answer=temp.get("image_preflight",{}).get("provider_answer")
-            extra={"image":answer} if answer else {"allocation":share} if phase=="quote_allocation" else {}
+            extra={"image":answer} if answer else {"allocation":share} if phase=="quote_allocation" and share else {}
             diagnostics.append({**name,"status":"rejected","phase":phase,"reason":reason}|extra)
         # Kept even if the step is stopped from outside.
         if receipt is not None and receipt_path is not None:save_receipt(receipt,receipt_path)
@@ -941,7 +965,7 @@ def secure_qwen_node_quote(matching, key, receipt, receipt_path=None):
 def image_evidence(offer, receipt):
     """The fresh provider answer that exactly this node starts our image soon, or None."""
     seen = receipt.get("image_preflight")
-    modes = ("provider_reports_cached_template", "provider_estimates_image_start")
+    modes = ("provider_reports_cached_template",) + (("provider_estimates_image_start",) if IMAGE_EXCEPTION else ())
     if not isinstance(seen, dict) or seen.get("mode") not in modes:
         return None
     wanted = {"mode": seen["mode"], "image_bytes": 6491891139,
@@ -999,7 +1023,8 @@ def cold_manifest(offer, receipt):
         artifacts.append({"id": runtime, "kind": "dependency", "source": "cold", "bytes": bench.RUNTIME_BYTES,
                           "sha256": pins["binaries"][runtime]})
     image = image_evidence(offer, receipt)
-    lock = {"template": TEMPLATE, "image_tag": TAG, "image_evidence": image,
+    exception = receipt["image_preflight"].get("exception") if image else None
+    lock = {"template": TEMPLATE, "image_tag": TAG, "image_evidence": image, "image_exception": exception,
             "runtime_run": RUNTIME_SOURCE_RUN,
             "artifacts": [[a["id"],a["source"],a["bytes"],a["sha256"],a.get("proof")] for a in artifacts]}
     speed = offer.get("network_download_mbps")
@@ -1007,11 +1032,12 @@ def cold_manifest(offer, receipt):
         "scope": scope, "target_seconds": TARGET_MINUTES * 60, "inventory_complete": True,
         "inventory_lock_sha256": hashlib.sha256(json.dumps(lock, sort_keys=True).encode()).hexdigest(),
         "cold_fallback_disabled": True, "artifacts": artifacts,
-        # The image is on the node, or the provider pulls it while the pod
-        # starts and estimates at most IMAGE_START_S. Neither is a guarantee and
-        # the start is paid, so the whole boot limit is in the reserve. Without
-        # the evidence the gate blocks.
-        "not_applicable": ["image"] if image else [],
+        # Nothing is transferred for an image the provider reports on this node.
+        # That is a report, not a guarantee, and the start is paid, so the boot
+        # limit is in the reserve. An image that is not there is a paid pull and
+        # only passes as the named exception. Without evidence the gate blocks.
+        "not_applicable": ["image"] if image and not exception else [],
+        **({"image_start_exception": exception | {"scope": scope}} if exception else {}),
         # The catalogue's estimate for this node, not our measurement; the gate plans with 60%.
         "measured_mbps": {"cold": {"mbps": int(speed) if finite_number(speed) else None, "scope": scope,
                                    "receipt": "provider catalogue estimate, not measured by us"}},
@@ -2131,6 +2157,7 @@ def configure_qwen():
     if RUNTIME_SOURCE_RUN:
         suffix=f" runtime cache run {RUNTIME_SOURCE_RUN}"
         CONFIRM+=suffix;QUOTE_CONFIRM+=suffix
+    allow_image_exception()
 
 
 
@@ -2194,6 +2221,7 @@ def configure_birefnet():
     TARGET_MINUTES, TARGET_TIER, MAX_RENT_ATTEMPTS = 15, tier, 1
     CONFIRM = f"rent BiRefNet {gpu} {tier} 15m target 1h max $0.30"
     QUOTE_CONFIRM = f"quote only BiRefNet {gpu} {tier} 15m target max $0.30"
+    allow_image_exception()
 
 def interrupted(*_):
     raise KeyboardInterrupt
