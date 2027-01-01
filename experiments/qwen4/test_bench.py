@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import struct
 import tempfile
 import threading
 import time
@@ -69,7 +70,7 @@ class ContractSmoke(unittest.TestCase):
         self.assertEqual(got(flags,[int(x) for x in flags['expected']]),(False,False,False,0,False))
         fenced=bench.grade(words,'```json\n'+json.dumps(right)+'\n```'); self.assertEqual((fenced['schema_ok'],fenced['correct']),(False,n))
         for task in bench.TASKS: self.assertLessEqual(set(task['expected']),set(task['labels']))
-        rows=[dict(id=t['id'],mode=m,repeat=r,**bench.grade(t,json.dumps(['outside enum']*n if t is words else t['expected']))) for t,m,r in bench.plan()]
+        rows=[dict(id=t['id'],mode=m,repeat=r,token_limited=False,**bench.grade(t,json.dumps(['outside enum']*n if t is words else t['expected']))) for t,m,r in bench.plan()]
         for row in bench.summarize(rows)[:2]: self.assertEqual((row['format_ok'],row['schema_ok'],row['correct_items']),(2,0,0),row['mode'])
 
     def test_answers_of_the_first_paid_run(self):
@@ -82,8 +83,8 @@ class ContractSmoke(unittest.TestCase):
         for task in (bench.TASKS[0],bench.TASKS[2]):
             for mode in bench.MODES:
                 text=json.dumps(task['expected'])
-                raw=b'data: '+json.dumps({'content':text,'stop':True,'timings':{'prompt_n':9,'predicted_n':9,'predicted_per_second':40,'prompt_per_second':300}}).encode()+b'\n\n'
-                with patch.object(bench,'call',side_effect=[Response(b'{"prompt":"templated"}'),Response(raw)]) as call:
+                raw=b'data: '+json.dumps({'content':text,'stop':True,'stop_type':'eos','timings':{'prompt_n':9,'predicted_n':9,'predicted_per_second':40,'prompt_per_second':300}}).encode()+b'\n\n'
+                with patch.object(bench,'call',side_effect=[Response(json.dumps({"prompt":task['prompt']+"\n<assistant>"}).encode()),Response(raw)]) as call:
                     self.assertTrue(bench.complete(task,mode,0)['pass'])
                 sent=[c.args[1] for c in call.call_args_list]
                 self.assertEqual('json_schema' in sent[1],mode=='schema')
@@ -94,11 +95,37 @@ class ContractSmoke(unittest.TestCase):
 
     def test_stream_entry_point(self):
         task=bench.TASKS[0]; text=json.dumps(task['expected'])
-        rows=[{'content':text[:8],'stop':False},{'content':text[8:],'stop':False},{'stop':True,'timings':{'prompt_n':100,'predicted_n':32,'predicted_per_second':40,'prompt_per_second':300}}]
+        rows=[{'content':text[:8],'stop':False},{'content':text[8:],'stop':False},{'stop':True,'stop_type':'eos','timings':{'prompt_n':100,'predicted_n':32,'predicted_per_second':40,'prompt_per_second':300}}]
         raw=b''.join(b'data: '+json.dumps(x).encode()+b'\n\n' for x in rows)
-        with patch.object(bench,'call',side_effect=[Response(b'{"prompt":"templated"}'),Response(raw)]):
+        with patch.object(bench,'call',side_effect=[Response(json.dumps({"prompt":task['prompt']+"\n<assistant>"}).encode()),Response(raw)]):
             row=bench.complete(task,'free',0)
         self.assertTrue(row['pass']); self.assertEqual(row['output_tokens'],32)
+
+    def test_v2_budget_stop_evidence_and_metadata(self):
+        task=bench.TASKS[0]; text=json.dumps(task['expected'])
+        def invoke(stop):
+            raw=b'data: '+json.dumps({'content':text,'stop':True,'stop_type':stop,'timings':{'prompt_n':100,'predicted_n':bench.OUT_TOKENS,'predicted_per_second':40,'prompt_per_second':300}}).encode()+b'\n\n'
+            with patch.object(bench,'call',side_effect=[Response(json.dumps({'prompt':task['prompt']+'<think>\n</think>'}).encode()),Response(raw)]) as call:
+                answer=bench.complete(task,'free',0)
+            self.assertEqual(call.call_args_list[1].args[1]['n_predict'],512)
+            return answer
+        row=invoke('limit');self.assertTrue(row['pass']);self.assertTrue(row['token_limited'])
+        self.assertEqual(row['template']['thinking_marker_state'],'closed')
+        self.assertFalse(invoke('eos')['token_limited'])
+        with self.assertRaises(RuntimeError):invoke('none')
+        def u32(x):return struct.pack('<I',x)
+        def u64(x):return struct.pack('<Q',x)
+        def st(x):
+            b=x.encode();return u64(len(b))+b
+        template='{% if enable_thinking %}<think>{% else %}</think>{% endif %}'
+        gguf=b'GGUF'+u32(3)+u64(0)+u64(2)+st('tokenizer.ggml.tokens')+u32(9)+u32(8)+u64(2)+st('one')+st('two')+st('tokenizer.chat_template')+u32(8)+st(template)
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'small.gguf';path.write_bytes(gguf)
+            info=bench.gguf_template_info(path)
+            self.assertTrue(info['enable_thinking_key'])
+            self.assertEqual(info['sha256'],hashlib.sha256(template.encode()).hexdigest())
+            path.write_bytes(gguf[:-1])
+            with self.assertRaises(RuntimeError):bench.gguf_template_info(path)
 
     def test_gpu_offload_needs_weights_on_the_device(self):
         # Line shapes captured from real b13816 logs. The CPU-only build prints
@@ -121,8 +148,8 @@ class ContractSmoke(unittest.TestCase):
         rows=[]
         for task,mode,repeat in bench.plan():
             text=json.dumps(task['expected'])
-            rows.append(dict(id=task['id'],mode=mode,repeat=repeat,response=text,**bench.grade(task,text),ttft_s=.1,elapsed_s=1,prompt_tokens=100,cache_tokens=0,output_tokens=20,decode_tps=40,prompt_tps=300))
-        r={'model_revision':bench.PINS['model_revision'],'llama_commit':bench.PINS['llama_commit'],'tasks_sha256':bench.sha(bench.HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume','copy_s':120,'load_s':50,'copy_bytes_per_s':1e8,'offloaded_layers':10,'gpu_model_mib':20000.0,'rows':rows,'passed':len(rows),'summary':bench.summarize(rows)}
+            rows.append(dict(id=task['id'],mode=mode,repeat=repeat,response=text,**bench.grade(task,text),ttft_s=.1,elapsed_s=1,prompt_tokens=100,cache_tokens=0,output_tokens=20,decode_tps=40,prompt_tps=300,stop_type='eos',token_limited=False,template=bench.template_evidence(task['prompt'],task)))
+        r={'model_revision':bench.PINS['model_revision'],'llama_commit':bench.PINS['llama_commit'],'tasks_sha256':bench.sha(bench.HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume','benchmark_protocol':bench.BENCH_PROTOCOL,'output_token_cap':bench.OUT_TOKENS,'copy_s':120,'load_s':50,'copy_bytes_per_s':1e8,'offloaded_layers':10,'gpu_model_mib':20000.0,'rows':rows,'passed':len(rows),'summary':bench.summarize(rows)}
         bench.validate_report(json.dumps(r).encode())
         for field,value in [('device','cpu'),('offloaded_layers',0),('gpu_model_mib',0.0),('gpu_model_mib',None),('passed',7),('copy_s',0),('weights_source','huggingface'),('summary',[])]:
             with self.assertRaises(RuntimeError): bench.validate_report(json.dumps(r|{field:value}).encode())
@@ -173,7 +200,7 @@ class Telemetry(unittest.TestCase):
         hardware={'gpu':'NVIDIA GeForce RTX 4090','vram_mib':24564,'vram_free_mib':24100,'driver':'580.1','ram_bytes':58*gb,'available_bytes':55*gb,'disk_bytes':200*10**9,'cpus':16}
         def answer(task,mode,repeat):
             time.sleep(.002); text=json.dumps(task['expected'])
-            return dict(id=task['id'],mode=mode,repeat=repeat,response=text,**bench.grade(task,text),ttft_s=.1,elapsed_s=1,prompt_tokens=100,cache_tokens=0,output_tokens=20,decode_tps=40,prompt_tps=300)
+            return dict(id=task['id'],mode=mode,repeat=repeat,response=text,**bench.grade(task,text),ttft_s=.1,elapsed_s=1,prompt_tokens=100,cache_tokens=0,output_tokens=20,decode_tps=40,prompt_tps=300,stop_type='eos',token_limited=False,template=bench.template_evidence(task['prompt'],task))
         class Server:
             pid=os.getpid()
             def terminate(self): pass

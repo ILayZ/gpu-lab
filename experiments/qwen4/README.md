@@ -1,6 +1,6 @@
 # Qwen4 35B-A3B Q4_K_M — standalone GPU contract smoke
 
-This experiment is a bounded **synthetic project-contract test**, not a coding-agent competition, FNAF live run or a real VeritasLab analysis. Set v1 is four original self-contained tasks derived from GP-21, GP-25, GP-35 and a paired validation rule; set v2 adds 24 tasks (see Tasks and scoring). Their exact prompts are sent, expected labels are not; model output is parsed as JSON arrays and compared against typed expected decisions, never executed. Two fixed sequential passes, 128 generated tokens per task, temperature 0, seed 17, 4K context, no speculative MTP and lazy per-layer n-gram lookup. First pass includes cold request behavior, second is warm server behavior; KV cache reuse disabled (server cache count reported). Compare with team models later by feeding the identical task prompts and generation budgets; existing PR/CI counts are not comparative measurements.
+This experiment is a bounded **synthetic project-contract test**, not a coding-agent competition, FNAF live run or a real VeritasLab analysis. Set v1 is four original self-contained tasks derived from GP-21, GP-25, GP-35 and a paired validation rule; set v2 adds 24 tasks (see Tasks and scoring). Their exact prompts are sent, expected labels are not; model output is parsed as JSON arrays and compared against typed expected decisions, never executed. Two fixed sequential passes, 512 generated tokens per task (protocol `qwen4-contract-v2-512`, not directly identical to historical 128-token runs), temperature 0, seed 17, 4K context, no speculative MTP and lazy per-layer n-gram lookup. First pass includes cold request behavior, second is warm server behavior; KV cache reuse disabled (server cache count reported). Compare with team models later by feeding the identical task prompts and generation budgets; existing PR/CI counts are not comparative measurements.
 
 ## Tasks and scoring
 Paid run [52941643376](https://github.com/ILayZ/gpu-lab/actions/runs/52941643376) scored 0 of 8 because the array was only asked for in words: every answer came in a code fence with an explanation. That result stands. Its four distinct answers are kept in `run_52941643376.json` as a scoring test. From now on format and decision are graded apart:
@@ -54,7 +54,7 @@ No automatic continuation or second rental. Results: per-shard copy seconds+SHA,
 | llama.cpp archive: 11 s forecast at 300 Mbps, 60 s limit also reserved | 71 |
 | Copy from the volume, limit | 600 |
 | Model load, limit | 180 |
-| Inference, minimum | 300 |
+| Inference, minimum | 600 |
 | Removal | 600 |
 | **Total of 3600** | **2231** |
 
@@ -99,9 +99,15 @@ must already be present on the exact selected node (fresh scoped #61 cache
 report). Runtime-mode cold gate accounts 245 MB as verified volume data, not a
 cold download; the bounded first measurement reserve is the full 600s weight copy
 + 60s runtime copy (660s) plus 480s boot, 60s extraction/install, 180s load,
-300s inference and 600s cleanup, total 2280s. Unknown, changed or stale runtime
+600s inference and 600s cleanup, total 2580s. Unknown, changed or stale runtime
 proof never becomes a cold dependency. The gate runs at offer selection and again
 immediately before rent, after freshly checking both receipts/listings; old or
 wrong-node image evidence also fails. This contract does not authorize a run.
 
 The actual current runtime append succeeded on run 53148463957, artifact 18405442468, protected main f4f50e849f88875c4d3d88b0c215363680ec60ac. The exact runtime run, source weight run, volume UUID and sealed receipt are mandatory for this pilot. Storage remains 33,142,768,398 bytes through the original 7-day expiry; no fallback to cold runtime download and no new volume. The quote and rent controller rechecks matching fresh evidence and cold-gate budget before any paid request.
+
+## Benchmark protocol v2-512
+
+This version uses the unchanged 28 task prompts, expected labels, strict `grade()`, two repeats and free/schema modes (112 requests), but increases the generation ceiling from 128 to 512 tokens. Do not compare the two as an identical protocol. Historical run 52941643376 stored four unique task answers in `run_52941643376.json`; all begin with fenced arrays followed by explanatory prose, truncated mid-explanation. Strict v1 0/8 does not establish hidden reasoning exhaustion: free-format compliance and partial semantic accuracy must be reported separately. Schema generation is evaluated independently; the grader does not strip explanation, rewrite, or repair responses. Each v2 row records explicit terminal stop type `eos`, `word` or `limit` (as documented for pinned llama.cpp b13816), token-limited flag, exact cap and rendered prompt SHA/assistant-suffix thinking markers. Preserve raw strict grader score, plus explicit limit/completed counts; no token-limited row presented as completed. Context truncation, missing terminal or unknown stop are failures preserving earlier events. No generated code or tools.
+
+CPU preflight inspects the exact already downloaded/verified 10.9 MB GGUF shard's chat template metadata and prints SHA and presence of known reasoning switches; this does not prove actual model compliance. Pinned server CPU toy rehearsal exercises `/apply-template` and stop_type handling. At real model inference, record actual template marker state; ordinary explanatory prose may appear even with reasoning disabled. No additional model weights downloaded for metadata. 600s inference reserve (112 × 512 worst 57,344 output tokens, roughly 400s at historical 142–145 tok/s before prompt overhead); actual throughput may be lower, so hard per-request 90s and job watchdog remain. Full one-hour gate totals 2580s with exact cache ready; 30-minute mode still refuses. No new GPU authorization.
