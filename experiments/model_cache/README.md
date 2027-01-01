@@ -217,6 +217,12 @@ created volume `591960e6-9279-4943-be4f-b36b2b3b7d9a`, expiry
 stored bytes (including 60-byte probe) remain unchanged. The owner asked to
 cache the runtime as well under the same aggregate $0.08 seven-day cap.
 
+The free, separately protected `qwen4-runtime-cache-preflight.yml` workflow runs first on the exact main commit. Its confirmation is:
+
+    preflight Qwen4 runtime 591960e6-9279-4943-be4f-b36b2b3b7d9a source run 53128873066 read only no GPU
+
+It receives only the existing Read key, downloads the exact original receipt, checks complete inventory, detachment, expiry and tariff, and performs no upload, mutation, creation, or deletion. Its successful read step on the same main SHA is required before append. A skipped preflight job does not count. Read-only preflight does not consume any append attempt; the append repeats these exact checks immediately before the first POST. Failures report fixed validation text, bounded inventory shape without object names, or sanitized HTTP status/reason; arbitrary exceptions expose only type. An append dispatch is still one-shot, even if it ended before upload.
+
 The separate `qwen4-runtime-cache.yml` workflow accepts only this exact source
 and volume and a single main-only manual dispatch. The explicit sentence is:
 
