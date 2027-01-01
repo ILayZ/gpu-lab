@@ -61,7 +61,8 @@ POD_PREFIX = "madrona-bench-"
 PACKAGE_FILES = ("run.sh", "bench.py", "nvrtc_probe.py")
 RUN_MODE = "gpu"
 FILL_RESULTS = {"fill-report.json", "events.jsonl"}
-QWEN_BOOT_MINUTES = 8  # the image is already on the node
+QWEN_BOOT_MINUTES = 8  # the image is on the node or promised within IMAGE_START_S
+IMAGE_START_S = 120  # longest start the provider may estimate
 QWEN_NODES = 10  # free questions, three requests each
 SEARCH_S = 90  # all questions together: shorter than IMAGE_EVIDENCE_S and the quote step
 CALL_S = 10
@@ -704,11 +705,25 @@ def image_answer(estimate):
     return {"cached":flag("is_cached_template"),"estimated_s":seconds if finite_number(seconds) else None,
             "slow_node":flag("is_slow_machine"),"expected_size":estimate.get("docker_image_size")==6491891139}
 
+def allocation_answer(allocation, gpu_count):
+    """The offered share of a node against what we need: our numbers and its numbers."""
+    allocation=allocation if isinstance(allocation,dict) else {}
+    number=lambda k:allocation[k] if finite_number(allocation.get(k)) else None
+    need={"ram_gb":MIN_ALLOC_RAM,"local_volume_gb":MIN_DISK,"storage_gb":MIN_DISK}
+    got={k:number(k) for k in (*need,"share")}
+    short=[k for k,least in need.items() if not at_least(got[k],least)]
+    share=1/gpu_count
+    if got["share"] is None or not math.isclose(got["share"],share,rel_tol=1e-6,abs_tol=0):short.append("share")
+    return {"offered":got,"needed":need|{"share":round(share,6)},"failed":short}
+
 def verify_cached_image(offer, key, receipt, end=None):
     """The tested CUDA12.8 image is >2GB: reject an unknown billable cold pull.
+    Owner's rule of 2027-01-01 for BiRefNet and Qwen4: an image that is not on
+    the node is accepted too if the provider estimates a start within
+    IMAGE_START_S on a node it does not call slow. Our boot limit still holds.
     Default-image API is keyed by exact full GPU name and driver; every
-    image must have provider-reported cached template. That is an estimate,
-    not a durability guarantee; actual boot remains bounded.
+    image needs the exact provider estimate. That is an estimate, not a
+    guarantee; actual boot remains bounded.
     """
     gpu=offer["gpu_model"]
     full=("NVIDIA GeForce " if gpu.startswith("RTX ") and not gpu.startswith("RTX A") else "NVIDIA ")+gpu
@@ -724,10 +739,12 @@ def verify_cached_image(offer, key, receipt, end=None):
     default=any(x.get("docker_image")=="daturaai/pytorch" and x.get("docker_image_tag")==TAG for x in defaults)
     q=urllib.parse.urlencode({"template_id":TEMPLATE,"executor_id":offer["id"]})
     estimate=api("/executors/deployment-estimate?"+q,key=key,**call_time(end))
-    if not isinstance(estimate,dict) or estimate.get("is_cached_template") is not True or estimate.get("docker_image_size")!=6491891139 or not finite_number(estimate.get("estimated_seconds")) or not 0<=estimate["estimated_seconds"]<=120 or estimate.get("is_slow_machine") is not False:
+    cached=estimate.get("is_cached_template") if isinstance(estimate,dict) else None
+    known=cached is True or cached is False and WORKLOAD in ("birefnet","qwen4")
+    if not known or estimate.get("docker_image_size")!=6491891139 or not finite_number(estimate.get("estimated_seconds")) or not 0<=estimate["estimated_seconds"]<=IMAGE_START_S or estimate.get("is_slow_machine") is not False:
         if receipt is not None:receipt["image_preflight"]={"mode":"cache_not_verified","image_bytes":6491891139,"matches_default":default,"provider_answer":image_answer(estimate)}
         raise RuntimeError("6.49GB template not verified cached; no rent")
-    info={"mode":"provider_reports_cached_template","image_bytes":6491891139,"deployment_estimated_s":estimate["estimated_seconds"],"matches_default":default,"cache_guarantee":False}
+    info={"mode":"provider_reports_cached_template" if cached else "provider_estimates_image_start","image_bytes":6491891139,"deployment_estimated_s":estimate["estimated_seconds"],"matches_default":default,"cache_guarantee":False}
     if receipt is not None:
         receipt["image_preflight"]=info|{"node":offer["id"],"template":TEMPLATE,"tag":TAG,"checked_utc":dt.datetime.now(dt.timezone.utc).isoformat()}
     print("Image preflight:",json.dumps(info,allow_nan=False),flush=True)
@@ -788,7 +805,8 @@ def secure_node_quotes(matching,key,receipt,receipt_path=None):
                 raise RuntimeError("unexpected additional charges")
             phase="quote_allocation"
             allocation=quote.get("allocation")
-            if not isinstance(allocation,dict) or not at_least(allocation.get("ram_gb"),MIN_ALLOC_RAM) or not at_least(allocation.get("local_volume_gb"),MIN_DISK) or not at_least(allocation.get("storage_gb"),MIN_DISK) or not finite_number(allocation.get("share")) or not math.isclose(allocation["share"],1/n["gpu_count"],rel_tol=1e-6,abs_tol=0):
+            share=allocation_answer(allocation,n["gpu_count"])
+            if share["failed"]:
                 raise RuntimeError("exact quote resources unverified")
             phase="image_cache"
             candidate={**n,"catalogue_price":n["selected_price"],"selected_price":rate}
@@ -805,7 +823,8 @@ def secure_node_quotes(matching,key,receipt,receipt_path=None):
             # Only known local constant messages; never remote response text.
             reason=str(err) if type(err) is RuntimeError and str(err) in fixed_reasons else type(err).__name__
             answer=temp.get("image_preflight",{}).get("provider_answer")
-            diagnostics.append({**name,"status":"rejected","phase":phase,"reason":reason}|({"image":answer} if answer else {}))
+            extra={"image":answer} if answer else {"allocation":share} if phase=="quote_allocation" else {}
+            diagnostics.append({**name,"status":"rejected","phase":phase,"reason":reason}|extra)
         # Kept even if the step is stopped from outside.
         if receipt is not None and receipt_path is not None:save_receipt(receipt,receipt_path)
     record_diagnostics()
@@ -920,11 +939,14 @@ def secure_qwen_node_quote(matching, key, receipt, receipt_path=None):
 
 
 def image_evidence(offer, receipt):
-    """The fresh provider answer that exactly this node holds our image, or None."""
+    """The fresh provider answer that exactly this node starts our image soon, or None."""
     seen = receipt.get("image_preflight")
-    wanted = {"mode": "provider_reports_cached_template", "image_bytes": 6491891139,
+    modes = ("provider_reports_cached_template", "provider_estimates_image_start")
+    if not isinstance(seen, dict) or seen.get("mode") not in modes:
+        return None
+    wanted = {"mode": seen["mode"], "image_bytes": 6491891139,
               "node": offer["id"], "template": TEMPLATE, "tag": TAG}
-    if not isinstance(seen, dict) or any(seen.get(k) != v for k, v in wanted.items()):
+    if any(seen.get(k) != v for k, v in wanted.items()):
         return None
     try:
         age = (dt.datetime.now(dt.timezone.utc) - utc(seen["checked_utc"])).total_seconds()
@@ -985,9 +1007,10 @@ def cold_manifest(offer, receipt):
         "scope": scope, "target_seconds": TARGET_MINUTES * 60, "inventory_complete": True,
         "inventory_lock_sha256": hashlib.sha256(json.dumps(lock, sort_keys=True).encode()).hexdigest(),
         "cold_fallback_disabled": True, "artifacts": artifacts,
-        # Nothing is transferred for an image the provider reports on this node.
-        # That is a report, not a guarantee, and the start is paid, so the boot
-        # limit is in the reserve. Without the evidence the gate blocks.
+        # The image is on the node, or the provider pulls it while the pod
+        # starts and estimates at most IMAGE_START_S. Neither is a guarantee and
+        # the start is paid, so the whole boot limit is in the reserve. Without
+        # the evidence the gate blocks.
         "not_applicable": ["image"] if image else [],
         # The catalogue's estimate for this node, not our measurement; the gate plans with 60%.
         "measured_mbps": {"cold": {"mbps": int(speed) if finite_number(speed) else None, "scope": scope,

@@ -46,11 +46,11 @@ def staged(**changes):
 
 
 def image(*without):
-    """Fake free answers on whether a node already holds the 6.49 GB image."""
+    """Fake free answers: nodes `without` the 6.49 GB image need ten minutes to start."""
     def reply(path,**kwargs):
         if path.startswith('/executors/default-docker-image?'): return [{'docker_image':'other'}]
         node=job.urllib.parse.parse_qs(path.split('?')[1])['executor_id'][0]
-        return {'is_cached_template':node not in without,'docker_image_size':6491891139,'estimated_seconds':20,'is_slow_machine':False}
+        return {'is_cached_template':node not in without,'docker_image_size':6491891139,'estimated_seconds':600 if node in without else 20,'is_slow_machine':False}
     return reply
 
 
@@ -264,7 +264,7 @@ class QwenSelection(unittest.TestCase):
         # Only the last one holds the image: three were not enough.
         chosen,receipt,_,log=select(image(*ids[:5]),priced); self.assertEqual(chosen,ids[5])
         asked=receipt['exact_node_quote_candidates']; self.assertEqual([x['status'] for x in asked],['rejected']*5+['usable'])
-        self.assertEqual(asked[0],{'candidate':1,'status':'rejected','phase':'image_cache','reason':'6.49GB template not verified cached; no rent','image':{'cached':False,'estimated_s':20,'slow_node':False,'expected_size':True}})
+        self.assertEqual(asked[0],{'candidate':1,'status':'rejected','phase':'image_cache','reason':'6.49GB template not verified cached; no rent','image':{'cached':False,'estimated_s':600,'slow_node':False,'expected_size':True}})
         self.assertNotIn('00000000-0000',log)
         # Nobody holds it, a bounded number of questions, and no gate without an image.
         chosen,receipt,calls,_=select(image(*ids),priced,nodes=12); self.assertIn('no exact secure GPU quote',chosen); self.assertEqual(sum('/quote?' in c for c in calls),job.QWEN_NODES)
@@ -319,6 +319,33 @@ class QwenSelection(unittest.TestCase):
         with patch.object(job,'api',side_effect=image(offer['id'])),patch('builtins.print'),self.assertRaisesRegex(RuntimeError,'not verified cached; no rent'): job.refresh_image(offer,'key',receipt)
         self.assertIsNone(job.image_evidence(offer,receipt))
         self.assertLess(job.SEARCH_S,job.IMAGE_EVIDENCE_S)
+
+    def test_missing_image_is_accepted_only_with_a_short_estimated_start(self):
+        def ask(**changes):
+            def reply(path,**kwargs):
+                row=image()(path)
+                return row if isinstance(row,list) else row|{'is_cached_template':False,'estimated_seconds':60}|changes
+            receipt=dict(READY); offer=self.node|{'id':test_job.NODE,'selected_price':.3,'selected_tier':'secure'}
+            with patch.object(job,'api',side_effect=reply),patch('builtins.print'): job.verify_cached_image(offer,'key',receipt); job.cold_gate(offer,receipt)
+            return receipt
+        receipt=ask(); self.assertEqual(receipt['image_preflight']['mode'],'provider_estimates_image_start'); self.assertTrue(receipt['cold_gate']['allow_paid_pod'])
+        # The whole boot limit stays reserved, whatever the provider promises.
+        self.assertGreaterEqual(receipt['cold_gate']['reserve_seconds'],job.QWEN_BOOT_MINUTES*60); self.assertLess(job.IMAGE_START_S,job.QWEN_BOOT_MINUTES*60)
+        ask(estimated_seconds=job.IMAGE_START_S)
+        for bad in ({'estimated_seconds':job.IMAGE_START_S+1},{'estimated_seconds':None},{'estimated_seconds':-1},{'is_slow_machine':True},{'is_slow_machine':None},{'docker_image_size':1},{'is_cached_template':None},{'is_cached_template':0}):
+            with self.subTest(bad=bad),self.assertRaisesRegex(RuntimeError,'not verified cached; no rent'): ask(**bad)
+        # Only for the two workloads the owner named.
+        with patch.object(job,'WORKLOAD','cachefill'),self.assertRaisesRegex(RuntimeError,'not verified cached; no rent'): ask()
+
+    def test_refused_allocation_shows_the_offer_and_the_need(self):
+        full={'share':1.0,'ram_gb':55,'local_volume_gb':100,'storage_gb':100}; need={'ram_gb':54,'local_volume_gb':100,'storage_gb':100,'share':1.0}
+        self.assertEqual(job.allocation_answer(full,1),{'offered':full,'needed':need,'failed':[]})
+        for change,failed in (({'ram_gb':48},['ram_gb']),({'local_volume_gb':None,'storage_gb':90},['local_volume_gb','storage_gb']),({'share':.5},['share']),({'share':'PRIVATE','note':'PRIVATE'},['share'])):
+            answer=job.allocation_answer(full|change,1); self.assertEqual(answer['failed'],failed); self.assertNotIn('PRIVATE',str(answer))
+        for bad in (None,[],'PRIVATE',{'ram_gb':float('nan')}): self.assertEqual(len(job.allocation_answer(bad,1)['failed']),4)
+        node='00000000-0000-4000-8000-000000000001'; receipt=dict(READY); feed={'count':1,'nodes':[self.node|{'id':node}]}
+        with patch.object(job,'api',side_effect=lambda path,**k:feed if path=='/public/v1/nodes' else node_quote(allocation=full|{'ram_gb':48})(path)),patch('builtins.print'),self.assertRaisesRegex(RuntimeError,'no exact secure'): job.select_live_offer('pub','123',1,set(),'key',receipt)
+        row=receipt['exact_node_quote_candidates'][0]; self.assertEqual((row['phase'],row['allocation']['failed'],row['allocation']['offered']['ram_gb']),('quote_allocation',['ram_gb'],48))
 
     def test_provider_answer_about_the_image_is_recorded_as_known_fields_only(self):
         self.assertEqual(job.image_answer({'is_cached_template':'PRIVATE','estimated_seconds':'PRIVATE','is_slow_machine':None,'docker_image_size':1,'note':'PRIVATE'}),{'cached':None,'estimated_s':None,'slow_node':None,'expected_size':False})

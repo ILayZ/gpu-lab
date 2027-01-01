@@ -108,11 +108,13 @@ used full NVIDIA GeForce RTX 3060 SKU; provider returned default CUDA13.0.2
 PyTorch2.12 image (9.13GB), not our validated CUDA12.8 6.491GB template.
 The native quote and paid entrypoint demand authenticated deployment-estimate
 for every image before any named rent (default metadata alone, including
-pre_pull=False, is not proof). It must be reported cached with exact template
-size, non-slow machine and estimate <=120s;
-otherwise fail closed without rent, rather than charge for a 6.49GB pull.
+pre_pull=False, is not proof). It must give the exact template size, a
+non-slow machine and an estimate <=120s; otherwise fail closed without rent.
+Since the owner's decision of 2027-01-01 `cached: false` is accepted within
+that estimate: quote 53151385888 had refused a node with 60s. The pull is then
+part of the paid start, bounded by the 5 minute boot limit.
 Provider cached indication is not a permanent guarantee; physical boot
-deadline still enforced. If no qualifying cached node, validate the actual
+deadline still enforced. If no qualifying node, validate the actual
 default CUDA13 image separately instead of relaxing owner threshold.
 
 ## Secure exact-node quote (candidate follow-up)
@@ -121,7 +123,7 @@ min_download_mbps=200 was requested, while one catalogue node qualified.
 For Secure BiRefNet only, use the documented authenticated read-only
 GET /executors/{id}/quote?hours=1&gpu_count=1&template_id=... for up to
 three qualifying nodes, check exact identity/count/one-hour compute lines
-and total, pod RAM and both disk allocations, then exact cached template
+and total, pod RAM and both disk allocations, then exact image start
 preflight and fresh named rental with existing price/TTL/cleanup guards.
 Quote is not a reservation or guarantee of availability. Fail closed on
 missing proof, no fallback to slower nodes or tiers. Spot uses old native

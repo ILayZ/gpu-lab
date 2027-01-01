@@ -35,7 +35,7 @@ class BiRefNetSelection(unittest.TestCase):
                 self.assertEqual(receipt["image_preflight"]["mode"],"provider_reports_cached_template")
                 self.assertIs(receipt["image_preflight"]["matches_default"],expected)
                 self.assertNotIn("billable_image_pull_bytes",receipt["image_preflight"])
-            for change in ({"is_cached_template":False},{"estimated_seconds":None},{"docker_image_size":None},{"is_slow_machine":True},{"estimated_seconds":121}):
+            for change in ({"is_cached_template":False,"estimated_seconds":121},{"is_cached_template":None},{"estimated_seconds":None},{"docker_image_size":None},{"is_slow_machine":True},{"estimated_seconds":121}):
                 with patch.object(job,"api",side_effect=[defaults,good|change]),self.assertRaisesRegex(RuntimeError,"not verified cached"):
                     job.verify_cached_image(offer,"fake",{})
     def test_runner_continues_after_model_failure(self):
@@ -78,7 +78,7 @@ exit 0
             with patch.object(job,"api",side_effect=[feed,q|changed]) as api,self.assertRaisesRegex(RuntimeError,"no exact secure GPU quote"):
                 job.select_live_offer("pub","123",1,set(),"key",{})
             self.assertEqual(api.call_count,2)
-        with patch.object(job,"api",side_effect=[feed,q,default,good|{"is_cached_template":False}]),self.assertRaisesRegex(RuntimeError,"no exact secure GPU quote"):
+        with patch.object(job,"api",side_effect=[feed,q,default,good|{"is_cached_template":False,"estimated_seconds":121}]),self.assertRaisesRegex(RuntimeError,"no exact secure GPU quote"):
             job.select_live_offer("pub","123",1,set(),"key",{})
     def test_direct_quote_redacted_failure_diagnostics(self):
         a,b="00000000-0000-4000-8000-000000000001","00000000-0000-4000-8000-000000000002"
