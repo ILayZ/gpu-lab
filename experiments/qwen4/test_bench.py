@@ -37,6 +37,28 @@ class ContractSmoke(unittest.TestCase):
         with patch.object(bench,'fetch',side_effect=RuntimeError('stop')) as fetch,self.assertRaises(RuntimeError): bench.install_binary('cuda',9)
         self.assertEqual(fetch.call_args.args[3:],(9,bench.RUNTIME_BYTES)); self.assertEqual(len(fetch.call_args.args[2]),64)
 
+    def test_runtime_cache_missing_never_falls_back_to_download(self):
+        with tempfile.TemporaryDirectory() as d,patch.object(bench,'WORK',Path(d)),patch.object(bench,'copy_runtime',side_effect=ValueError("missing runtime")),patch.object(bench,'fetch') as fetch:
+            with self.assertRaisesRegex(ValueError,"missing runtime"):
+                bench.install_binary('cuda',9,runtime_cached=True)
+            fetch.assert_not_called()
+
+    def test_runtime_copy_receipt_and_no_cold_fetch(self):
+        rc=bench.runtime_cache()
+        row={'name':rc.ASSET_NAME,'sha256':rc.ASSET_SHA,'bytes':rc.ASSET_BYTES,'copy_hash_s':.5}
+        with patch.object(bench,'runtime_cache',return_value=rc),patch.object(rc,'copy_from_mount',return_value=row) as copy,patch.object(bench,'event') as event,patch.object(bench,'fetch') as fetch:
+            bench.copy_runtime(9)
+            copy.assert_called_once()
+            event.assert_called_once_with('runtime_cached',file=rc.ASSET_NAME,bytes=rc.ASSET_BYTES,sha256=rc.ASSET_SHA,copy_hash_s=.5)
+            fetch.assert_not_called()
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);good={'event':'runtime_cached','file':rc.ASSET_NAME,'bytes':rc.ASSET_BYTES,'sha256':rc.ASSET_SHA}
+            path=root/'events.jsonl';path.write_text(json.dumps(good))
+            bench.validate_runtime_result(root,{'runtime_source':'volume'})
+            for bad in ([good|{'sha256':'bad'}],[good,good],[good,{'event':'fetched','file':rc.ASSET_NAME}]):
+                path.write_text('\n'.join(json.dumps(x) for x in bad))
+                with self.assertRaises(RuntimeError):bench.validate_runtime_result(root,{'runtime_source':'volume'})
+
     def test_schema_compliance_needs_allowed_labels(self):
         words,flags=bench.TASKS[0],bench.TASKS[2]
         def got(task,answer): return tuple(bench.grade(task,json.dumps(answer))[k] for k in ('format_ok','schema_ok','answer_found','correct','pass'))
@@ -194,6 +216,16 @@ class Telemetry(unittest.TestCase):
         with patch.object(bench,'model_cache',return_value=Stuck),self.assertRaisesRegex(RuntimeError,'time limit'): bench.copy_weights(-14.5)
         self.assertLess(time.monotonic()-start,5)
         self.assertIn('copying',[e['event'] for e in self.events()])
+
+    def test_runtime_ready_weights_have_no_watchdog_grace(self):
+        bench.RESULTS.mkdir(parents=True,exist_ok=True);bench.WORK.mkdir(parents=True,exist_ok=True)
+        free=threading.Event();self.addCleanup(free.set)
+        class Stuck:
+            def stage_local(*a):free.wait(30);return []
+        start=time.monotonic()
+        with patch.object(bench,'model_cache',return_value=Stuck),self.assertRaisesRegex(RuntimeError,'time limit'):
+            bench.copy_weights(.05,strict=True)
+        self.assertLess(time.monotonic()-start,2)
 
     def test_slow_sampler_cannot_fail_a_complete_run(self):
         # One nvidia-smi call outlives several stages; WAKE coalesces them.
