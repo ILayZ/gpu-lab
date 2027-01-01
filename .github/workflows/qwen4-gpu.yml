@@ -109,6 +109,7 @@ jobs:
       - name: Free native quote only
         env:
           LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+          LIUM_CACHE_ACCOUNT_READ_KEY: ${{ secrets.LIUM_CACHE_ACCOUNT_READ_KEY }}
           CONFIRM: ${{ inputs.confirmation }}
         run: python3 -I experiments/madrona/lium_job.py --qwen4 --quote-only
       - name: Verify absence even after failure
@@ -156,6 +157,7 @@ jobs:
       - name: One named rent maximum; run and remove
         env:
           LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+          LIUM_CACHE_ACCOUNT_READ_KEY: ${{ secrets.LIUM_CACHE_ACCOUNT_READ_KEY }}
           CONFIRM: ${{ inputs.confirmation }}
         run: python3 -I experiments/madrona/lium_job.py --qwen4
       - name: Verify exact own pod removed
