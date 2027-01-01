@@ -1,20 +1,32 @@
-name: Qwen4 model cache staging (CPU only)
+name: Qwen4 model cache staging
 on:
   pull_request:
     paths:
       - 'experiments/model_cache/**'
+      - 'experiments/qwen4/pins.json'
+      - 'experiments/madrona/lium_job.py'
+      - 'experiments/madrona/test_fill_job.py'
       - '.github/workflows/model-cache-stage.yml'
   workflow_dispatch:
     inputs:
       action:
-        description: Test the upload with 60 bytes, stage the approved cache, or delete the expired volume
+        description: Test the upload with 60 bytes, stage through the API, fill from a rented pod, or delete the expired volume
         type: choice
-        options: [probe, stage, purge]
+        options: [probe, stage, fill-quote, fill, purge]
         required: true
       confirmation:
-        description: 'probe Lium volume upload 60 bytes max $0.01 then delete OR stage Qwen4 cache 7d max $0.08 no GPU OR delete Qwen4 cache VOLUME_UUID source run RUN_ID'
+        description: 'Exact sentence for the action, see experiments/model_cache/README.md'
         type: string
         required: true
+      gpu:
+        description: Cheap GPU for the fill pod (fill and fill-quote only)
+        type: choice
+        options: [RTX 3060, RTX 3090, RTX 4070, RTX A4000, RTX 4090]
+        default: RTX 3060
+      tier:
+        type: choice
+        options: [secure, spot]
+        default: secure
       volume_id:
         description: Exact volume UUID from successful staging receipt (purge only)
         type: string
@@ -40,8 +52,11 @@ jobs:
           persist-credentials: false
       - run: |
           cd experiments/model_cache
-          python3 -m unittest -v test_cache test_stage_lium
+          python3 -m unittest -v test_cache test_stage_lium test_fill
           python3 cache.py --pins ../qwen4/pins.json
+          bash -n run.sh
+          cd ../madrona
+          python3 -m unittest -v test_fill_job
   stage:
     if: github.event_name == 'workflow_dispatch' && (inputs.action == 'stage' && inputs.confirmation == 'stage Qwen4 cache 7d max $0.08 no GPU' || inputs.action == 'probe' && inputs.confirmation == 'probe Lium volume upload 60 bytes max $0.01 then delete') && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
     environment: lium-cache-management
@@ -77,16 +92,119 @@ jobs:
           path: experiments/model_cache/cache-receipt.json
           if-no-files-found: ignore
           retention-days: 10
+  fill-quote:
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'fill-quote' && inputs.confirmation == format('quote only Qwen4 cache fill {0} {1} 1h max $0.20', inputs.gpu, inputs.tier) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    environment: lium-lumine2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      CONFIRM: ${{ inputs.confirmation }}
+      FILL_GPU: ${{ inputs.gpu }}
+      FILL_TIER: ${{ inputs.tier }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate before obtaining the key
+        run: |
+          (cd experiments/model_cache && python3 -m unittest -v test_cache test_stage_lium test_fill)
+          (cd experiments/madrona && python3 -m unittest -v test_fill_job)
+      - name: Free quote for the fill pod, no volume and no rental
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+        run: python3 -I experiments/madrona/lium_job.py --cache-fill --quote-only
+      - name: Verify absence even after failure
+        if: always()
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+        run: python3 -I experiments/madrona/lium_job.py --cache-fill --cleanup-quote-only
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: cache-fill-quote
+          path: experiments/model_cache/results/
+          if-no-files-found: ignore
+          retention-days: 7
+  fill:
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'fill' && inputs.confirmation == format('fill Qwen4 cache {0} {1} 1h max $0.20 volume 7d max $0.08 total max $0.28', inputs.gpu, inputs.tier) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    environment: lium-lumine2
+    outputs:
+      receipt: ${{ steps.receipt.outputs.receipt }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 85
+    env:
+      CONFIRM: ${{ inputs.confirmation }}
+      FILL_GPU: ${{ inputs.gpu }}
+      FILL_TIER: ${{ inputs.tier }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate before obtaining the key
+        run: |
+          (cd experiments/model_cache && python3 -m unittest -v test_cache test_stage_lium test_fill)
+          (cd experiments/madrona && python3 -m unittest -v test_fill_job)
+      - name: Free quote first, no volume without a usable pod
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+          CONFIRM: ${{ format('quote only Qwen4 cache fill {0} {1} 1h max $0.20', inputs.gpu, inputs.tier) }}
+        run: python3 -I experiments/madrona/lium_job.py --cache-fill --quote-only
+        timeout-minutes: 4
+      - name: Create one empty volume
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+          LIUM_CACHE_ACCOUNT_READ_KEY: ${{ secrets.LIUM_CACHE_ACCOUNT_READ_KEY }}
+        run: python3 experiments/model_cache/stage_lium.py create
+        timeout-minutes: 4
+      - name: Rent one cheap pod, fill the volume, remove the pod
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+          LIUM_CACHE_ACCOUNT_READ_KEY: ${{ secrets.LIUM_CACHE_ACCOUNT_READ_KEY }}
+        run: python3 -I experiments/madrona/lium_job.py --cache-fill
+        timeout-minutes: 65
+      - name: Remove the pod even after failure
+        if: always()
+        env:
+          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+        run: python3 -I experiments/madrona/lium_job.py --cache-fill --cleanup-only
+        timeout-minutes: 5
+      - name: Check the filled volume and mark it ready
+        env:
+          LIUM_CACHE_ACCOUNT_READ_KEY: ${{ secrets.LIUM_CACHE_ACCOUNT_READ_KEY }}
+        run: python3 experiments/model_cache/stage_lium.py seal
+        timeout-minutes: 3
+      - name: Hand the receipt to the cleanup job, no keys
+        id: receipt
+        if: always()
+        run: |
+          cd experiments/model_cache
+          if [ -f cache-receipt.json ]; then echo "receipt=$(jq -c '{name,description,source_run,requested_at,state,volume_id,created_at}' cache-receipt.json)" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: model-cache-receipt
+          path: experiments/model_cache/cache-receipt.json
+          if-no-files-found: ignore
+          retention-days: 10
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: cache-fill-telemetry
+          path: experiments/model_cache/results/
+          if-no-files-found: ignore
+          retention-days: 10
   cleanup:
     name: Remove the volume of a probe or of a failed staging run
-    needs: stage
-    if: always() && needs.stage.result != 'skipped' && (needs.stage.result != 'success' || inputs.action == 'probe') && github.event_name == 'workflow_dispatch' && (inputs.action == 'stage' && inputs.confirmation == 'stage Qwen4 cache 7d max $0.08 no GPU' || inputs.action == 'probe' && inputs.confirmation == 'probe Lium volume upload 60 bytes max $0.01 then delete') && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    needs: [stage, fill]
+    if: always() && (needs.stage.result != 'skipped' && (needs.stage.result != 'success' || inputs.action == 'probe') && github.event_name == 'workflow_dispatch' && (inputs.action == 'stage' && inputs.confirmation == 'stage Qwen4 cache 7d max $0.08 no GPU' || inputs.action == 'probe' && inputs.confirmation == 'probe Lium volume upload 60 bytes max $0.01 then delete') && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1 || needs.fill.result != 'success' && needs.fill.result != 'skipped' && github.event_name == 'workflow_dispatch' && inputs.action == 'fill' && inputs.confirmation == format('fill Qwen4 cache {0} {1} 1h max $0.20 volume 7d max $0.08 total max $0.28', inputs.gpu, inputs.tier) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1)
     environment: lium-cache-management
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
       CONFIRM: ${{ inputs.confirmation }}
-      CACHE_RECEIPT: ${{ needs.stage.outputs.receipt }}
+      CACHE_RECEIPT: ${{ needs.stage.outputs.receipt || needs.fill.outputs.receipt }}
+      FILL_GPU: ${{ inputs.action == 'fill' && inputs.gpu || '' }}
+      FILL_TIER: ${{ inputs.action == 'fill' && inputs.tier || '' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:

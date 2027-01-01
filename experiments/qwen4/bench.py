@@ -3,6 +3,7 @@ import argparse
 import contextlib
 import csv
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -11,6 +12,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tarfile
 import threading
 import time
@@ -24,6 +26,8 @@ WORK=HERE/'work'
 BASE='http://127.0.0.1:18080'
 MAX_RESPONSE=65536
 MAX_REPORT=1024*1024
+VOLUME=Path('/mnt')  # where Lium mounts the staged weights
+COPY_LIMIT_S=600  # first use measures the volume; a slow one must not eat the hour
 MODES=('free','schema')
 REPEATS=2
 
@@ -57,12 +61,18 @@ def fetch(url, path, digest, seconds, size=None):
     return elapsed
 
 
+# The only paid download. Exact size measured in run 52941643376 (6.5 s); at the
+# 300 Mbps selection floor and 60% planning rate it needs 11 s.
+RUNTIME_BYTES=244927963
+RUNTIME_LIMIT_S=60
+
+
 def install_binary(mode, seconds=240):
     tag=PINS['llama_tag']
     name=f'llama-{tag}-bin-ubuntu-'+('cuda-12.8-x64.tar.gz' if mode=='cuda' else 'x64.tar.gz')
     WORK.mkdir(exist_ok=True)
     archive=WORK/name
-    fetch(f'https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{name}',archive,PINS['binaries'][name],seconds)
+    fetch(f'https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{name}',archive,PINS['binaries'][name],seconds,RUNTIME_BYTES if mode=='cuda' else None)
     dest=WORK/mode
     dest.mkdir(exist_ok=True)
     with tarfile.open(archive,'r:gz') as t: t.extractall(dest,filter='data')
@@ -82,16 +92,6 @@ def install_binary(mode, seconds=240):
 
 def hf_url(name):
     return f"https://huggingface.co/{PINS['model_repo']}/resolve/{PINS['model_revision']}/{name}"
-
-
-def probe_transfer():
-    name=max(PINS['weights'],key=lambda n:PINS['weights'][n][0]); size=32*1024*1024
-    p=WORK/'range.probe'; start=time.monotonic()
-    cp=subprocess.run(['curl','-fsSL','--connect-timeout','15','--max-time','60','--max-filesize',str(size),'--range',f'0-{size-1}','--output',str(p),'--write-out','%{http_code}',hf_url(name)],capture_output=True,text=True,check=True)
-    elapsed=time.monotonic()-start
-    require(cp.stdout=='206' and p.stat().st_size==size,'HF range probe not honored')
-    p.unlink()
-    return size/elapsed
 
 
 def resources():
@@ -220,7 +220,7 @@ def recorded():
 STARTED=time.monotonic()
 STAGE='start'
 ENTERED=[]
-STAGES=['hardware','install','probe','download','load','inference']
+STAGES=['hardware','install','copy','load','inference']
 WAKE=threading.Event()
 SERVER_PID=None
 
@@ -371,7 +371,7 @@ def complete(task, mode, repeat):
 
 def validate_report(raw):
     require(len(raw)<=MAX_REPORT,'oversized report')
-    r=json.loads(raw); required={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True}
+    r=json.loads(raw); required={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume'}
     require(all(r.get(k)==v for k,v in required.items()),'report identity mismatch')
     rows=r['rows']; wanted=plan(); require(len(rows)==len(wanted),'incomplete benchmark')
     for row,(task,mode,repeat) in zip(rows,wanted):
@@ -382,7 +382,7 @@ def validate_report(raw):
         require(type(row['cache_tokens']) is int and 0<=row['cache_tokens']<=row['prompt_tokens'],'invalid cache count')
         require(row['ttft_s']<=row['elapsed_s'] and type(row['output_tokens']) is int and 1<=row['output_tokens']<=128 and type(row['prompt_tokens']) is int and 0<row['prompt_tokens']<=4096,'invalid token/latency counts')
     require(type(r['passed']) is int and r['passed']==sum(row['pass'] for row in rows) and r['summary']==summarize(rows),'aggregate mismatch')
-    for k in ('download_s','load_s','probe_bytes_per_s'):
+    for k in ('copy_s','load_s','copy_bytes_per_s'):
         require(type(r[k]) in (int,float) and math.isfinite(r[k]) and r[k]>0,'invalid startup timing')
     require(type(r['gpu_model_mib']) is float and math.isfinite(r['gpu_model_mib']) and r['gpu_model_mib']>0,'no model weights on GPU')
     require(type(r['offloaded_layers']) is int and r['offloaded_layers']>0,'GPU offload unverified')
@@ -396,7 +396,7 @@ def validate_directory(dest):
     for name,(size,digest) in PINS['weights'].items():
         item=transfer['files'][name]
         require(item['bytes']==size and item['sha256']==digest,'weight receipt mismatch')
-    require(transfer['probe_bytes_per_s']==report['probe_bytes_per_s'],'transfer rate receipt mismatch')
+    require(transfer['source']=='volume' and transfer['copy_bytes_per_s']==report['copy_bytes_per_s'],'transfer rate receipt mismatch')
     res=json.loads((dest/'resources.json').read_text())
     require(res['gpu']=='NVIDIA GeForce RTX 4090' and 24000<=res['vram_mib']<=25000 and res['vram_free_mib']>=22500 and res['ram_bytes']>=50*1024**3 and res['available_bytes']>=40*1024**3 and res['disk_bytes']>=100*10**9,'resource receipt mismatch')
     version=(dest/'versions.txt').read_text();require(PINS['llama_commit'][:7] in version and PINS['model_revision'] in version and sha(HERE/'pins.json') in version,'version receipt mismatch')
@@ -408,6 +408,38 @@ def validate_directory(dest):
     return report
 
 
+def model_cache():
+    """Reviewed cache code: next to this file on the pod, one folder over here."""
+    path=HERE/'cache.py'
+    if not path.is_file(): path=HERE.parent/'model_cache/cache.py'
+    spec=importlib.util.spec_from_file_location('model_cache',path); mod=importlib.util.module_from_spec(spec)
+    sys.modules['model_cache']=mod; spec.loader.exec_module(mod)
+    return mod
+
+
+def copy_weights(limit):
+    """Volume to local disk, hashed on the way. There is no download fallback.
+
+    A read from a stuck mount may never return, so the copy runs in a daemon
+    thread and this one keeps the time limit.
+    """
+    cache=model_cache(); done=[]; failed=[]; start=time.monotonic(); total=sum(v[0] for v in PINS['weights'].values())
+    def work():
+        try: done.extend(cache.stage_local(PINS,VOLUME,WORK,start+limit))
+        except BaseException as err: failed.append(err)
+    thread=threading.Thread(target=work,daemon=True); thread.start()
+    while thread.is_alive():
+        thread.join(min(15,max(.1,start+limit+15-time.monotonic())))
+        if thread.is_alive():
+            copied=sum(attempt(lambda: p.stat().st_size) or 0 for p in WORK.iterdir() if '.gguf' in p.name)
+            event('copying',bytes=copied,total_bytes=total,seconds=round(time.monotonic()-start,1))
+            require(time.monotonic()<start+limit+15,'volume copy exceeded its time limit')
+    if failed: raise failed[0]
+    elapsed=time.monotonic()-start
+    for row in done: event('copied',file=row['name'],bytes=row['bytes'],copy_hash_s=round(row['copy_hash_s'],3),mbps=round(row['bytes']*8/1e6/row['copy_hash_s'],1))
+    return elapsed,{r['name']:{'bytes':r['bytes'],'sha256':r['sha256'],'seconds':r['copy_hash_s']} for r in done}
+
+
 def run(seconds):
     global SERVER_PID
     require(120<=seconds<=3000,'invalid run bound')
@@ -415,23 +447,14 @@ def run(seconds):
     stage('hardware',limit_s=seconds)
     hardware=resources(); atomic_json(RESULTS/'resources.json',hardware)
     stage('install')
-    exe,env,version=install_binary('cuda',min(240,deadline-time.monotonic()-120))
+    exe,env,version=install_binary('cuda',min(RUNTIME_LIMIT_S,deadline-time.monotonic()-120))
     (RESULTS/'versions.txt').write_text(version+'\n'+PINS['model_revision']+'\n'+sha(HERE/'pins.json')+'\n')
     devices=subprocess.run([str(exe),'--list-devices'],env=env,capture_output=True,text=True,check=True,timeout=20)
     require('CUDA0' in devices.stdout+devices.stderr and '4090' in devices.stdout+devices.stderr,'llama CUDA backend unavailable')
-    stage('probe')
-    rate=probe_transfer(); total=sum(v[0] for v in PINS['weights'].values())
-    estimated=total/rate*1.35
-    transfer={'probe_bytes_per_s':rate,'estimated_download_s_with_margin':estimated,'files':{}}
-    atomic_json(RESULTS/'transfer.json',transfer)
-    event('probe',mbps=round(rate*8/1e6,1),estimated_download_s=round(estimated,1),remaining_s=round(deadline-time.monotonic(),1))
-    require(estimated+420<=deadline-time.monotonic(),'HF transfer too slow for remaining rental; no full download')
-    stage('download')
-    dl=time.monotonic()
-    for name,(size,digest) in PINS['weights'].items():
-        elapsed=fetch(hf_url(name),WORK/name,digest,deadline-time.monotonic()-420,size)
-        transfer['files'][name]={'bytes':size,'sha256':digest,'seconds':elapsed}; atomic_json(RESULTS/'transfer.json',transfer)
-    download_s=time.monotonic()-dl
+    stage('copy',mounted=os.path.ismount(VOLUME))
+    copy_s,files=copy_weights(min(COPY_LIMIT_S,deadline-time.monotonic()-420))
+    rate=sum(f['bytes'] for f in files.values())/copy_s
+    atomic_json(RESULTS/'transfer.json',{'source':'volume','copy_s':copy_s,'copy_bytes_per_s':rate,'files':files})
     require(deadline-time.monotonic()>=300,'not enough time for load and inference')
     args=server_args(exe,WORK/next(iter(PINS['weights'])))
     stage('load'); load=time.monotonic()
@@ -447,7 +470,7 @@ def run(seconds):
                 require(deadline-time.monotonic()>100,'benchmark deadline reached')
                 rows.append(complete(task,mode,repeat))
                 event('answer',**rows[-1])  # kept if a later answer fails
-            report={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'download_s':download_s,'load_s':load_s,'probe_bytes_per_s':rate,'offloaded_layers':layers,'gpu_model_mib':gpu_mib,'rows':rows,'passed':sum(x['pass'] for x in rows),'summary':summarize(rows)}
+            report={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume','copy_s':copy_s,'load_s':load_s,'copy_bytes_per_s':rate,'offloaded_layers':layers,'gpu_model_mib':gpu_mib,'rows':rows,'passed':sum(x['pass'] for x in rows),'summary':summarize(rows)}
             for row in report['summary']: event('score',**row)
             validate_report(json.dumps(report).encode()); atomic_json(RESULTS/'qwen-report.json',report)
         finally:

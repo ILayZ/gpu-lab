@@ -1,8 +1,10 @@
 import datetime as dt
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -13,11 +15,60 @@ import lium_job as job
 import test_job
 
 
+VOLUME='12345678-1234-4234-8234-123456789abc'
+
+
+CREATED=dt.datetime.now(dt.timezone.utc)-dt.timedelta(hours=1)
+
+
+def write_proof(folder,age=dt.timedelta(hours=1),**changes):
+    """The receipt stage_lium.py leaves after a complete upload."""
+    global CREATED
+    CREATED=dt.datetime.now(dt.timezone.utc)-age
+    plan=job.cache_manifest(); body=json.dumps(plan,sort_keys=True,separators=(',',':')).encode()
+    proof={'state':'ready','source_run':'123','volume_id':VOLUME,'created_at':CREATED.isoformat(),'expires_at':(CREATED+dt.timedelta(days=7)).isoformat(),
+           'manifest_path':f"models/{plan['model_repo']}/{plan['model_revision']}/manifest.json",'manifest_sha256':hashlib.sha256(body).hexdigest(),'total_bytes':plan['total_bytes']+len(body),
+           'objects':[{'path':o['path'],'bytes':o['bytes'],'sha256':o['sha256'],'seconds':1.0} for o in plan['objects']]}|changes
+    (folder/'cache').mkdir(exist_ok=True); (folder/'cache'/'cache-receipt.json').write_text(json.dumps(proof))
+
+
+def staged(**changes):
+    """Fake GET /volumes and /volumes/{id}/files of a complete staged cache."""
+    plan=job.cache_manifest(); root=f"models/{plan['model_repo']}/{plan['model_revision']}/"
+    files={o['path']:o['bytes'] for o in plan['objects']}|{root+'manifest.json':len(json.dumps(plan,sort_keys=True,separators=(',',':')))}|changes.pop('files',{})
+    pods=changes.pop('pods',[]); created=CREATED
+    def reply(path,**kwargs):
+        if path=='/pods': return pods
+        if path=='/volumes': return [{'id':VOLUME,'name':'cache','pod':None,'created_at':created.isoformat(),'description':'GPU Lab Qwen4 cache pilot run 123 expires after 7 days'}|changes]
+        prefix=job.urllib.parse.parse_qs(path.split('?')[1])['prefix'][0]
+        return {'files':[{'name':n,'size':s} for n,s in files.items() if s is not None and n.startswith(prefix) and '/' not in n[len(prefix):]]}
+    return reply
+
+
+def with_cache(replies):
+    """The scripted replies, with the free cache check answered separately."""
+    rest=iter(replies); cache=staged(); state={'pods':False}
+    def reply(path,*args,**kwargs):
+        if path=='/volumes': state['pods']=True  # the next /pods belongs to the check
+        elif path=='/pods' and state['pods']: state['pods']=False; return cache(path)
+        if path.startswith('/volumes'): return cache(path)
+        return next(rest)
+    return reply
+
+
 class QwenSelection(unittest.TestCase):
     def setUp(self):
-        names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER')
+        names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN')
         restore=patch.multiple(job,**{n:getattr(job,n) for n in names});restore.start();self.addCleanup(restore.stop)
-        with patch.dict(os.environ,{'QWEN_TIER':'secure','QWEN_MINUTES':'30'},clear=True):job.configure_qwen()
+        with patch.dict(os.environ,{'QWEN_TIER':'secure','QWEN_MINUTES':'30','QWEN_VOLUME':VOLUME,'QWEN_SOURCE_RUN':'123'},clear=True):job.configure_qwen()
+        # A receipt outside the repository; everything else keeps the real folder.
+        reads=patch.dict(os.environ,{'LIUM_CACHE_ACCOUNT_READ_KEY':'account-read'}); reads.start(); self.addCleanup(reads.stop)
+        self.home=Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree,self.home)
+        real=job.staging_receipt
+        def proof(plan):
+            with patch.object(job,'HERE',self.home): return real(plan)
+        reader=patch.object(job,'staging_receipt',proof); reader.start(); self.addCleanup(reader.stop)
+        write_proof(self.home)
         self.node=test_job.SafetyTests().node()|{'tier':'secure','price_per_gpu_hour':.35,'ram_gb':55,'disk_free_gb':100,'network_download_mbps':300,'gpu_count':1}
 
     def test_price_tier_resources_and_quote(self):
@@ -31,6 +82,68 @@ class QwenSelection(unittest.TestCase):
         payload=job.dryrun_payload('pub','123');self.assertTrue(payload['dry_run']);self.assertEqual(payload['min_ram_gb'],54);self.assertEqual(job.MIN_RAM,55);self.assertEqual(job.MIN_ALLOC_RAM,54);self.assertEqual(payload['min_disk_gb'],100);self.assertEqual(payload['min_download_mbps'],300);self.assertEqual(payload['max_price_per_gpu_hour'],.35)
         paid=job.provision_payload('pub','123',offer);self.assertEqual(paid['expected_price_per_gpu_hour'],.34);self.assertEqual(paid['termination_hours'],1);self.assertFalse(paid['move_on_failed_start'])
         self.assertFalse(job.valid_price(.351))
+
+    def test_cache_volume_is_required_and_requested(self):
+        offer=job.candidate_offers({'count':1,'nodes':[self.node]})[0]
+        self.assertEqual(job.dryrun_payload('pub','1')['volume_id'],VOLUME); self.assertEqual(job.provision_payload('pub','1',offer)['volume_id'],VOLUME)
+        with patch.object(job,'VOLUME_ID',None):  # other jobs attach nothing
+            self.assertNotIn('volume_id',job.dryrun_payload('pub','1')); self.assertNotIn('volume_id',job.provision_payload('pub','1',offer))
+        for bad in (None,'','not-a-uuid',VOLUME.upper()):
+            env={'QWEN_TIER':'secure','QWEN_MINUTES':'60','QWEN_SOURCE_RUN':'123'}|({} if bad is None else {'QWEN_VOLUME':bad})
+            with self.subTest(bad=bad),patch.object(job,'WORKLOAD','madrona'),patch.dict(os.environ,env,clear=True),self.assertRaisesRegex(SystemExit,'never rents without its cache'): job.configure_qwen()
+        for bad in (None,'','12a','-1'):
+            env={'QWEN_TIER':'secure','QWEN_MINUTES':'60','QWEN_VOLUME':VOLUME}|({} if bad is None else {'QWEN_SOURCE_RUN':bad})
+            with self.subTest(run=bad),patch.object(job,'WORKLOAD','madrona'),patch.dict(os.environ,env,clear=True),self.assertRaisesRegex(SystemExit,'never rents without its cache'): job.configure_qwen()
+        text=(Path(job.__file__).parents[2]/'.github/workflows/qwen4-gpu.yml').read_text()
+        for line in ('QWEN_VOLUME: ${{ inputs.volume_id }}','QWEN_SOURCE_RUN: ${{ inputs.source_run }}','--name model-cache-receipt --dir experiments/qwen4/cache','workflow_dispatch main $GITHUB_REPOSITORY completed success'):
+            self.assertEqual(text.count(line),2,line)
+
+    def test_failed_or_foreign_staging_receipt_stops_a_volume_with_the_right_files(self):
+        def check(error):
+            receipt={}
+            with patch.object(job,'api',side_effect=staged()),self.assertRaisesRegex(RuntimeError,error+'.*no rent'): job.verify_cache('key',receipt)
+            self.assertEqual(receipt['cache'],{'state':'not_verified'})
+        objects=json.loads((self.home/'cache'/'cache-receipt.json').read_text())['objects']
+        for change,error in [({'state':'failed'},'mismatch: state'),({'state':'uploading'},'mismatch: state'),({'source_run':'124'},'mismatch: source_run'),({'volume_id':VOLUME[:-1]+'d'},'mismatch: volume_id'),
+                             ({'manifest_sha256':'0'*64},'mismatch: manifest_sha256'),({'total_bytes':1},'mismatch: total_bytes'),({'objects':objects[:2]},'mismatch: objects'),({'objects':None},'mismatch: objects'),
+                             ({'objects':[objects[0]|{'sha256':'0'*64}]+objects[1:]},'mismatch: objects'),({'expires_at':(dt.datetime.now(dt.timezone.utc)+dt.timedelta(days=30)).isoformat()},'mismatch: dates')]:
+            with self.subTest(change=change): write_proof(self.home,**change); check(error)
+        (self.home/'cache'/'cache-receipt.json').write_text('[]'); check('mismatch: state')
+        (self.home/'cache'/'cache-receipt.json').unlink(); check('missing or unreadable')
+
+    def test_paid_entry_point_records_a_cache_refusal(self):
+        write_proof(self.home,state='failed')
+        with tempfile.TemporaryDirectory() as d,patch.object(job,'RESULTS',Path(d)),patch.object(job,'checked_context',return_value=('123','key')),patch.object(job,'validate_template'),\
+             patch.object(job,'list_pods',return_value=[]),patch.object(job,'api',return_value=[]) as api,self.assertRaisesRegex(RuntimeError,'no rent'): job.main()
+        self.assertEqual([c.args[0] for c in api.call_args_list],['/templates'])
+
+    def test_incomplete_cache_stops_before_any_quote(self):
+        plan=job.cache_manifest(); first=plan['objects'][0]['path']; manifest=f"models/{plan['model_repo']}/{plan['model_revision']}/manifest.json"
+        receipt={}; pod={'id':'x','pod_name':'other'}
+        with patch.object(job,'api',side_effect=staged(pods=[pod|{'volume':None},pod|{'volume':{'id':'00000000-0000-4000-8000-000000000000'}}])): job.verify_cache('key',receipt)
+        self.assertEqual(receipt['cache']|{'manifest_sha256':None},{'state':'receipt_and_sizes_match','source_run':'123','attachment_scope':'account','manifest_sha256':None,'objects':3,'bytes':32897838496})
+        for change,error in [({'files':{first:None}},'incomplete'),({'files':{first:1}},'incomplete'),({'files':{manifest:None}},'incomplete'),({'files':{manifest:900}},'incomplete'),
+                             ({'pod':{'id':'x'}},'attached elsewhere'),({'id':'00000000-0000-4000-8000-000000000000'},'not found'),
+                             ({'pods':[pod|{'volume':{'id':VOLUME}}]},'attached elsewhere'),({'pods':[pod]},'unknown pod attachment'),({'pods':[pod|{'volume':{}}]},'attached elsewhere'),
+                             ({'description':'someone else'},'not a volume of the staging job')]:
+            with self.subTest(change=change),patch.object(job,'api',side_effect=staged(**change)),self.assertRaisesRegex(RuntimeError,error+'.*no rent'): job.verify_cache('key',{})
+        for age in (dt.timedelta(days=6,hours=23),dt.timedelta(days=-1)):
+            write_proof(self.home,age=age)
+            with self.subTest(age=age),patch.object(job,'api',side_effect=staged()),self.assertRaisesRegex(RuntimeError,'expires too soon.*no rent'): job.verify_cache('key',{})
+
+    def test_cache_is_read_only_with_the_account_wide_key(self):
+        with patch.object(job,'api',side_effect=staged()) as api: job.verify_cache('key',{})
+        self.assertEqual({c.kwargs['key'] for c in api.call_args_list},{'account-read'})
+        for value in ('','key'):
+            with patch.dict(os.environ,{'LIUM_CACHE_ACCOUNT_READ_KEY':value}),patch.object(job,'api') as api,self.assertRaisesRegex(RuntimeError,'separate account-wide read key.*no rent'): job.verify_cache('key',{})
+            api.assert_not_called()
+        self.assertNotIn('LIUM_CACHE_ACCOUNT_READ_KEY',job.child_env())
+
+    def test_wrong_volume_raises_and_missing_one_waits(self):
+        self.assertTrue(job.volume_attached({'volume':{'id':VOLUME}})); self.assertFalse(job.volume_attached({'volume':None})); self.assertFalse(job.volume_attached({}))
+        for wrong in ({'id':'00000000-0000-4000-8000-000000000000'},{},'x'):
+            with self.assertRaisesRegex(RuntimeError,'wrong volume'): job.volume_attached({'volume':wrong})
+        with patch.object(job,'VOLUME_ID',None): self.assertTrue(job.volume_attached({}))
 
     def test_cap_is_qwen_only_and_matches_the_workflow(self):
         # Fresh interpreter: Madrona defaults and ALoMa keep the old cap.
@@ -118,11 +231,12 @@ class QwenSelection(unittest.TestCase):
                 self.assertEqual(sum(b['nodes'] for b in got['only_blocker'].values()),int(bool(change)))
 
     def quote(self,feed,**patches):
-        env={'CONFIRM':job.QUOTE_CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
+        env={'CONFIRM':job.QUOTE_CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_CACHE_ACCOUNT_READ_KEY':'account-read','LIUM_API_KEY':'fake'}
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
         def keygen(cmd,**kwargs): Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
         def fake_api(path,method="GET",body=None,key=None):
             self.assertEqual(method,'GET','no quote or rent request without a qualifying offer')
+            if path.startswith('/volumes'): return staged()(path)
             return [template] if path=='/templates' else feed if path=='/public/v1/nodes' else []
         with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True),patch.multiple(job,RESULTS=Path(d),api=fake_api,**patches),\
                 patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch('builtins.print') as out:
@@ -142,7 +256,7 @@ class QwenSelection(unittest.TestCase):
         self.assertEqual((receipt['state'],receipt['paid_rental']),('quote_failed_no_named_rent',False))
 
     def test_context_isolated_and_wrong_name_guard(self):
-        env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
+        env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_CACHE_ACCOUNT_READ_KEY':'account-read','LIUM_API_KEY':'fake'}
         with patch.dict(os.environ,env,clear=True):self.assertEqual(job.checked_context()[0],'123')
         with patch.object(job,'api') as api:
             with patch.dict(os.environ,env|{'GITHUB_WORKFLOW_REF':'wrong'},clear=True),self.assertRaises(SystemExit):job.main()
@@ -193,13 +307,13 @@ class QwenSelection(unittest.TestCase):
     def test_paid_context_mock_full_lifecycle(self):
         pod="123e4567-e89b-12d3-a456-426614174000"
         name=job.pod_name("123")
-        row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status="RUNNING",rental_tier="secure",price=.35,
+        row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status="RUNNING",rental_tier="secure",price=.35,volume={'id':VOLUME},
                  ssh_connect_cmd="ssh -p 40100 root@85.247.15.144",removal_scheduled_at=dt.datetime.now(dt.timezone.utc).isoformat())
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
         quote=test_job.SafetyTests().quote();quote['price_per_hour']=.35
         pending=row|{"status":"PENDING","rental_tier":" ","price":None}
         replies=[[template],[],{"count":1,"nodes":[self.node]},quote,[],{"success":True,"pod_id":pod},pending,{},pending,row,{},[],{"pod_id":pod,"removed":True}]
-        env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
+        env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_CACHE_ACCOUNT_READ_KEY':'account-read','LIUM_API_KEY':'fake'}
         def fake_run(cmd,**kwargs):
             if cmd[0]=='ssh':
                 evidence=json.loads((Path(d)/'controller.json').read_text())['identity_check']
@@ -207,13 +321,13 @@ class QwenSelection(unittest.TestCase):
             if cmd[0]=='ssh-keygen':Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
             elif 'mkdir -p' in cmd[-1]:
                 self.assertEqual(json.loads((Path(d)/'controller.json').read_text())['identity_check']['observed_tier'],'secure')
-                with tarfile.open(fileobj=io.BytesIO(kwargs['input']),mode='r:gz') as t:self.assertEqual(t.getnames(),list(job.PACKAGE_FILES))
+                with tarfile.open(fileobj=io.BytesIO(kwargs['input']),mode='r:gz') as t:self.assertEqual(t.getnames(),[Path(f).name for f in job.PACKAGE_FILES])
             elif 'tar -czf' in cmd[-1]:kwargs['stdout'].write(test_job.results_archive({'qwen-report.json':b'{}'}))
             return type('Result',(),{'returncode':0})()
         def fake_popen(cmd,**kwargs):
             self.assertRegex(cmd[-1],r'run.sh cuda [0-9]+$');return test_job.FakeRun(0)
         with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
-            with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=replies) as api,patch.object(job.subprocess,'run',side_effect=fake_run),patch.object(job.subprocess,'Popen',side_effect=fake_popen),patch.object(job,'validate_qwen_results') as validate,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'):
+            with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=with_cache(replies)) as api,patch.object(job.subprocess,'run',side_effect=fake_run),patch.object(job.subprocess,'Popen',side_effect=fake_popen),patch.object(job,'validate_qwen_results') as validate,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'):
                 job.main();validate.assert_called_once_with(Path(d))
                 receipt=json.loads((Path(d)/'controller.json').read_text());self.assertEqual(receipt['state'],'finished');self.assertEqual(receipt['cleanup'],'verified_absent');self.assertEqual(receipt['target_minutes'],30);self.assertEqual(receipt['price_cap_usd_per_hour'],.35);self.assertEqual(receipt['max_requested_hours'],1);self.assertLessEqual(receipt['price_cap_usd_per_hour']*receipt['max_requested_hours'],.35)
                 rents=[c for c in api.call_args_list if c.args[0].endswith('/rent')];self.assertEqual(len(rents),1);self.assertEqual(rents[0].args[2]['expected_price_per_gpu_hour'],.34)
@@ -228,11 +342,11 @@ class QwenSelection(unittest.TestCase):
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
         quote=test_job.SafetyTests().quote();quote['price_per_hour']=.35
         replies=[[template],[],{"count":1,"nodes":[self.node]},quote,[],{"success":True,"pod_id":pod},row,{},row,{},[],{"pod_id":pod,"removed":True}]
-        env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
+        env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_CACHE_ACCOUNT_READ_KEY':'account-read','LIUM_API_KEY':'fake'}
         def keygen(cmd,**kwargs):
             self.assertEqual(cmd[0],'ssh-keygen');Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
         with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
-            with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=replies) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.subprocess,'Popen') as popen,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'):
+            with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=with_cache(replies)) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.subprocess,'Popen') as popen,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'):
                 with self.assertRaisesRegex(RuntimeError,'price increase overlaps rental'):job.main()
                 popen.assert_not_called();receipt=json.loads((Path(d)/'controller.json').read_text());self.assertEqual(receipt['cleanup'],'verified_absent')
                 self.assertEqual(len([c for c in api.call_args_list if c.args[0].endswith('/rent')]),1)
@@ -245,11 +359,11 @@ class QwenSelection(unittest.TestCase):
         for state,value,price,error in [("PENDING"," ",.35,"boot failed or exceeded"),("RUNNING",None,.35,"rental_tier_mismatch"),("PENDING","unknown",.35,"rental_tier_mismatch"),("RUNNING","secure",None,"unexpected billed hourly rate")]:
             row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status=state,rental_tier=value,price=price,removal_scheduled_at=now.isoformat())
             replies=[[template],[],{"count":1,"nodes":[self.node]},quote,[],{"success":True,"pod_id":pod},row,{},row,{},[],{"pod_id":pod,"removed":True}]
-            env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_API_KEY':'fake'}
+            env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_CACHE_ACCOUNT_READ_KEY':'account-read','LIUM_API_KEY':'fake'}
             def keygen(cmd,**kwargs):
                 self.assertEqual(cmd[0],'ssh-keygen');Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
             with self.subTest(state=state,value=value),tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
-                with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=replies) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.subprocess,'Popen') as popen,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch.object(job.time,'monotonic',side_effect=[0,1000]):
+                with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=with_cache(replies)) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.subprocess,'Popen') as popen,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch.object(job.time,'monotonic',side_effect=[0,1000]):
                     with self.assertRaisesRegex(RuntimeError,error):job.main()
                     popen.assert_not_called();receipt=json.loads((Path(d)/'controller.json').read_text());self.assertEqual(receipt['cleanup'],'verified_absent')
                     self.assertEqual(len([c for c in api.call_args_list if c.args[0].endswith('/rent')]),1)

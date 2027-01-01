@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'experiments/qwen4/**'
+      - 'experiments/model_cache/cache.py'
       - 'experiments/madrona/lium_job.py'
       - 'experiments/madrona/test_qwen_job.py'
       - '.github/workflows/qwen4-gpu.yml'
@@ -21,6 +22,16 @@ on:
         type: choice
         options: ['30', '60']
         default: '60'
+      volume_id:
+        description: 'UUID of the staged model cache volume (required to quote or rent)'
+        type: string
+        required: false
+        default: ''
+      source_run:
+        description: 'Number of the successful staging run that filled this volume'
+        type: string
+        required: false
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -72,6 +83,11 @@ jobs:
     env:
       QWEN_TIER: ${{ inputs.tier }}
       QWEN_MINUTES: ${{ inputs.minutes }}
+      QWEN_VOLUME: ${{ inputs.volume_id }}
+      QWEN_SOURCE_RUN: ${{ inputs.source_run }}
+    permissions:
+      contents: read
+      actions: read
     concurrency:
       group: madrona-grenoble-rental
       cancel-in-progress: false
@@ -81,11 +97,19 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Receipt of the successful staging run, no provider key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$QWEN_SOURCE_RUN" =~ ^[0-9]{1,20}$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QWEN_SOURCE_RUN" --jq '[.path,.event,.head_branch,.head_repository.full_name,.status,.conclusion]|join(" ")')" = ".github/workflows/model-cache-stage.yml workflow_dispatch main $GITHUB_REPOSITORY completed success"
+          gh run download "$QWEN_SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name model-cache-receipt --dir experiments/qwen4/cache
       - name: Validate before obtaining key
         run: cd experiments/madrona && python3 -m unittest -v test_job test_aloma_job test_qwen_job
       - name: Free native quote only
         env:
           LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+          LIUM_CACHE_ACCOUNT_READ_KEY: ${{ secrets.LIUM_CACHE_ACCOUNT_READ_KEY }}
           CONFIRM: ${{ inputs.confirmation }}
         run: python3 -I experiments/madrona/lium_job.py --qwen4 --quote-only
       - name: Verify absence even after failure
@@ -107,6 +131,11 @@ jobs:
     env:
       QWEN_TIER: ${{ inputs.tier }}
       QWEN_MINUTES: ${{ inputs.minutes }}
+      QWEN_VOLUME: ${{ inputs.volume_id }}
+      QWEN_SOURCE_RUN: ${{ inputs.source_run }}
+    permissions:
+      contents: read
+      actions: read
     concurrency:
       group: madrona-grenoble-rental
       cancel-in-progress: false
@@ -116,11 +145,19 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Receipt of the successful staging run, no provider key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$QWEN_SOURCE_RUN" =~ ^[0-9]{1,20}$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QWEN_SOURCE_RUN" --jq '[.path,.event,.head_branch,.head_repository.full_name,.status,.conclusion]|join(" ")')" = ".github/workflows/model-cache-stage.yml workflow_dispatch main $GITHUB_REPOSITORY completed success"
+          gh run download "$QWEN_SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name model-cache-receipt --dir experiments/qwen4/cache
       - name: Validate before obtaining key
         run: cd experiments/madrona && python3 -m unittest -v test_job test_aloma_job test_qwen_job
       - name: One named rent maximum; run and remove
         env:
           LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+          LIUM_CACHE_ACCOUNT_READ_KEY: ${{ secrets.LIUM_CACHE_ACCOUNT_READ_KEY }}
           CONFIRM: ${{ inputs.confirmation }}
         run: python3 -I experiments/madrona/lium_job.py --qwen4
       - name: Verify exact own pod removed

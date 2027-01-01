@@ -82,14 +82,16 @@ class StageTests(unittest.TestCase):
         for line in text[text.index("\njobs:"):].splitlines():
             if line[:2]=="  " and line[2:3].isalpha():name=line.strip(" :");jobs[name]=""
             elif jobs:jobs[name]+=line+"\n"
-        uses={n:sorted({x for x in s.SECRETS.values() if "secrets."+x+" " in body}) for n,body in jobs.items()}
-        self.assertEqual(uses,{"free-transport-tests":[],"stage":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"],"cleanup":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"],"purge":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"]})
+        uses={n:sorted({x for x in s.SECRETS if "secrets."+x+" " in body}) for n,body in jobs.items()}
+        self.assertEqual(uses,{"free-transport-tests":[],"stage":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"],"fill-quote":["LIUM_API_KEY"],"fill":["LIUM_API_KEY","LIUM_CACHE_ACCOUNT_READ_KEY"],"cleanup":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"],"purge":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"]})
         for n in ("stage","cleanup","purge"):self.assertIn("environment: lium-cache-management\n",jobs[n])
-        self.assertNotIn("secrets.LIUM_API_KEY",text)
-        self.assertIn("always() && needs.stage.result != 'skipped' && (needs.stage.result != 'success' || inputs.action == 'probe') && ",jobs["cleanup"])
+        self.assertIn("always() && (needs.stage.result != 'skipped' && (needs.stage.result != 'success' || inputs.action == 'probe') && ",jobs["cleanup"])
         for sentence in (s.CONFIRM_STAGE,s.CONFIRM_PROBE):self.assertIn(f"inputs.confirmation == '{sentence}'",jobs["stage"])
         gates=lambda n:next(l for l in jobs[n].splitlines() if l.startswith("    if: "))[8:]
-        self.assertIn("github.ref == 'refs/heads/main' && github.actor == github.repository_owner",gates("stage"));self.assertTrue(gates("cleanup").endswith(" && "+gates("stage")))
+        self.assertIn("github.ref == 'refs/heads/main' && github.actor == github.repository_owner",gates("stage"));self.assertIn(gates("stage")+" || needs.fill.result != 'success' && needs.fill.result != 'skipped' && "+gates("fill")+")",gates("cleanup"))
+        for n in ("fill","fill-quote"):self.assertIn("github.ref == 'refs/heads/main' && github.actor == github.repository_owner",gates(n));self.assertIn("environment: lium-lumine2\n",jobs[n])
+        # A free quote comes before the volume, and the key that deletes stays out.
+        self.assertLess(jobs["fill"].index("--quote-only"),jobs["fill"].index("stage_lium.py create"));self.assertNotIn("secrets.LIUM_API_KEY",jobs["stage"]+jobs["cleanup"]+jobs["purge"])
         self.assertEqual(text.count("concurrency:"),1);self.assertIn("'madrona-grenoble-rental'",text[:text.index("\njobs:")])
     def test_s3_error_body_rejected(self):
         with patch.object(s,"signed_request",return_value=(None,b"<Error><Code>Bad</Code></Error>")),self.assertRaises(ValueError):s.complete("https://x",b"x")

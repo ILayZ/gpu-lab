@@ -1,7 +1,7 @@
 """Free rehearsal of the exact paid entry point, bench.run(), without a GPU.
 
-Everything is real (downloads, checksums, HF probe, llama-server, recorder,
-controller validator) except what a CPU runner cannot have, listed in FAKES.
+Everything is real (cache copy, checksums, llama-server, recorder, controller
+validator) except what a CPU runner cannot have, listed in FAKES.
 """
 import contextlib
 import json
@@ -24,15 +24,21 @@ esac
 '''
 
 
+def stage_volume(pins,root,url):
+    """The layout the staging job leaves on the volume, with the toy model."""
+    cache=bench.model_cache(); rows=cache.read_plan(pins)
+    for o in rows:
+        path=root/o.path; path.parent.mkdir(parents=True); subprocess.run(['curl','-fsSL','--max-time','120','--output',str(path),url],check=True)
+    (root/f'models/{rows[0].repo}/{rows[0].revision}/manifest.json').write_text(json.dumps(cache.manifest(rows)))
+
+
 @contextlib.contextmanager
 def fakes(work):
     """Replace only the card, the size of the host and the size of the model."""
     tool=work/'bin'; tool.mkdir(); smi=tool/'nvidia-smi'; smi.write_text(SMI); smi.chmod(smi.stat().st_mode|stat.S_IXUSR)
-    tiny=bench.PINS['rehearsal']; weights={'rehearsal.gguf':(tiny['bytes'],tiny['sha256'])}
-    real_install,real_args,real_probe,real_run,real_read,real_url=bench.install_binary,bench.server_args,bench.probe_transfer,subprocess.run,Path.read_text,bench.hf_url
-    pins=dict(bench.PINS)
-    def probe():
-        with patch.object(bench,'PINS',pins),patch.object(bench,'hf_url',real_url): return real_probe()
+    tiny=bench.PINS['rehearsal']; pins=bench.PINS|{'weights':{'rehearsal.gguf':[tiny['bytes'],tiny['sha256']]}}
+    real_install,real_args,real_run,real_read=bench.install_binary,bench.server_args,subprocess.run,Path.read_text
+    volume=work/'volume'; stage_volume(pins,volume,tiny['url'])
     def run(command,*args,**kwargs):
         if '--list-devices' in command: return subprocess.CompletedProcess(command,0,'CUDA0: NVIDIA GeForce RTX 4090','')
         return real_run(command,*args,**kwargs)
@@ -44,9 +50,7 @@ def fakes(work):
         return real_read(path,*args,**kwargs)
     real_file=Path.is_file
     with patch.dict(bench.os.environ,PATH=f"{tool}:{bench.os.environ['PATH']}"),\
-         patch.object(bench,'PINS',pins|{'weights':weights}),\
-         patch.object(bench,'hf_url',lambda name:tiny['url']),\
-         patch.object(bench,'probe_transfer',probe),\
+         patch.object(bench,'PINS',pins),patch.object(bench,'VOLUME',volume),\
          patch.object(bench,'install_binary',lambda mode,seconds:real_install('cpu',seconds)),\
          patch.object(bench,'server_args',lambda exe,model:real_args(exe,model)+['--override-kv','llama.context_length=int:4096']),\
          patch.object(bench,'gpu_offload',lambda text:(1,1.0)),\
@@ -66,7 +70,7 @@ def main():
             events=[json.loads(x) for x in (bench.RESULTS/'events.jsonl').read_text().splitlines()]
     bench.require(all(r['schema_ok'] for r in report['rows'] if r['mode']=='schema'),'structured output did not follow its schema')
     kinds={e['event'] for e in events}
-    bench.require({'gpu','host','probe','fetched','answer','samples','score','finished'}<=kinds,'missing events: '+str(kinds))
+    bench.require({'gpu','host','copied','fetched','answer','samples','score','finished'}<=kinds,'missing events: '+str(kinds))
     print(f"rehearsal of run(): {len(report['rows'])} answers, {len(events)} events, controller validator accepted")
 
 
