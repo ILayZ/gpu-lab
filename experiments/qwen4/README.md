@@ -58,7 +58,7 @@ No automatic continuation or second rental. Results: per-shard copy seconds+SHA,
 | Removal | 600 |
 | **Total of 3600** | **2231** |
 
-The download forecast uses the provider's catalogue speed for the node, not our own measurement. The verdict is kept in the receipt as `cold_gate`; a refusal means no rent request. Not proven by a live run yet.
+The gate accepts the image only on the provider's answer for exactly this node, template, tag and size, at most 180 seconds old, and runs again right before the rent request. The download forecast uses the provider's catalogue estimate for the node, not our own measurement. The verdict is kept in the receipt as `cold_gate`; a refusal means no rent request. Not proven by a live run yet.
 
 **GPU check.** The pinned server prints `offloaded N/N layers to GPU` only at `--log-verbosity 4`, and a build without any GPU prints it too. `gpu_offload()` therefore also requires a non-zero `CUDA0 … model buffer size`. The free CI step `bench.py --server-rehearsal` starts the real pinned CPU server with the same arguments and a 19 MB toy model, streams every prompt in both modes, requires every schema answer to have the right format, and confirms that a CPU server is rejected as GPU. It says nothing about Qwen4 quality or speed, and run 52941643376 showed the CUDA0 line on a physical card. The workflow defaults to the 60-minute target.
 

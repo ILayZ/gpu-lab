@@ -60,6 +60,7 @@ PACKAGE_FILES = ("run.sh", "bench.py", "nvrtc_probe.py")
 RUN_MODE = "gpu"
 FILL_RESULTS = {"fill-report.json", "events.jsonl"}
 QWEN_BOOT_MINUTES = 8  # the image is already on the node
+IMAGE_EVIDENCE_S = 180  # from the provider's answer to the rent request
 QWEN_RESULTS = {"install.log", "versions.txt", "gpu.csv", "events.jsonl", "resources.json", "transfer.json", "qwen-report.json", "server.log"}
 ALOMA_RESULTS = {"install.log", "versions.txt", "gpu.csv", "aloma-report.json", "aloma-report.log"}
 MAX_ARTIFACT = 40 * 1024 * 1024
@@ -806,16 +807,32 @@ def qwen_ready_offer(confirmed, key, receipt):
     receipt = {} if receipt is None else receipt
     refusal = None
     for offer in sorted(confirmed, key=offer_order)[:3]:
+        receipt.pop("image_preflight", None)  # never the answer for another node
         try:
             verify_cached_image(offer, key, receipt)
+            receipt["image_preflight"].update(node=offer["id"], template=TEMPLATE, tag=TAG,
+                                              checked_utc=dt.datetime.now(dt.timezone.utc).isoformat())
+            cold_gate(offer, receipt)
+            return offer
         except LiumAPIError:
             raise
         except RuntimeError as err:  # our own fixed texts
             refusal = err
-            continue
-        cold_gate(offer, receipt)
-        return offer
     raise refusal
+
+
+def image_evidence(offer, receipt):
+    """The fresh provider answer that exactly this node holds our image, or None."""
+    seen = receipt.get("image_preflight")
+    wanted = {"mode": "provider_reports_cached_template", "image_bytes": 6491891139,
+              "node": offer["id"], "template": TEMPLATE, "tag": TAG}
+    if not isinstance(seen, dict) or any(seen.get(k) != v for k, v in wanted.items()):
+        return None
+    try:
+        age = (dt.datetime.now(dt.timezone.utc) - utc(seen["checked_utc"])).total_seconds()
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    return wanted | {"checked_utc": seen["checked_utc"]} if 0 <= age <= IMAGE_EVIDENCE_S else None
 
 
 def cold_manifest(offer, receipt):
@@ -834,18 +851,20 @@ def cold_manifest(offer, receipt):
                             "source": "volume", "receipt": f"staging run {SOURCE_RUN}"}} for o in plan["objects"]]
     artifacts.append({"id": runtime, "kind": "dependency", "source": "cold", "bytes": bench.RUNTIME_BYTES,
                       "sha256": pins["binaries"][runtime]})
-    lock = {"template": TEMPLATE, "image_tag": TAG, "artifacts": [[a["id"], a["bytes"], a["sha256"]] for a in artifacts]}
+    image = image_evidence(offer, receipt)
+    lock = {"template": TEMPLATE, "image_tag": TAG, "image_evidence": image, "artifacts": [[a["id"], a["bytes"], a["sha256"]] for a in artifacts]}
     speed = offer.get("network_download_mbps")
     return {
         "scope": scope, "target_seconds": TARGET_MINUTES * 60, "inventory_complete": True,
         "inventory_lock_sha256": hashlib.sha256(json.dumps(lock, sort_keys=True).encode()).hexdigest(),
         "cold_fallback_disabled": True, "artifacts": artifacts,
-        # Nothing is transferred for the image: verify_cached_image() refuses a
-        # node without it. Its start is paid, so the boot limit is in the reserve.
-        "not_applicable": ["image"],
-        # The provider's own speed figure for this node, planned at 60% by the gate.
+        # Nothing is transferred for an image the provider reports on this node.
+        # That is a report, not a guarantee, and the start is paid, so the boot
+        # limit is in the reserve. Without the evidence the gate blocks.
+        "not_applicable": ["image"] if image else [],
+        # The catalogue's estimate for this node, not our measurement; the gate plans with 60%.
         "measured_mbps": {"cold": {"mbps": int(speed) if finite_number(speed) else None, "scope": scope,
-                                   "receipt": "provider catalogue download speed"}},
+                                   "receipt": "provider catalogue estimate, not measured by us"}},
         # The volume's speed is unknown until the first copy, so its limit counts.
         "volume_trial": {"mode": "first_measurement", "hard_cap_seconds": bench.COPY_LIMIT_S, "cleanup_on_timeout": True},
         "reserve_seconds": {"load": QWEN_BOOT_MINUTES * 60 + bench.RUNTIME_LIMIT_S + bench.LOAD_LIMIT_S,
@@ -1656,6 +1675,8 @@ def main():
                      node_gpus=offer.get("gpu_count"), ram_share_gb=pod_share(offer, "ram_gb"),
                      disk_share_gb=pod_share(offer, "disk_free_gb"))
                 verify_cache(key, receipt)  # still there and still unattached
+                if WORKLOAD == "qwen4":
+                    cold_gate(offer, receipt)  # on the evidence as it is now
                 started = dt.datetime.now(dt.timezone.utc)
                 deadline = time.monotonic() + (TARGET_MINUTES-(3 if WORKLOAD == "birefnet" else 10)) * 60
                 end_at = started + dt.timedelta(minutes=TARGET_MINUTES-(1 if WORKLOAD == "birefnet" else 6))

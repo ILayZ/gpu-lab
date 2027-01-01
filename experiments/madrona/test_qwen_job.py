@@ -54,6 +54,7 @@ def image(*without):
     return reply
 
 
+NODE_IMAGE={'mode':'provider_reports_cached_template','image_bytes':6491891139}
 READY={'cache':{'state':'receipt_and_sizes_match','source_run':'123','bytes':32897838496}}
 
 
@@ -243,14 +244,19 @@ class QwenSelection(unittest.TestCase):
         chosen,receipt=pick(*ids[:2]); self.assertEqual(chosen,ids[2]); self.assertEqual(receipt['image_preflight']['mode'],'provider_reports_cached_template')
         with self.assertRaisesRegex(RuntimeError,'not verified cached; no rent'): pick(*ids[:3])
         self.assertEqual(self.asked,6)
+        # A node the gate refuses does not end the search either.
+        offers[0]['network_download_mbps']=20; self.assertEqual(pick()[0],ids[1]); offers[0]['network_download_mbps']=300
+        receipt=pick()[1]; lock=job.cold_manifest(offers[0],receipt)['inventory_lock_sha256']
+        self.assertNotEqual(lock,job.cold_manifest(offers[0],receipt|{'image_preflight':None})['inventory_lock_sha256'])
         refused=job.LiumAPIError.__new__(job.LiumAPIError); RuntimeError.__init__(refused,'x')
         with patch.object(job,'api',side_effect=refused) as api,self.assertRaises(job.LiumAPIError): job.qwen_ready_offer(offers,'key',dict(READY))
         self.assertEqual(api.call_count,1)
 
     def test_cold_gate_counts_every_limit_and_blocks_before_rent(self):
         offer=self.node|{'selected_price':.3,'selected_tier':'secure'}
-        def gate(receipt=READY,**change):
+        def gate(receipt=READY,image={},**change):
             receipt=dict(receipt)
+            if image is not None: receipt['image_preflight']=NODE_IMAGE|{'node':offer['id'],'template':job.TEMPLATE,'tag':job.TAG,'checked_utc':dt.datetime.now(dt.timezone.utc).isoformat()}|image
             with patch('builtins.print'): job.cold_gate(offer|change,receipt)
             return receipt['cold_gate']
         report=gate()
@@ -260,6 +266,11 @@ class QwenSelection(unittest.TestCase):
         self.assertEqual(report['reserve_seconds'],8*60+60+180+300+600)
         for receipt in ({},{'cache':{'state':'not_verified'}},{'cache':READY['cache']|{'source_run':'124'}},{'cache':READY['cache']|{'bytes':1}}):
             with self.subTest(receipt=receipt),self.assertRaisesRegex(RuntimeError,'verified_source_evidence_missing.*no rent'): gate(receipt)
+        ago=lambda s:(dt.datetime.now(dt.timezone.utc)-dt.timedelta(seconds=s)).isoformat()
+        gate(image={'checked_utc':ago(170)})
+        for image in (None,{'mode':'cache_not_verified'},{'mode':None},{'node':VOLUME},{'template':VOLUME},{'tag':'other'},{'image_bytes':1},{'checked_utc':ago(181)},{'checked_utc':ago(-60)},{'checked_utc':None},{'checked_utc':'x'}):
+            with self.subTest(image=image),self.assertRaisesRegex(RuntimeError,'inventory_categories_unaccounted; no rent'): gate(image=image)
+        with self.assertRaisesRegex(RuntimeError,'inventory_categories_unaccounted; no rent'): gate(id=VOLUME)  # the offer changed
         for speed in (None,0,.5,float('nan'),True,'300'):
             with self.subTest(speed=speed),self.assertRaisesRegex(RuntimeError,'cold:measured_throughput_unknown.*no rent'): gate(network_download_mbps=speed)
         with self.assertRaisesRegex(RuntimeError,'cold_time_exceeds_120s.*no rent'): gate(network_download_mbps=20)
@@ -271,16 +282,29 @@ class QwenSelection(unittest.TestCase):
         self.assertEqual(Path(job.__file__).read_text().count('(TARGET_MINUTES-10-QWEN_BOOT_MINUTES) if WORKLOAD == "qwen4"'),1)
         self.assertIn("- 'experiments/gpulab/cold_gate.py'",(Path(job.__file__).parents[2]/'.github/workflows/qwen4-gpu.yml').read_text())
 
-    def test_refused_gate_sends_no_rent_request(self):
+    def refused_rental(self,gate):
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG); quote=test_job.SafetyTests().quote(); quote['price_per_hour']=.35
-        refusal={'allow_paid_pod':False,'reasons':['too_slow']}
-        gate=type('Gate',(),{'evaluate':staticmethod(lambda manifest:refusal)}); real=job.load_module
+        real=job.load_module
         def keygen(cmd,**kwargs): Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
         with tempfile.TemporaryDirectory() as d,patch.object(job,'RESULTS',Path(d)),patch.object(job,'checked_context',return_value=('123','key')),patch.object(job,'load_module',side_effect=lambda n,p:gate if n=='cold_gate' else real(n,p)),\
              patch.object(job,'api',side_effect=with_cache([[template],[],{'count':1,'nodes':[self.node]},quote,[],[],[]])) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch('builtins.print'):
-            with self.assertRaisesRegex(RuntimeError,'cold transfer gate refused: too_slow; no rent'): job.main()
-            self.assertEqual(json.loads((Path(d)/'controller.json').read_text())['cold_gate'],refusal)
+            with self.assertRaisesRegex(RuntimeError,'cold transfer gate refused: .*; no rent'): job.main()
+            receipt=json.loads((Path(d)/'controller.json').read_text())
         self.assertFalse([c for c in api.call_args_list if c.args[0].endswith('/rent')])
+        return receipt
+
+    def test_refused_gate_sends_no_rent_request(self):
+        refusal={'allow_paid_pod':False,'reasons':['too_slow']}
+        gate=type('Gate',(),{'evaluate':staticmethod(lambda manifest:refusal)})
+        self.assertEqual(self.refused_rental(gate)['cold_gate'],refusal)
+
+    def test_gate_is_asked_again_just_before_the_rent_request(self):
+        seen=[]; real=job.load_module('cold_gate',job.HERE.parent/'gpulab/cold_gate.py')
+        def evaluate(manifest):  # the evidence ages between both checks
+            seen.append(manifest)
+            return real.evaluate(manifest|({'not_applicable':[]} if len(seen)==2 else {}))
+        receipt=self.refused_rental(type('Gate',(),{'evaluate':staticmethod(evaluate)}))
+        self.assertEqual(len(seen),2); self.assertEqual(receipt['cold_gate']['reasons'],['inventory_categories_unaccounted'])
 
     def test_summary_agrees_with_selection(self):
         variants=[{},{'gpu_memory_gb':48},{'available_now':False},{'available_gpu_count':0},{'min_rentable_gpu_count':2},
@@ -427,8 +451,8 @@ class QwenSelection(unittest.TestCase):
             def keygen(cmd,**kwargs):
                 self.assertEqual(cmd[0],'ssh-keygen');Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
             with self.subTest(state=state,value=value),tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
-                # Import of bench.py, the rent request, then just past the 8 minute boot limit.
-                with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=with_cache(replies)) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.subprocess,'Popen') as popen,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch.object(job.time,'monotonic',side_effect=[0,0,481]):
+                # Import of bench.py for both gates, the rent request, then just past the 8 minute boot limit.
+                with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=with_cache(replies)) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.subprocess,'Popen') as popen,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch.object(job.time,'monotonic',side_effect=[0,0,0,481]):
                     with self.assertRaisesRegex(RuntimeError,error):job.main()
                     popen.assert_not_called();receipt=json.loads((Path(d)/'controller.json').read_text());self.assertEqual(receipt['cleanup'],'verified_absent')
                     self.assertEqual(len([c for c in api.call_args_list if c.args[0].endswith('/rent')]),1)
