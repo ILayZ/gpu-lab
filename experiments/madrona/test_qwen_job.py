@@ -130,6 +130,21 @@ class QwenSelection(unittest.TestCase):
             write_proof(self.home,age=age)
             with self.subTest(age=age),patch.object(job,'api',side_effect=staged()),self.assertRaisesRegex(RuntimeError,'expires too soon.*no rent'): job.verify_cache('key',{})
 
+    def test_missing_file_listing_is_accepted_only_for_a_pod_filled_volume(self):
+        good=staged()
+        def without_files(status):
+            def reply(path,**kwargs):
+                if '/files?' in path: raise job.LiumAPIError(status,'GET')
+                return good(path,**kwargs)
+            return reply
+        for filled,status,ok in [('pod',404,True),('pod',403,False),('pod',500,False),(None,404,False)]:
+            write_proof(self.home,**({'filled_by':filled} if filled else {})); good=staged(); receipt={}
+            with self.subTest(filled=filled,status=status),patch.object(job,'api',side_effect=without_files(status)):
+                if ok: job.verify_cache('key',receipt); self.assertEqual((receipt['cache']['state'],receipt['cache']['file_listing']),('receipt_matches','unavailable'))
+                else:
+                    with self.assertRaises(job.LiumAPIError): job.verify_cache('key',receipt)
+                    self.assertEqual(receipt['cache'],{'state':'not_verified'})
+
     def test_wrong_volume_raises_and_missing_one_waits(self):
         self.assertTrue(job.volume_attached({'volume':{'id':VOLUME}})); self.assertFalse(job.volume_attached({'volume':None})); self.assertFalse(job.volume_attached({}))
         for wrong in ({'id':'00000000-0000-4000-8000-000000000000'},{},'x'):

@@ -74,11 +74,15 @@ class StageTests(unittest.TestCase):
             if line[:2]=="  " and line[2:3].isalpha():name=line.strip(" :");jobs[name]=""
             elif jobs:jobs[name]+=line+"\n"
         uses={n:sorted({x for x in s.SECRETS.values() if "secrets."+x+" " in body}) for n,body in jobs.items()}
-        self.assertEqual(uses,{"free-transport-tests":[],"stage":["LIUM_API_KEY","LIUM_CACHE_ACCOUNT_READ_KEY"],"cleanup":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"],"purge":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"]})
+        self.assertEqual(uses,{"free-transport-tests":[],"stage":["LIUM_API_KEY","LIUM_CACHE_ACCOUNT_READ_KEY"],"fill-quote":["LIUM_API_KEY"],"fill":["LIUM_API_KEY","LIUM_CACHE_ACCOUNT_READ_KEY"],"cleanup":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"],"purge":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"]})
         for n in ("cleanup","purge"):self.assertIn("environment: lium-cache-management\n",jobs[n])
         self.assertIn("environment: lium-lumine2\n",jobs["stage"]);self.assertIn("needs.stage.result != 'success' && needs.stage.result != 'skipped'",jobs["cleanup"])
         gates=lambda n:next(l for l in jobs[n].splitlines() if l.startswith("    if: "))[8:]
-        self.assertIn("github.ref == 'refs/heads/main' && github.actor == github.repository_owner",gates("stage"));self.assertTrue(gates("cleanup").endswith(" && "+gates("stage")))
+        self.assertIn("github.ref == 'refs/heads/main' && github.actor == github.repository_owner",gates("stage"));self.assertEqual(gates("cleanup"),"always() && ("+" || ".join(f"needs.{n}.result != 'success' && needs.{n}.result != 'skipped' && {gates(n)}" for n in ("stage","fill"))+")")
+        for n in ("fill","fill-quote"):self.assertIn("github.ref == 'refs/heads/main' && github.actor == github.repository_owner",gates(n));self.assertIn("environment: lium-lumine2\n",jobs[n])
+        # The program that talks to the pod never holds the account-wide key.
+        for step in jobs["fill"].split("      - "):
+            if "lium_job.py --cache-fill" in step:self.assertNotIn("LIUM_CACHE_ACCOUNT_READ_KEY",step)
         self.assertEqual(text.count("concurrency:"),1);self.assertIn("'madrona-grenoble-rental'",text[:text.index("\njobs:")])
     def test_s3_error_body_rejected(self):
         with patch.object(s,"signed_request",return_value=(None,b"<Error><Code>Bad</Code></Error>")),self.assertRaises(ValueError):s.complete("https://x",b"x")

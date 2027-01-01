@@ -127,6 +127,43 @@ That this order works at Lium is not proven. Unknown answers are described only
 with field names and words from fixed lists.
 
 
+## Filling the volume from a rented pod
+
+Three runs could not use Lium's file API for a listed volume: 404 "Volume not
+found" (last one 53107491973). The documented way is a pod with the volume at
+`/mnt`, so action `fill` does that:
+
+1. `stage_lium.py create` makes the empty volume, as before.
+2. `lium_job.py --cache-fill` rents one cheap pod with this volume and no other,
+   with the same quote, identity, price, time limit and removal checks as every
+   other rental here. The pod gets no credential.
+3. `fill.py` on the pod requires a real mount and an empty `models` folder,
+   downloads the three pinned files, hashes every byte while writing, re-reads
+   both ends and writes the manifest last. After 90 seconds it stops if the
+   measured speed cannot finish in time.
+4. The pod is removed. `stage_lium.py seal` compares its report with the pins,
+   checks that no pod of the account uses the volume and writes `ready`. If
+   Lium's file listing answers, sizes must match; a 404 is recorded as
+   `file_listing: unavailable`.
+5. Any failure leaves `failed`, and the separate `cleanup` job deletes the volume.
+
+The Qwen4 job accepts a missing listing only for such a volume and still hashes
+every byte on its own pod before use.
+
+| Action | Confirmation |
+|---|---|
+| `fill-quote` (free, creates nothing) | `quote only Qwen4 cache fill RTX 3060 secure 1h max $0.20` |
+| `fill` | `fill Qwen4 cache RTX 3060 secure 1h max $0.20 volume 7d max $0.08` |
+
+Limits: price at most $0.20/hour, one rental, provider end after one hour,
+removal scheduled at 54 minutes, at least 300 Mbps advertised in both directions.
+Not proven before a real run: that the mount keeps a 28 GB file, its speed, and
+that closing a file means the bytes are stored. Lium's volume page promises free
+reads for new volumes while its blog speaks of a transfer charge, so get the
+rate confirmed before 33 GB are read back. Owner approval is needed each time.
+
+## Notes for every live run
+
 Poll delayed create listing six times; absence after ambiguous create is
 UNCONFIRMED and fails cleanup, not a proof of no volume. Artifact is a redacted
 volume UUID/name/source run/deadline receipt, no signed URLs/keys. If failed
