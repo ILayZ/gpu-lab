@@ -101,18 +101,24 @@ or >20% target runtime. 200Mbps minimum yields ~104.4s conservative
 transfer; cheapest RTX3060 model selected only after exact free quote.
 If the provider template cache is not verified, even if it is the standard
 Fast Deploy image, do not rent under this cold limit. Volume
-stage still takes real time; general cold-transfer gate #49 separate.
+stage still takes real time.
 
 Public default-image lookup for Braham RTX3060 driver 615.71.09
 used full NVIDIA GeForce RTX 3060 SKU; provider returned default CUDA13.0.2
 PyTorch2.12 image (9.13GB), not our validated CUDA12.8 6.491GB template.
 The native quote and paid entrypoint demand authenticated deployment-estimate
 for every image before any named rent (default metadata alone, including
-pre_pull=False, is not proof). It must be reported cached with exact template
-size, non-slow machine and estimate <=120s;
-otherwise fail closed without rent, rather than charge for a 6.49GB pull.
+pre_pull=False, is not proof). It must give the exact template size, a
+non-slow machine and an estimate <=120s; otherwise fail closed without rent.
+Without a cached image that is a refusal too, unless the launch names the
+exception the owner gave for one rental on 2027-01-01: `image_start: owner exception 120s` and a confirmation ending in
+` image exception 120s`. Quote 53151385888 had refused a node with 60s. The
+paid pull is then recorded and bounded by the 5 minute boot limit. Every
+secure launch asks again right before the rent request and passes gate #49:
+1.57 GB at 60% of the catalogue speed, 300s boot, 240s work and 180s cleanup
+have to fit into 900s. The 240s are our plan, not a measurement.
 Provider cached indication is not a permanent guarantee; physical boot
-deadline still enforced. If no qualifying cached node, validate the actual
+deadline still enforced. If no qualifying node, validate the actual
 default CUDA13 image separately instead of relaxing owner threshold.
 
 ## Secure exact-node quote (candidate follow-up)
@@ -121,7 +127,7 @@ min_download_mbps=200 was requested, while one catalogue node qualified.
 For Secure BiRefNet only, use the documented authenticated read-only
 GET /executors/{id}/quote?hours=1&gpu_count=1&template_id=... for up to
 three qualifying nodes, check exact identity/count/one-hour compute lines
-and total, pod RAM and both disk allocations, then exact cached template
+and total, pod RAM and both disk allocations, then exact image start
 preflight and fresh named rental with existing price/TTL/cleanup guards.
 Quote is not a reservation or guarantee of availability. Fail closed on
 missing proof, no fallback to slower nodes or tiers. Spot uses old native

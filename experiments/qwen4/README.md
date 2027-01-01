@@ -45,7 +45,7 @@ No automatic continuation or second rental. Results: per-shard copy seconds+SHA,
 
 **Before a rental.** For `secure`, up to ten catalogue nodes are asked one by one for an exact price and allocation, cheapest first, as for BiRefNet; `spot` still uses the provider's dry run. Free quote 53135032824 showed why: the dry run offered two usable nodes of six, neither confirmed the image, and the answer was not recorded. The exact quote does not mention the volume, so only the rent request shows whether a node accepts it (`volume_checked: false` in the receipt). All questions together get 90 s; then the nodes found so far are used and the rest are recorded as `not_asked`. Two free checks follow, also in `quote only`:
 
-1. The 6.49 GB image must already be on the node (`verify_cached_image`, the provider's own estimate, no guarantee). A refusal is recorded with its known fields (`cached`, `estimated_s`, `slow_node`), without node IDs. The boot limit is therefore 8 minutes, not 15.
+1. The 6.49 GB image must already be on the node (`verify_cached_image`, the provider's own estimate, no guarantee). The owner's exception for one BiRefNet run does not apply here. A refused allocation is recorded with the offered and needed RAM, disk and share. A refusal is recorded with its known fields (`cached`, `estimated_s`, `slow_node`), without node IDs. The boot limit is therefore 8 minutes, not 15.
 2. `experiments/gpulab/cold_gate.py` adds up everything the paid hour has to move. The volume has not been measured, so its full copy limit counts:
 
 | Stage | Seconds |

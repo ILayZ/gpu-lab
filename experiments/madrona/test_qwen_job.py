@@ -46,11 +46,11 @@ def staged(**changes):
 
 
 def image(*without):
-    """Fake free answers on whether a node already holds the 6.49 GB image."""
+    """Fake free answers: nodes `without` the 6.49 GB image need ten minutes to start."""
     def reply(path,**kwargs):
         if path.startswith('/executors/default-docker-image?'): return [{'docker_image':'other'}]
         node=job.urllib.parse.parse_qs(path.split('?')[1])['executor_id'][0]
-        return {'is_cached_template':node not in without,'docker_image_size':6491891139,'estimated_seconds':20,'is_slow_machine':False}
+        return {'is_cached_template':node not in without,'docker_image_size':6491891139,'estimated_seconds':600 if node in without else 20,'is_slow_machine':False}
     return reply
 
 
@@ -82,7 +82,7 @@ def with_cache(replies):
 
 class QwenSelection(unittest.TestCase):
     def setUp(self):
-        names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN','RUNTIME_SOURCE_RUN')
+        names=('IMAGE_EXCEPTION','WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN','RUNTIME_SOURCE_RUN')
         restore=patch.multiple(job,**{n:getattr(job,n) for n in names});restore.start();self.addCleanup(restore.stop)
         with patch.dict(os.environ,{'QWEN_TIER':'secure','QWEN_MINUTES':'60','QWEN_VOLUME':VOLUME,'QWEN_SOURCE_RUN':'123'},clear=True):job.configure_qwen()
         # A receipt outside the repository; everything else keeps the real folder.
@@ -264,7 +264,7 @@ class QwenSelection(unittest.TestCase):
         # Only the last one holds the image: three were not enough.
         chosen,receipt,_,log=select(image(*ids[:5]),priced); self.assertEqual(chosen,ids[5])
         asked=receipt['exact_node_quote_candidates']; self.assertEqual([x['status'] for x in asked],['rejected']*5+['usable'])
-        self.assertEqual(asked[0],{'candidate':1,'status':'rejected','phase':'image_cache','reason':'6.49GB template not verified cached; no rent','image':{'cached':False,'estimated_s':20,'slow_node':False,'expected_size':True}})
+        self.assertEqual(asked[0],{'candidate':1,'status':'rejected','phase':'image_cache','reason':'6.49GB template not verified cached; no rent','image':{'cached':False,'estimated_s':600,'slow_node':False,'expected_size':True}})
         self.assertNotIn('00000000-0000',log)
         # Nobody holds it, a bounded number of questions, and no gate without an image.
         chosen,receipt,calls,_=select(image(*ids),priced,nodes=12); self.assertIn('no exact secure GPU quote',chosen); self.assertEqual(sum('/quote?' in c for c in calls),job.QWEN_NODES)
@@ -319,6 +319,25 @@ class QwenSelection(unittest.TestCase):
         with patch.object(job,'api',side_effect=image(offer['id'])),patch('builtins.print'),self.assertRaisesRegex(RuntimeError,'not verified cached; no rent'): job.refresh_image(offer,'key',receipt)
         self.assertIsNone(job.image_evidence(offer,receipt))
         self.assertLess(job.SEARCH_S,job.IMAGE_EVIDENCE_S)
+
+    def test_qwen_never_takes_the_image_exception(self):
+        offer=self.node|{'id':test_job.NODE,'selected_price':.3,'selected_tier':'secure'}
+        def missing(path,**kwargs):
+            row=image()(path); return row if isinstance(row,list) else row|{'is_cached_template':False,'estimated_seconds':60}
+        for allowed in (False,True):
+            with patch.object(job,'IMAGE_EXCEPTION',allowed),patch.object(job,'api',side_effect=missing),self.assertRaisesRegex(RuntimeError,'not verified cached; no rent'): job.verify_cached_image(offer,'key',dict(READY))
+        with patch.dict(os.environ,{'IMAGE_START':'owner exception 120s'}),self.assertRaisesRegex(SystemExit,'secure BiRefNet only; no rent'): job.allow_image_exception()
+        self.assertNotIn('image_start',(job.HERE.parents[1]/'.github/workflows/qwen4-gpu.yml').read_text())
+
+    def test_refused_allocation_shows_the_offer_and_the_need(self):
+        full={'share':1.0,'ram_gb':55,'local_volume_gb':100,'storage_gb':100}; need={'ram_gb':54,'local_volume_gb':100,'storage_gb':100,'share':1.0}
+        self.assertEqual(job.allocation_answer(full,1),{'offered':full,'needed':need,'failed':[]})
+        for change,failed in (({'ram_gb':48},['ram_gb']),({'local_volume_gb':None,'storage_gb':90},['local_volume_gb','storage_gb']),({'share':.5},['share']),({'share':'PRIVATE','note':'PRIVATE'},['share'])):
+            answer=job.allocation_answer(full|change,1); self.assertEqual(answer['failed'],failed); self.assertNotIn('PRIVATE',str(answer))
+        for bad in (None,[],'PRIVATE',{'ram_gb':float('nan')},{'ram_gb':10**400,'storage_gb':-1,'share':True}): self.assertEqual(len(job.allocation_answer(bad,1)['failed']),4)
+        node='00000000-0000-4000-8000-000000000001'; receipt=dict(READY); feed={'count':1,'nodes':[self.node|{'id':node}]}
+        with patch.object(job,'api',side_effect=lambda path,**k:feed if path=='/public/v1/nodes' else node_quote(allocation=full|{'ram_gb':48})(path)),patch('builtins.print'),self.assertRaisesRegex(RuntimeError,'no exact secure'): job.select_live_offer('pub','123',1,set(),'key',receipt)
+        row=receipt['exact_node_quote_candidates'][0]; self.assertEqual((row['phase'],row['allocation']['failed'],row['allocation']['offered']['ram_gb']),('quote_allocation',['ram_gb'],48))
 
     def test_provider_answer_about_the_image_is_recorded_as_known_fields_only(self):
         self.assertEqual(job.image_answer({'is_cached_template':'PRIVATE','estimated_seconds':'PRIVATE','is_slow_machine':None,'docker_image_size':1,'note':'PRIVATE'}),{'cached':None,'estimated_s':None,'slow_node':None,'expected_size':False})
@@ -550,7 +569,7 @@ class QwenSelection(unittest.TestCase):
 
 class RuntimePilot(unittest.TestCase):
     def setUp(self):
-        names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN','RUNTIME_SOURCE_RUN')
+        names=('IMAGE_EXCEPTION','WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN','RUNTIME_SOURCE_RUN')
         restore=patch.multiple(job,**{n:getattr(job,n) for n in names});restore.start();self.addCleanup(restore.stop)
         self.rc=job.load_module("rt_contract",job.HERE.parent/"model_cache/runtime_cache.py")
         self.cache=job.load_module("model_cache",job.HERE.parent/"model_cache/cache.py")
