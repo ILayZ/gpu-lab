@@ -116,8 +116,11 @@ deleted and the owner's dashboard showed nothing left.
 **A few bytes first.** Both failed runs asked an empty new volume for its files
 and got only 404, so no upload was ever tried. Now `stage` uploads
 `upload-probe.txt` next to the weights and waits up to 60 seconds until the
-listing shows exactly that file. Any failure stops before the 33 GB. The probe
-stays on the volume; it is in the receipt, not in the manifest. Weights are not
+listing shows exactly that file and no folder. Then the volume's identity and
+account-wide detachment are checked again. Any failure stops before the 33 GB.
+The probe stays on the volume, outside the manifest. In the receipt
+`total_bytes` is weights plus manifest, the number the Qwen4 job compares;
+`stored_bytes` adds the probe and is what Lium bills. Weights are not
 checked for absence first, because each has its own folder and an unknown folder
 may answer 404; the listing after each upload still must show the exact size.
 That this order works at Lium is not proven. Unknown answers are described only

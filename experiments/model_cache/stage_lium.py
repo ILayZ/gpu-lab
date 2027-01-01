@@ -246,9 +246,13 @@ def wait_listed(upload,read,rec,path,size):
             d=api(upload,f"/volumes/{rec['volume_id']}/files?"+urllib.parse.urlencode({"prefix":path.rsplit("/",1)[0]+"/","limit":1000}),until=until)
             require(isinstance(d,dict) and isinstance(d.get("files"),list) and not d.get("next_cursor"),"incomplete listing")
             require(time.monotonic()<until,"probe listed too late, no weights uploaded")
+            # Both lists are required by the provider schema. Every weight has its
+            # own folder, so a folder here would mean a path we could overwrite.
+            if not isinstance(d.get("folders"),list):raise UploadStopped("listing without a folder list, no weights uploaded")
+            if d["folders"]:raise UploadStopped(f"{len(d['folders'])} folders in a new volume, no weights uploaded")
             names=[o.get("name") if isinstance(o,dict) else None for o in d["files"]]
             if names==[path]:
-                if d["files"][0].get("size")!=size:raise UploadStopped("probe listed with another size, no weights uploaded")
+                if type(d["files"][0].get("size")) is not int or d["files"][0]["size"]!=size:raise UploadStopped("probe listed with another size, no weights uploaded")
                 return
             # The volume is new and only ours: any other file is not "not yet".
             if names:raise UploadStopped(f"{len(names)} files listed instead of the probe, short name: {path.rsplit('/',1)[1] in names}, no weights uploaded")
@@ -265,7 +269,7 @@ def check_file(key,vid,path,size,absent=False):
         d=api(key,f"/volumes/{vid}/files?"+urllib.parse.urlencode({"prefix":prefix,"limit":1000}))
         require(isinstance(d,dict) and isinstance(d.get("files"),list) and not d.get("next_cursor"),"incomplete listing")
         matches=[o for o in d["files"] if isinstance(o,dict) and o.get("name")==path]
-        if (not matches if absent else len(matches)==1 and matches[0].get("size")==size):return
+        if (not matches if absent else len(matches)==1 and type(matches[0].get("size")) is int and matches[0]["size"]==size):return
         if not absent and attempt<2:time.sleep(2)
     raise ValueError("unexpected object size/presence")
 class ManualDeletion(RuntimeError):
@@ -304,6 +308,9 @@ def stage(upload,read,run):
     # "requesting" on disk before the POST.
     write_receipt({"name":VOLUME_NAME,"description":description(run),"source_run":run,"state":"checking"})
     rows,m=scoped_pins()
+    # Everything that will be stored is known, and capped, before creation.
+    body=json.dumps(m,sort_keys=True,separators=(",",":")).encode();extra=len(body)+len(PROBE)
+    require(extra<=65536,"manifest and probe over the size cap")
     rate=verify_tariff()
     require(not any(x["name"]==VOLUME_NAME for x in listing(read,None)),"cache name already exists, no creation")
     require(isinstance(api(read,"/pods"),list),"account-wide pod listing unavailable, no creation")
@@ -325,22 +332,25 @@ def stage(upload,read,run):
         probe=f"models/{MODEL}/{REV}/upload-probe.txt";rec["probe"]={"path":probe,"bytes":len(PROBE),"step":"upload"};write_receipt(rec)
         upload_small(upload,vid,probe,PROBE,deadline);rec["probe"]["step"]="listing";write_receipt(rec)
         wait_listed(upload,read,rec,probe,len(PROBE));rec["probe"]["step"]="listed";write_receipt(rec)
+        # The wait can take a minute: same volume and still nobody else's?
+        row=find_owned(read,rec)
+        if row is None or row["created_at"]!=rec["created_at"]:raise UploadStopped("volume changed during the probe, no weights uploaded")
+        require_detached(read,row)
         for o in rows:
             require(time.monotonic()<deadline,"upload deadline")
             # No "absent" question here: every weight has its own folder, and an
-            # unknown folder may answer 404. The probe listing showed a new
-            # volume without other files, and each path is uploaded once.
+            # unknown folder may answer 404. The probe listing showed no other
+            # file and no folder, and each path is uploaded once.
             plan=api(upload,f"/volumes/{vid}/uploads","POST",{"path":o.path,"size_bytes":o.size})
             part,_,_=upload_plan(o,plan)
             t=time.monotonic();receipt=verified_upload(o,RangeReader(o,part,deadline,plan),plan,put=lambda url,data:bounded_put(plan,deadline,url,data),complete=lambda url,data:(presign_guard(plan,deadline),complete(url,data)),deadline=deadline)
             receipt["seconds"]=time.monotonic()-t;check_file(upload,vid,o.path,o.size);rec["objects"].append(receipt);write_receipt(rec)
             print(f"Verified {o.name}: {o.size} bytes",flush=True)
         path=f"models/{MODEL}/{REV}/manifest.json"
-        body=json.dumps(m,sort_keys=True,separators=(",",":")).encode()
-        require(len(body)+len(PROBE)<=65536 and time.monotonic()<deadline,"manifest cap")
+        require(time.monotonic()<deadline,"upload deadline")
         check_file(upload,vid,path,len(body),absent=True)
         upload_small(upload,vid,path,body,deadline);check_file(upload,vid,path,len(body))
-        rec["manifest_path"]=path;rec["manifest_sha256"]=hashlib.sha256(body).hexdigest();rec["total_bytes"]=TOTAL+len(body);rec["state"]="ready";write_receipt(rec)
+        rec["manifest_path"]=path;rec["manifest_sha256"]=hashlib.sha256(body).hexdigest();rec["total_bytes"]=TOTAL+len(body);rec["stored_bytes"]=TOTAL+extra;rec["state"]="ready";write_receipt(rec)
         return rec
     except BaseException as e:
         rec["failed_in"]=rec["state"];rec["state"]="failed";rec["error"]=safe_error(e);write_receipt(rec);raise

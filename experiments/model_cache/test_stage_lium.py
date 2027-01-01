@@ -209,7 +209,7 @@ class StageTests(unittest.TestCase):
             if isinstance(reply,tuple):raise urllib.error.HTTPError(req.full_url,reply[0],"",{},io.BytesIO(reply[1]))
             r=io.BytesIO(json.dumps(reply).encode());r.status=200;return r
         return calls,open_
-    def run_stage(self,files=None,delete=None,volumes=None,error=s.HTTPFailure,uploads=None,put=None,fails=True):
+    def run_stage(self,files=None,delete=None,volumes=None,error=s.HTTPFailure,uploads=None,put=None,fails=True,pods=lambda state:[]):
         """stage() then cleanup_failed() against a fake Lium with a fake clock.
 
         Like the real one, it answers 404 for a folder without files. files
@@ -224,12 +224,13 @@ class StageTests(unittest.TestCase):
                 if volumes:volumes(state)
                 return state["rows"]
             if path=="/volumes":state["rows"]=[record()];return state["rows"][0]
-            if path=="/pods":return []
+            if path=="/pods":return pods(state)
             if "/files?" in path:
                 if files:return files(state["t"],state) if files.__code__.co_argcount>1 else files(state["t"])
                 prefix=urllib.parse.parse_qs(path.split("?")[1])["prefix"][0]
                 rows=[{"name":n,"size":len(b)} for n,b in state["stored"].items() if n.rsplit("/",1)[0]+"/"==prefix]
-                return {"files":rows,"folders":[],"next_cursor":None} if rows else (404,b'{"detail":"SECRET folder does not exist"}')
+                folders=sorted({prefix+n[len(prefix):].split("/")[0]+"/" for n in state["stored"] if n.startswith(prefix) and "/" in n[len(prefix):]})
+                return {"files":rows,"folders":folders,"next_cursor":None} if rows or folders else (404,b'{"detail":"SECRET folder does not exist"}')
             if method=="DELETE":
                 if delete:return delete
                 state["rows"]=[];return {}
@@ -254,7 +255,7 @@ class StageTests(unittest.TestCase):
                 if not fails:s.stage(UP,READ,"123");self.stored=state["stored"];return json.loads(p.read_text()),calls,""
                 with self.assertRaises(error):s.stage(UP,READ,"123")
                 try:s.cleanup_failed(READ,MANAGE,"123")
-                except (s.HTTPFailure,s.ManualDeletion):pass
+                except (s.HTTPFailure,s.ManualDeletion,ValueError):pass
             text=json.dumps(json.loads(p.read_text())|self.cleaned());self.assertNotIn("SECRET",text+err.getvalue());return json.loads(text),calls,err.getvalue()
     def probe_only(self,calls):
         """Whatever failed, no weight was requested or sent."""
@@ -267,7 +268,7 @@ class StageTests(unittest.TestCase):
         wire=[c for c in calls if c[1]=="/volumes/ID/files" or c[0]=="PUT" or c[1].endswith("/uploads")]
         self.assertEqual(wire[0],("POST","/volumes/ID/uploads"));self.assertEqual(wire[1][0],"PUT");self.assertEqual(wire[2],("GET","/volumes/ID/files"))
         # The probe is neither in the manifest nor in the size the consumer compares.
-        self.assertNotIn("probe",self.stored[names[-1]].decode());self.assertEqual(rec["total_bytes"],s.TOTAL+len(self.stored[names[-1]]))
+        self.assertNotIn("probe",self.stored[names[-1]].decode());self.assertEqual(rec["total_bytes"],s.TOTAL+len(self.stored[names[-1]]));self.assertEqual(rec["stored_bytes"],rec["total_bytes"]+len(s.PROBE));self.assertLessEqual(rec["stored_bytes"],rec["max_bytes"])
     def test_failed_probe_upload_stops_before_the_weights(self):
         for name,args,error in [("refused",{"uploads":(404,b'{"detail":"Volume not found"}')},"volume API POST /volumes/{id}/uploads: HTTP 404 (volume_not_found)"),("no balance",{"uploads":(402,b'{"detail":"SECRET"}')},"HTTP 402"),
                                 ("wrong path",{"uploads":{"path":"other"}},"ValueError"),("two parts",{"uploads":{"part_urls":["https://a.example/1","https://a.example/2"]}},"ValueError"),("no expiry",{"uploads":{"expires_at":None}},"ValueError"),
@@ -276,17 +277,35 @@ class StageTests(unittest.TestCase):
                 rec,calls,_=self.run_stage(error=(ValueError,s.HTTPFailure),**args)
                 self.assertIn(error,rec["error"]);self.assertEqual((rec["failed_in"],rec["probe"]["step"],rec["cleanup"]),("uploading","upload","verified_absent"));self.assertNotIn(("GET","/volumes/ID/files"),calls);self.probe_only(calls)
     def test_probe_may_be_listed_later(self):
-        late=lambda t,state:{"files":[{"name":n,"size":len(b)} for n,b in state["stored"].items()]} if t>=10 else {"files":[]} if t>=5 else (404,b'{"detail":"Volume not found"}')
+        late=lambda t,state:{"files":[{"name":n,"size":len(b)} for n,b in state["stored"].items()],"folders":[]} if t>=10 else {"files":[],"folders":[]} if t>=5 else (404,b'{"detail":"Volume not found"}')
         rec,calls,_=self.run_stage(late,error=(ValueError,s.HTTPFailure,AssertionError),fails=False)
         self.assertEqual((rec["ready_polls"],rec["ready_wait_s"],rec["state"]),(5,12.0,"ready"));self.assertEqual(calls.count(("POST","/volumes")),1)
     def test_probe_not_listed_means_no_weights(self):
-        root=f"models/{s.MODEL}/{s.REV}/upload-probe.txt";size=len(s.PROBE)
+        root=f"models/{s.MODEL}/{s.REV}/upload-probe.txt";size=len(s.PROBE);ok={"files":[{"name":root,"size":size}],"folders":[]}
         for reply,polls,error in [((404,b'{"detail":"Volume not found"}'),20,"404 (volume_not_found)"),((404,b"<html>SECRET</html>"),20,"404 (unclassified, not JSON)"),((404,b'{"detail":"Not Found"}'),1,"404 (route_missing)"),((403,b'{"detail":"SECRET key name"}'),1,"403 (unclassified, fields: detail, words: key)"),
-                                  ({"files":[]},20,"probe not listed in time"),({"files":[{"name":root,"size":size+1}]},1,"another size"),({"files":[{"name":root,"size":size},{"name":"SECRET","size":1}]},1,"2 files listed"),({"files":[{"name":"upload-probe.txt","size":size}]},1,"short name: True"),
-                                  ({"files":[{"name":root,"size":size}],"next_cursor":"more"},1,"ValueError"),({"items":[]},1,"ValueError")]:
+                                  ({"files":[],"folders":[]},20,"probe not listed in time"),({"files":[{"name":root,"size":size+1}],"folders":[]},1,"another size"),({"files":[{"name":root,"size":size},{"name":"SECRET","size":1}],"folders":[]},1,"2 files listed"),({"files":[{"name":"upload-probe.txt","size":size}],"folders":[]},1,"short name: True"),
+                                  ({"files":[{"name":root,"size":size}],"next_cursor":"more"},1,"ValueError"),({"items":[]},1,"ValueError"),
+                                  (ok|{"folders":["SECRET/"]},1,"1 folders in a new volume"),(ok|{"folders":None},1,"without a folder list"),(ok|{"folders":{}},1,"without a folder list"),({"files":ok["files"]},1,"without a folder list"),
+                                  (ok|{"files":[{"name":root,"size":str(size)}]},1,"another size"),(ok|{"files":[{"name":root,"size":float(size)}]},1,"another size"),(ok|{"files":[{"name":root}]},1,"another size")]:
             with self.subTest(error=error):
                 rec,calls,_=self.run_stage(lambda t:reply,error=(s.HTTPFailure,s.UploadStopped,ValueError))
                 self.assertIn(error,rec["error"]);self.assertEqual((rec["ready_polls"],rec["probe"]["step"],rec["cleanup"]),(polls,"listing","verified_absent"));self.probe_only(calls)
+    def test_volume_changed_during_the_probe_means_no_weights(self):
+        later=(s.now()+dt.timedelta(seconds=30)).isoformat()
+        for name,change,error in [("recreated",{"created_at":later},"volume changed during the probe"),("other description",{"description":"mine"},"ValueError"),("attached",{"pod":{"id":"p"}},"ValueError"),("gone",None,"volume changed during the probe")]:
+            with self.subTest(name=name):
+                def files(t,state):
+                    state["rows"]=[] if change is None else [state["rows"][0]|change]
+                    return {"files":[{"name":n,"size":len(b)} for n,b in state["stored"].items()],"folders":[]}
+                rec,calls,_=self.run_stage(files,error=(s.UploadStopped,ValueError))
+                self.assertIn(error,rec["error"]);self.assertEqual((rec["probe"]["step"],rec["cleanup"]),("listed","unconfirmed"));self.probe_only(calls);self.assertEqual(calls.count(("DELETE","/volumes/ID")),0)
+    def test_pod_attached_elsewhere_during_the_probe_means_no_weights(self):
+        pods=lambda state:[{"id":"p","volume":{"id":VID}}] if state["stored"] else []
+        rec,calls,_=self.run_stage(pods=pods,error=ValueError)
+        self.assertEqual((rec["probe"]["step"],rec["cleanup"]),("listed","unconfirmed"));self.probe_only(calls)
+    def test_size_cap_is_checked_before_creation(self):
+        with patch.object(s,"PROBE",b"x"*65536),patch.object(s,"scoped_pins",return_value=([],{})),patch.object(s,"api") as api,self.assertRaises(ValueError):s.stage(UP,READ,"123")
+        api.assert_not_called();self.assertEqual(json.loads((self.dir/"r.json").read_text())["state"],"checking")
     def test_unknown_answer_is_described_only_with_our_words(self):
         known=lambda b:s.known_detail(io.BytesIO(b))
         self.assertEqual(known(b'{"error":{"code":"no_such_folder","message":"Prefix SECRET does not exist: https://x/key?sig=1 f36bcad1-17c2"}}'),"unclassified, fields: error, words: prefix does not exist key no such folder")
@@ -301,7 +320,7 @@ class StageTests(unittest.TestCase):
         self.assertEqual((rec["cleanup"],calls.count(("DELETE","/volumes/ID"))),("unconfirmed",1));self.assertIn("still listed",rec["cleanup_error"])
         self.assertEqual({k for k,m,_ in self.keys if m=="DELETE"},{"manage-secret"});self.assertEqual({k for k,m,p in self.keys if p=="/pods" or (m,p)==("GET","/volumes")},{"read-secret"})
     def test_one_deadline_covers_requests_listings_and_success(self):
-        def late(t,state):state["t"]+=61;return {"files":[{"name":n,"size":len(b)} for n,b in state["stored"].items()]}
+        def late(t,state):state["t"]+=61;return {"files":[{"name":n,"size":len(b)} for n,b in state["stored"].items()],"folders":[]}
         rec,calls,_=self.run_stage(late,error=ValueError)
         self.probe_only(calls);self.assertEqual((rec["error"],rec["ready_polls"]),("ValueError",1))
         # A 404, then a volume listing that eats the rest of the minute.
