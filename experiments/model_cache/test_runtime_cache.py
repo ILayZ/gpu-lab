@@ -72,6 +72,12 @@ class Contract(unittest.TestCase):
             return p
         with patch.object(rt,"list_page",side_effect=malformed),self.assertRaises(ValueError):
             rt.verify_inventory("read",wanted)
+        def ancestor_alias(read,prefix,deadline):
+            p=page(read,prefix,deadline)
+            if prefix=="models/":p["folders"].append("models")
+            return p
+        with patch.object(rt,"list_page",side_effect=ancestor_alias),self.assertRaises(ValueError):
+            rt.verify_inventory("read",wanted)
         def missing_folder(read,prefix,deadline):
             p=page(read,prefix,deadline)
             if not prefix:p["folders"]=[]
