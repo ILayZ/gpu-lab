@@ -355,7 +355,7 @@ class QwenSelection(unittest.TestCase):
         self.assertEqual(report['bytes_by_source'],{'cold':244927963,'volume':32897838496,'local':0,'provider_free':0})
         # 11 s download at 60% of 300 Mbps, and the whole copy limit: its speed is unknown.
         self.assertEqual((report['seconds_by_source']['cold'],report['seconds_by_source']['volume'],report['paid_transfer_budget_seconds']),(11,None,611))
-        self.assertEqual(report['reserve_seconds'],8*60+60+180+300+600)
+        self.assertEqual(report['reserve_seconds'],8*60+60+180+600+600)
         for receipt in ({},{'cache':{'state':'not_verified'}},{'cache':READY['cache']|{'source_run':'124'}},{'cache':READY['cache']|{'bytes':1}}):
             with self.subTest(receipt=receipt),self.assertRaisesRegex(RuntimeError,'verified_source_evidence_missing.*no rent'): gate(receipt)
         ago=lambda s:(dt.datetime.now(dt.timezone.utc)-dt.timedelta(seconds=s)).isoformat()
@@ -370,7 +370,7 @@ class QwenSelection(unittest.TestCase):
 
     def test_gate_limits_are_the_ones_the_pod_enforces(self):
         text=(job.HERE/'bench.py').read_text()
-        for used in ('min(COPY_LIMIT_S,','min(RUNTIME_LIMIT_S,','min(load+LOAD_LIMIT_S,','>=INFERENCE_MIN_S,'): self.assertEqual(text.count(used),1,used)
+        for used in ('min(COPY_LIMIT_S,','min(RUNTIME_LIMIT_S,','min(load+LOAD_LIMIT_S,','>=LOAD_LIMIT_S+INFERENCE_MIN_S,'): self.assertEqual(text.count(used),1,used)
         self.assertEqual(Path(job.__file__).read_text().count('(TARGET_MINUTES-10-QWEN_BOOT_MINUTES) if WORKLOAD == "qwen4"'),1)
         self.assertIn("- 'experiments/gpulab/cold_gate.py'",(Path(job.__file__).parents[2]/'.github/workflows/qwen4-gpu.yml').read_text())
 
@@ -631,8 +631,8 @@ class RuntimePilot(unittest.TestCase):
         report=receipt["cold_gate"]
         self.assertEqual(report["bytes_by_source"],{"cold":0,"volume":32_897_838_496+244_927_963,"local":0,"provider_free":0})
         self.assertEqual(report["paid_transfer_budget_seconds"],660)
-        self.assertEqual(report["reserve_seconds"],480+60+180+300+600)
-        self.assertEqual(report["paid_transfer_budget_seconds"]+report["reserve_seconds"],2280)
+        self.assertEqual(report["reserve_seconds"],480+60+180+600+600)
+        self.assertEqual(report["paid_transfer_budget_seconds"]+report["reserve_seconds"],2580)
         with patch.object(job,"TARGET_MINUTES",30),patch("builtins.print"),self.assertRaisesRegex(RuntimeError,"paid_transfer_plus_reserve_exceeds_target"):
             job.cold_gate(offer,receipt)
     def test_runtime_gate_rejects_moved_stale_or_missing_proof_no_cold_fallback(self):
