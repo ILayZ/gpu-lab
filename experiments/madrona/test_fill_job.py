@@ -6,6 +6,7 @@ import test_job
 
 VOLUME="123e4567-e89b-12d3-a456-426614174999"
 MARKED={"name":"fill-probe/marker.txt","size":512}
+FOLDER={"name":"fill-probe/","size":0}
 NAMES=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','TARGET_GPU','VOLUME_ID','SOURCE_RUN')
 
 class FillJob(unittest.TestCase):
@@ -79,14 +80,14 @@ class FillJob(unittest.TestCase):
         return json.loads((home/'results/controller.json').read_text()),calls,remote,error
     def test_mock_full_rental_proves_the_listing_then_fills_and_removes_the_pod(self):
         # The marker may be listed a little later: 404 and an empty list only wait.
-        r,calls,remote,error=self.rental([job.LiumAPIError(404,'GET'),{'files':[]},{'files':[MARKED]}])
+        r,calls,remote,error=self.rental([job.LiumAPIError(404,'GET'),{'files':[FOLDER]},{'files':[FOLDER,MARKED]}])
         self.assertEqual((r['state'],r['cleanup'],r['workload'],r['price_cap_usd_per_hour'],r['target_gpu'],error),('finished','verified_absent','cachefill',.2,'RTX 3060',''))
         self.assertEqual(remote,['marker','fill']);self.assertEqual((r['listing_proof']['state'],r['listing_proof']['polls'],r['image_preflight']['mode']),('listed',3,'provider_reports_cached_template'))
         rent=[b for m,p,b in calls if p.endswith('/rent')];self.assertEqual(len(rent),1);self.assertEqual(rent[0]['volume_id'],VOLUME);self.assertEqual(rent[0]['termination_hours'],1)
         dry=[b for m,p,b in calls if p.endswith('/rent-by-spec')];self.assertEqual((dry[0]['gpu_type'],dry[0]['min_vram_gb'],dry[0]['dry_run']),('RTX 3060',12,True))
     def test_unlisted_marker_ends_the_rental_before_any_download(self):
         cases=[('404',[job.LiumAPIError(404,'GET')],{'wait':0},'does not list'),('never listed',[{'files':[]}],{'wait':0},'does not list'),('refused',[job.LiumAPIError(403,'GET')],{},''),('server error',[job.LiumAPIError(500,'GET')],{},''),
-               ('other size',[{'files':[MARKED|{'size':511}]}],{},'listed differently'),('size as text',[{'files':[MARKED|{'size':'512'}]}],{},'listed differently'),('second file',[{'files':[MARKED,MARKED|{'name':'x'}]}],{},'listed differently'),
+               ('other size',[{'files':[MARKED|{'size':511}]}],{},'listed differently'),('size as text',[{'files':[MARKED|{'size':'512'}]}],{},'listed differently'),('folder with bytes',[{'files':[MARKED,FOLDER|{'size':1}]}],{},'its folder (1 bytes)'),('second file',[{'files':[MARKED,MARKED|{'name':'x'}]}],{},'listed differently'),
                ('cut listing',[{'files':[MARKED],'next_cursor':'x'}],{},'incomplete listing'),('no list',[None],{},'incomplete listing'),('pod cannot write',[],{'marker':1},'small write')]
         for name,listings,args,text in cases:
             with self.subTest(name=name):

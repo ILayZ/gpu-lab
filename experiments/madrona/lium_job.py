@@ -971,7 +971,7 @@ def prove_listing(ssh, receipt):
     same for a file written by a pod, the volume could never become ready, so
     the rental ends here. The Read key stays on this runner.
     """
-    fill = load_module("cache_fill", HERE / "fill.py")
+    fill, cache = load_module("cache_fill", HERE / "fill.py"), load_module("model_cache", HERE / "cache.py")
     done = subprocess.run(ssh + [f"timeout 60 bash {REMOTE}/run.sh marker 60"], env=child_env(),
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=75)
     if done.returncode:
@@ -994,10 +994,11 @@ def prove_listing(ssh, receipt):
             proof["last_status"] = 200
             if not isinstance(page, dict) or not isinstance(page.get("files"), list) or page.get("next_cursor"):
                 raise RuntimeError("incomplete listing of the small file; no download")
-            if page["files"]:
-                file = page["files"][0]
-                if len(page["files"]) != 1 or not isinstance(file, dict) or file.get("name") != fill.MARKER or type(file.get("size")) is not int or file["size"] != len(fill.MARK):
-                    raise RuntimeError("small file is listed differently; no download")
+            files = [f for f in page["files"] if not cache.folder_entry(f, fill.MARKER)]
+            if files:
+                file = files[0]
+                if len(files) != 1 or not isinstance(file, dict) or file.get("name") != fill.MARKER or type(file.get("size")) is not int or file["size"] != len(fill.MARK):
+                    raise RuntimeError(f"small file is listed differently: {cache.describe_entries(files, fill.MARKER)}; no download")
                 proof["state"] = "listed"
                 mark(receipt, "marker_listed", polls=proof["polls"])
                 return

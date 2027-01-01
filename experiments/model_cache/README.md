@@ -119,7 +119,12 @@ scope and account-wide pod visibility, an upload also Rent or Manage. The rental
 key has Read but sees only its own pods (runs 52963457725, 53035080283 and
 53107491973); the Manage key sees the whole account but has no Read (53113852692).
 A new volume needs no pod and no waiting, and new volumes have no charge per GB
-transferred. Not confirmed by a run with the new key yet.
+transferred. Probe run
+53123237118 with the new key uploaded the 60 bytes and got a listing. It stopped
+because the listing had two entries instead of one; the volume was deleted. The
+second entry was not recorded. An empty entry for the file's own folder, usual in
+object storage, is now accepted; any other one still stops the run and is
+described by its relation to our path and its size, without its name.
 
 **Probe run.** Action `probe` with the sentence `probe Lium volume upload 60
 bytes max $0.01 then delete` does only the first part of `stage`: one new volume,

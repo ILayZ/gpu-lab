@@ -51,6 +51,23 @@ def read_plan(pins):
     require(len({o.path for o in rows})==len(rows),"duplicate object")
     return rows
 
+def folder_entry(entry, path):
+    """Object storage may list a folder of `path` as an empty object "folder/"."""
+    return (isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"].endswith("/")
+            and path.startswith(entry["name"]) and type(entry.get("size")) is int and entry["size"] == 0)
+
+
+def describe_entries(entries, path):
+    """What an unexpected listing holds, in our words: names stay out of public logs."""
+    def one(e):
+        name, size = (e.get("name"), e.get("size")) if isinstance(e, dict) else (None, None)
+        kind = ("no name" if not isinstance(name, str) else "the file" if name == path else "its folder" if name.endswith("/") and path.startswith(name)
+                else "its folder without slash" if path.startswith(name + "/") else "the file with a longer path" if name.endswith("/" + path)
+                else "its short name" if name == path.rsplit("/", 1)[1] else "another file in its folder" if name.startswith(path.rsplit("/", 1)[0] + "/") else "something else")
+        return f"{kind} ({size} bytes)" if type(size) is int else f"{kind} (no size)"
+    return ", ".join(one(e) for e in entries[:5]) + (f" and {len(entries) - 5} more" if len(entries) > 5 else "")
+
+
 def manifest(rows):
     require(rows and all(o.repo==rows[0].repo and o.revision==rows[0].revision for o in rows),"mixed model revision")
     return {"schema":1,"model_repo":rows[0].repo,"model_revision":rows[0].revision,
