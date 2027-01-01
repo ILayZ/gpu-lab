@@ -36,6 +36,8 @@ TARGET_MINUTES = 60
 TARGET_TIER = None
 VOLUME_ID = None  # staged weights, attached read-only by convention; Qwen4 only
 SOURCE_RUN = None  # the staging run that filled it, whose receipt must say "ready"
+RUNTIME_SOURCE_RUN = None  # exact append workflow receipt for the runtime-ready pilot
+PILOT_RUNTIME_RUN = "53148463957"  # only successful one-shot append for this volume
 TARGET_GPU = None  # BiRefNet and the cache fill rent the SKU named in the dispatch
 BIREFNET_COLD_BYTES = 1565535100
 BIREFNET_RESULTS = {"install.log", "gpu.csv", "resources.json", "v2-lite.json", "v1.json", "isnet.json"}
@@ -565,6 +567,41 @@ def verify_cache(key, receipt):
         raise RuntimeError("model cache incomplete; no rent")
     receipt["cache"] = {"state": "receipt_and_sizes_match", "source_run": SOURCE_RUN, "attachment_scope": "account",
                         "manifest_sha256": proof["manifest_sha256"], "objects": len(plan["objects"]), "bytes": plan["total_bytes"]}
+    if WORKLOAD == "qwen4" and RUNTIME_SOURCE_RUN:
+        verify_runtime_cache(reader,receipt,proof)
+
+
+def verify_runtime_cache(reader, receipt, weight_proof):
+    """Read-only proof of the separately sealed runtime for this exact pilot."""
+    rc=load_module("runtime_cache",HERE.parent/"model_cache/runtime_cache.py")
+    cache=load_module("model_cache",HERE.parent/"model_cache/cache.py")
+    pins=json.loads((HERE/"pins.json").read_text())
+    try:
+        if RUNTIME_SOURCE_RUN!=PILOT_RUNTIME_RUN:raise ValueError("not exact successful append")
+        rc.verify_weight_receipt(weight_proof,pins,cache,SOURCE_RUN,VOLUME_ID)
+        proof=rc.read_bounded_json(HERE/"cache/runtime-cache-receipt.json",cache)
+        rc.verify_runtime_receipt(proof,pins,RUNTIME_SOURCE_RUN,SOURCE_RUN,VOLUME_ID)
+    except (OSError,ValueError,TypeError,KeyError):
+        raise RuntimeError("runtime staging receipt missing or mismatched; no rent") from None
+    query=urllib.parse.urlencode({"prefix":rc.RUNTIME_ROOT,"limit":1000})
+    page=api(f"/volumes/{VOLUME_ID}/files?{query}",key=reader)
+    if (not isinstance(page,dict) or not isinstance(page.get("files"),list) or page.get("folders")!=[]
+            or page.get("next_cursor") is not None and page.get("next_cursor")!=""):
+        raise RuntimeError("incomplete runtime cache listing; no rent")
+    wanted={rc.ASSET_PATH:rc.ASSET_BYTES,rc.MANIFEST_PATH:len(rc.manifest_bytes(pins))};found={}
+    for item in page["files"]:
+        if cache.folder_entry(item,rc.ASSET_PATH):continue
+        if (not isinstance(item,dict) or not isinstance(item.get("name"),str) or item["name"] in found
+                or type(item.get("size")) is not int):
+            raise RuntimeError("invalid or duplicate runtime cache object; no rent")
+        found[item["name"]]=item["size"]
+    if found!=wanted:raise RuntimeError("runtime cache incomplete or unexpected object; no rent")
+    receipt["cache"]["runtime"]={"state":"receipt_and_sizes_match","source_run":RUNTIME_SOURCE_RUN,
+                                  "volume_id":VOLUME_ID,"weight_source_run":SOURCE_RUN,
+                                  "weight_manifest_sha256":proof["weight_manifest_sha256"],
+                                  "bytes":rc.ASSET_BYTES,"sha256":rc.ASSET_SHA,
+                                  "manifest_sha256":proof["manifest_sha256"],
+                                  "checked_utc":dt.datetime.now(dt.timezone.utc).isoformat()}
 
 
 def volume_attached(status):
@@ -910,10 +947,39 @@ def cold_manifest(offer, receipt):
     artifacts = [{"id": o["name"], "kind": "weight", "source": "volume", "bytes": o["bytes"], "sha256": o["sha256"],
                   "proof": {"verified": verified, "sha256": o["sha256"], "bytes": o["bytes"], "scope": scope,
                             "source": "volume", "receipt": f"staging run {SOURCE_RUN}"}} for o in plan["objects"]]
-    artifacts.append({"id": runtime, "kind": "dependency", "source": "cold", "bytes": bench.RUNTIME_BYTES,
-                      "sha256": pins["binaries"][runtime]})
+    rc=load_module("runtime_cache",HERE.parent/"model_cache/runtime_cache.py")
+    # Supplying or requiring a runtime proof makes this a volume-only path.
+    # An absent/stale/moved proof remains an explicitly UNVERIFIED artifact,
+    # never silently downgraded into the formerly approved cold dependency.
+    runtime_required=bool(RUNTIME_SOURCE_RUN) or VOLUME_ID==rc.VOLUME_ID or SOURCE_RUN==rc.SOURCE_RUN
+    runtime_proof=cache.get("runtime")
+    if runtime_required:
+        obj=rc.runtime_object(pins)
+        expected={"state":"receipt_and_sizes_match","source_run":RUNTIME_SOURCE_RUN,
+                  "volume_id":VOLUME_ID,"weight_source_run":SOURCE_RUN,
+                  "weight_manifest_sha256":rc.WEIGHT_SHA,
+                  "bytes":obj.size,"sha256":obj.digest,
+                  "manifest_sha256":hashlib.sha256(rc.manifest_bytes(pins)).hexdigest()}
+        try:
+            age=(dt.datetime.now(dt.timezone.utc)-utc(runtime_proof["checked_utc"])).total_seconds()
+        except (KeyError,TypeError,ValueError,AttributeError):
+            age=-1
+        verified_runtime=(verified and cache.get("manifest_sha256")==rc.WEIGHT_SHA and
+                          VOLUME_ID==rc.VOLUME_ID and SOURCE_RUN==rc.SOURCE_RUN and
+                          RUNTIME_SOURCE_RUN==PILOT_RUNTIME_RUN and
+                          isinstance(runtime_proof,dict) and
+                          all(type(runtime_proof.get(k)) is type(v) and runtime_proof[k]==v for k,v in expected.items()) and
+                          0<=age<=IMAGE_EVIDENCE_S)
+        artifacts.append({"id":obj.name,"kind":"dependency","source":"volume","bytes":obj.size,"sha256":obj.digest,
+                          "proof":{"verified":verified_runtime,"sha256":obj.digest,"bytes":obj.size,"scope":scope,
+                                   "source":"volume","receipt":f"runtime append run {RUNTIME_SOURCE_RUN}"}})
+    else:
+        artifacts.append({"id": runtime, "kind": "dependency", "source": "cold", "bytes": bench.RUNTIME_BYTES,
+                          "sha256": pins["binaries"][runtime]})
     image = image_evidence(offer, receipt)
-    lock = {"template": TEMPLATE, "image_tag": TAG, "image_evidence": image, "artifacts": [[a["id"], a["bytes"], a["sha256"]] for a in artifacts]}
+    lock = {"template": TEMPLATE, "image_tag": TAG, "image_evidence": image,
+            "runtime_run": RUNTIME_SOURCE_RUN,
+            "artifacts": [[a["id"],a["source"],a["bytes"],a["sha256"],a.get("proof")] for a in artifacts]}
     speed = offer.get("network_download_mbps")
     return {
         "scope": scope, "target_seconds": TARGET_MINUTES * 60, "inventory_complete": True,
@@ -927,9 +993,14 @@ def cold_manifest(offer, receipt):
         "measured_mbps": {"cold": {"mbps": int(speed) if finite_number(speed) else None, "scope": scope,
                                    "receipt": "provider catalogue estimate, not measured by us"}},
         # The volume's speed is unknown until the first copy, so its limit counts.
-        "volume_trial": {"mode": "first_measurement", "hard_cap_seconds": bench.COPY_LIMIT_S, "cleanup_on_timeout": True},
-        "reserve_seconds": {"load": QWEN_BOOT_MINUTES * 60 + bench.RUNTIME_LIMIT_S + bench.LOAD_LIMIT_S,
-                            "inference": bench.INFERENCE_MIN_S, "cleanup": 600}}
+        # Runtime and weights are separate, bounded mount copies. Charge both
+        # full hard limits, not a forecast; retain the 60s install reserve too
+        # for archive extraction/CLI startup rather than double-purpose it.
+        "volume_trial": {"mode":"first_measurement",
+                         "hard_cap_seconds":bench.COPY_LIMIT_S+(bench.RUNTIME_LIMIT_S if runtime_required else 0),
+                         "cleanup_on_timeout":True},
+        "reserve_seconds": {"load": QWEN_BOOT_MINUTES*60 + bench.RUNTIME_LIMIT_S + bench.LOAD_LIMIT_S,
+                            "inference":bench.INFERENCE_MIN_S,"cleanup":600}}
 
 
 def cold_gate(offer, receipt):
@@ -1987,7 +2058,9 @@ def configure_aloma():
 
 def validate_qwen_results(dest):
     # Fixed local code only, never remote-provided executable.
-    load_module("qwen_validator", HERE/"bench.py").validate_directory(dest)
+    validator=load_module("qwen_validator", HERE/"bench.py")
+    report=validator.validate_directory(dest)
+    if RUNTIME_SOURCE_RUN:validator.validate_runtime_result(dest,report)
 
 
 def load_module(name, path):
@@ -2000,7 +2073,7 @@ def load_module(name, path):
 
 def configure_qwen():
     global WORKLOAD, POD_PREFIX, PACKAGE_FILES, RUN_MODE, HERE, RESULTS, REMOTE, CONFIRM, QUOTE_CONFIRM, MAX_RENT_ATTEMPTS
-    global MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN, TARGET_MINUTES, TARGET_TIER, VOLUME_ID, SOURCE_RUN
+    global MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN, TARGET_MINUTES, TARGET_TIER, VOLUME_ID, SOURCE_RUN, RUNTIME_SOURCE_RUN
     if WORKLOAD != "madrona":
         raise RuntimeError("workload already configured")
     tier, minutes = os.getenv("QWEN_TIER"), os.getenv("QWEN_MINUTES")
@@ -2013,14 +2086,28 @@ def configure_qwen():
     if not re.fullmatch(r"[0-9]{1,20}", SOURCE_RUN):
         raise SystemExit("staging run number required; Qwen4 never rents without its cache")
     VOLUME_ID = volume
+    RUNTIME_SOURCE_RUN = os.getenv("QWEN_RUNTIME_SOURCE_RUN", "") or None
+    rc=load_module("runtime_cache",HERE.parent/"model_cache/runtime_cache.py")
+    # The current pilot must use its known runtime receipt. Legacy other volumes
+    # retain the old explicit cold-runtime mode; no implicit downgrade here.
+    if volume==rc.VOLUME_ID or SOURCE_RUN==rc.SOURCE_RUN:
+        if volume!=rc.VOLUME_ID or SOURCE_RUN!=rc.SOURCE_RUN or RUNTIME_SOURCE_RUN!=PILOT_RUNTIME_RUN:
+            raise SystemExit("exact runtime staging run required for this pilot; no rent")
+    elif RUNTIME_SOURCE_RUN:
+        raise SystemExit("runtime receipt only supports the authorized pilot; no rent")
     WORKLOAD, POD_PREFIX = "qwen4", "qwen4-bench-"
     PACKAGE_FILES, RUN_MODE = ("run.sh", "bench.py", "pins.json", "tasks.json", "../model_cache/cache.py"), "cuda"
+    if RUNTIME_SOURCE_RUN:
+        PACKAGE_FILES+=("../model_cache/runtime_cache.py",);RUN_MODE="cuda-cache"
     HERE = HERE.parent / "qwen4"
     RESULTS, REMOTE = HERE / "results", "/tmp/qwen4-bench"
     MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN = .35, 55, 54, 100, 300
     TARGET_MINUTES, TARGET_TIER, MAX_RENT_ATTEMPTS = int(minutes), tier, 1
     CONFIRM = f"rent Qwen4 RTX4090 {tier} {minutes}m target 1h max $0.35"
     QUOTE_CONFIRM = f"quote only Qwen4 RTX4090 {tier} {minutes}m target max $0.35"
+    if RUNTIME_SOURCE_RUN:
+        suffix=f" runtime cache run {RUNTIME_SOURCE_RUN}"
+        CONFIRM+=suffix;QUOTE_CONFIRM+=suffix
 
 
 
