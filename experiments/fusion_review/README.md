@@ -8,11 +8,11 @@ PR workflow invokes Python unit tests, installs the exact OpenCode 2.7.0 Linux x
 
 ## Paid dispatch (not authorized by this PR)
 
-Only GPU Lab main, explicit workflow_dispatch, allowlisted public `target_repo` (`ILayZ/gpu-lab` or `ILayZ/game-pilot`), exact known PR number and both 40-character base/head SHA values, ILayZ actor/trigger and first run attempt. The protected existing fusion-pilot environment gates the paid job. Its secret is OPENROUTER_FUSION_API_KEY. Because the team shares the ILayZ GitHub identity, workflow identity **does not authenticate the human owner**; do not dispatch without separate owner authorization for this exact task, head and cost. Never infer authorization from a PR comment. No reruns of paid attempts.
+Only GPU Lab main, explicit workflow_dispatch, allowlisted public `target_repo` (`ILayZ/gpu-lab`, `ILayZ/game-pilot`, or `ILayZ/QBT`), exact known PR number and both 40-character base/head SHA values, ILayZ actor/trigger and first run attempt. The protected existing fusion-pilot environment gates the paid job. Its secret is OPENROUTER_FUSION_API_KEY. Because the team shares the ILayZ GitHub identity, workflow identity **does not authenticate the human owner**; do not dispatch without separate owner authorization for this exact task, head and cost. Never infer authorization from a PR comment. No reruns of paid attempts.
 
 Confirmation text: `review OWNER/REPO PR NUMBER base BASE head HEAD with 3 interns max $0.05`. For backward compatibility the old `review PR NUMBER base BASE head HEAD with 3 interns max $0.05` is accepted only when the target is exactly `ILayZ/gpu-lab` (the dispatch default). Python checks this case-sensitively before any API reads.
 
-The prep step requests only allowlisted open public PR metadata and complete GitHub text patches. Both base and head must belong to the exact selected repository (canonical name and stable numeric ID) and base ref must be `main`; recheck exact identity/base/head and file count after fetching patches. GPU Lab uses its existing read token, while Game Pilot uses anonymous public GitHub REST reads, with no cross-repository key, installation or permission changes. A public-read denial/rate limit fails closed; no authenticated retry for Game Pilot. Fail on fork/private/moved/binary/truncated/unsupported data or more than 12,288 UTF-8 prompt bytes. Game Pilot allows explicit root source files and source/docs/tests/workflow paths; raw JSON/TXT, recordings, telemetry, data/results and media paths are excluded. If any file is outside the allowlist, the entire PR is refused rather than silently dropping files. The prompt includes the target repository by name. The exact same frozen public input is passed to the three independent interns; no PR code is checked out or executed. The source branch being reviewed does not supply the workflow or runner code. If main changes after review, the artifact is evidence for its recorded head only.
+For GPU Lab and Game Pilot the prep step requests only allowlisted open public PR metadata and complete GitHub text patches. Both base and head must belong to the exact selected repository (canonical name and stable numeric ID) and base ref must be `main`; QBT differs as documented below; recheck exact identity/base/head and file count after fetching patches. GPU Lab uses its existing read token, while Game Pilot uses anonymous public GitHub REST reads, with no cross-repository key, installation or permission changes. A public-read denial/rate limit fails closed; no authenticated retry for Game Pilot. Fail on fork/private/moved/binary/truncated/unsupported data or more than 12,288 UTF-8 prompt bytes. Game Pilot allows explicit root source files and source/docs/tests/workflow paths; raw JSON/TXT, recordings, telemetry, data/results and media paths are excluded. If any file is outside the allowlist, the entire PR is refused rather than silently dropping files. The prompt includes the target repository by name. The exact same frozen public input is passed to the three independent interns; no PR code is checked out or executed. The source branch being reviewed does not supply the workflow or runner code. If main changes after review, the artifact is evidence for its recorded head only.
 
 Models (exact OpenRouter slugs, no model fallback):
 - deepseek/deepseek-v4.1-flash-1214
@@ -32,7 +32,7 @@ Output only as an Actions artifact (7 days) with separate review.txt (or review.
 
 ## Team request contract
 
-Any agent can post a signed task request on #39 or the target open PR: `Agent: NAME | State: request Fusion review | Next: Dot` followed by allowlisted repository, PR number, exact base SHA, head SHA, task/question, review-only scope, and estimated maximum. Dot verifies the diff and asks owner for task-specific approval. The full prepared public prompt must fit 12 KiB (12,288 UTF-8 bytes), including framing; larger PRs are refused, never silently truncated. Split review scope into separate smaller PRs or request a separately approved future budget tier. After approval, an authorized dispatcher can run (from a GitHub-authenticated authorized client):
+Any agent can post a signed task request on #39 or the target open PR: `Agent: NAME | State: request Fusion review | Next: Dot` followed by allowlisted repository, PR number, exact base SHA, head SHA, task/question, review-only scope, and estimated maximum. Dot verifies the diff and asks owner for task-specific approval. The full prepared public prompt must fit 12 KiB (12,288 UTF-8 bytes), including framing; oversized prompts are refused, never silently truncated. For QBT use explicit reviewed patch excerpts as documented below; other repos require smaller PRs. After approval, an authorized dispatcher can run (from a GitHub-authenticated authorized client):
 
 ```bash
 # Set these to the exact approved values; do not run as an unapproved example.
@@ -44,3 +44,28 @@ gh workflow run fusion-review.yml --repo ILayZ/gpu-lab --ref main \
 A signed GitHub request is coordination, not spend authorization; the shared GitHub login is not an identity boundary. Do not schedule recurring paid runs, trigger from comments, or infer approval for a different PR/head. Return artifact link, target repository and PR, exact head, each model's result/latency/usage, failure state and independently confirmed findings in the task thread.
 
 Later coding acceptance criteria: independent fixed base/spec, three isolated writable scratch checkouts with read-only hidden tests and immutable fixtures; allowlisted edits/test commands and kernel-level network isolation from test subprocesses; OpenRouter credential retained by trusted proxy, per-agent reserved budgets with no starvation and hard expiry; immutable toolchain/image pin; free mock and real local execution of hidden tests; output patches, hashes, scores and cost receipts only; no auto-push, merge, or PR approval. Independent Claude review before activation and explicit owner approval for each paid run.
+
+### QBT focused review
+
+QBT is public (stable ID 1467130510); only exact open or merged PRs targeting
+`develop` are eligible. Only selected public Python patches are eligible; no private account access,
+JSON fixtures or GitHub token are provided. The anonymous API supplies complete
+file patches. Selected source files must pass path, completeness, identity and
+heuristic credential/trade-literal checks. These checks are not a guarantee of
+privacy: the responsible human dispatcher must inspect the exact selected text
+before dispatch and refuse any personal transaction, account data or credentials. Because large QBT PRs exceed the 12 KiB bound,
+a dispatcher must specify explicit inclusive 1-based PATCH line intervals
+`FILE@FIRST-LAST` (up to four distinct allowlisted Python files, comma-separated).
+Every selected range appears in the prompt with its starting hunk header, and
+the prompt explicitly labels the review PARTIAL and identifies the left-side
+numbers as patch-line numbers, not source-file line numbers. Omitted lines/files are not
+reviewed. No truncation or expansion of the selected scope is automatic.
+The exact scope is part of the confirmation:
+
+`review ILayZ/QBT PR NUMBER base BASE head HEAD scope FILE@FIRST-LAST with 3 interns max $0.05`
+
+For each run, verify the current head/base, selected public text, remaining key
+budget, and specific owner approval. Do not review live account records or
+publish model output until independently checked. The existing per-key cap,
+ZDR, model bounds and no-tools policy are unchanged. Existing GPU Lab and
+Game Pilot runs still require complete patches and do not accept a scope.

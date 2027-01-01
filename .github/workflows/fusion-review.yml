@@ -10,7 +10,7 @@ on:
       target_repo:
         type: choice
         description: Exact public target repository
-        options: [ILayZ/gpu-lab, ILayZ/game-pilot]
+        options: [ILayZ/gpu-lab, ILayZ/game-pilot, ILayZ/QBT]
         default: ILayZ/gpu-lab
         required: true
       pr_number:
@@ -24,9 +24,14 @@ on:
         type: string
         description: Exact current PR head commit (40 lowercase hex)
         required: true
+      scope:
+        type: string
+        description: QBT only — exact patch line ranges FILE@FIRST-LAST, comma-separated
+        required: false
+        default: ''
       confirmation:
         type: string
-        description: "Exact: review OWNER/REPO PR NUMBER base BASE head HEAD with 3 interns max $0.05"
+        description: "Exact: review OWNER/REPO PR NUMBER base BASE head HEAD [scope SCOPE for QBT] with 3 interns max $0.05"
         required: true
 
 permissions: {}
@@ -128,9 +133,11 @@ jobs:
       github.actor_id == '23453629' &&
       github.triggering_actor == 'ILayZ' &&
       github.run_attempt == 1 &&
-      (inputs.target_repo == 'ILayZ/gpu-lab' || inputs.target_repo == 'ILayZ/game-pilot') &&
-      (inputs.confirmation == format('review {0} PR {1} base {2} head {3} with 3 interns max $0.05', inputs.target_repo, inputs.pr_number, inputs.base_sha, inputs.head_sha) ||
-       (inputs.target_repo == 'ILayZ/gpu-lab' && inputs.confirmation == format('review PR {0} base {1} head {2} with 3 interns max $0.05', inputs.pr_number, inputs.base_sha, inputs.head_sha)))
+      ((inputs.target_repo == 'ILayZ/QBT' && inputs.scope != '' &&
+        inputs.confirmation == format('review {0} PR {1} base {2} head {3} scope {4} with 3 interns max $0.05', inputs.target_repo, inputs.pr_number, inputs.base_sha, inputs.head_sha, inputs.scope)) ||
+       ((inputs.target_repo == 'ILayZ/gpu-lab' || inputs.target_repo == 'ILayZ/game-pilot') && inputs.scope == '' &&
+        (inputs.confirmation == format('review {0} PR {1} base {2} head {3} with 3 interns max $0.05', inputs.target_repo, inputs.pr_number, inputs.base_sha, inputs.head_sha) ||
+         (inputs.target_repo == 'ILayZ/gpu-lab' && inputs.confirmation == format('review PR {0} base {1} head {2} with 3 interns max $0.05', inputs.pr_number, inputs.base_sha, inputs.head_sha)))))
     runs-on: ubuntu-latest
     timeout-minutes: 12
     environment: fusion-pilot
@@ -149,6 +156,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TARGET_REPO: ${{ inputs.target_repo }}
           CONFIRM: ${{ inputs.confirmation }}
+          SCOPE: ${{ inputs.scope }}
           PR: ${{ inputs.pr_number }}
           BASE: ${{ inputs.base_sha }}
           HEAD_SHA: ${{ inputs.head_sha }}

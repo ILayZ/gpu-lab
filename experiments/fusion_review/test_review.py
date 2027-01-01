@@ -83,7 +83,7 @@ class PrepTests(unittest.TestCase):
 
     def test_confirmation_identity_and_legacy(self):
         prefix=f"PR 41 base {BASE} head {HEAD} with 3 interns max $0.05"
-        for repo in REPOSITORIES:
+        for repo in (REPO,GAME_PILOT):
             check_confirmation(repo,"41",BASE,HEAD,f"review {repo} {prefix}")
         check_confirmation(REPO,"41",BASE,HEAD,f"review {prefix}")
         for confirm in (f"review {prefix}",f"review {REPO} {prefix}",
@@ -147,6 +147,92 @@ class PrepTests(unittest.TestCase):
                 prep.prepare(GAME_PILOT,"41",BASE,HEAD,target,"fake","invalid")
             get.assert_not_called()
         target.write_text.assert_not_called()
+
+    def test_qbt_explicit_partial_review_never_sends_other_files(self):
+        m=meta(QBT);m["base"]["ref"]="develop";m["changed_files"]=2
+        f=files();f[0]["filename"]="apps/agents/lab_rl_report.py"
+        f.append({"filename":"data/private.json","status":"added","patch":"PRIVATE_FINANCIAL_DATA"})
+        scope="apps/agents/lab_rl_report.py@2-2"
+        p=make_prompt(m,f,"41",BASE,HEAD,QBT,scope)
+        self.assertIn("PARTIAL review",p)
+        self.assertIn("2: -old",p)
+        self.assertIn("patch-line numbers, not source-file line numbers",p)
+        self.assertNotIn("+new",p)
+        self.assertNotIn("PRIVATE_FINANCIAL_DATA",p)
+        self.assertIn("patch lines 2-2 of 3",p)
+        for invalid in ("", "data/private.json@1-1", "apps/agents/lab_rl_report.py@4-5",
+                        "apps/agents/lab_rl_report.py@3-2", "apps/agents/lab_rl_data.py@1-1",
+                        scope+","+scope):
+            with self.subTest(invalid=invalid),self.assertRaises(ValueError):
+                make_prompt(m,f,"41",BASE,HEAD,QBT,invalid)
+        for state,merged in (("open",False),("closed",True)):
+            m.update(state=state,merged=merged,merge_commit_sha="c"*40)
+            self.assertIn("PARTIAL",make_prompt(m,f,"41",BASE,HEAD,QBT,scope))
+        m["merged"]=False
+        with self.assertRaises(ValueError):
+            make_prompt(m,f,"41",BASE,HEAD,QBT,scope)
+        m["state"]="open";m["base"]["ref"]="main"
+        with self.assertRaises(ValueError):
+            make_prompt(m,f,"41",BASE,HEAD,QBT,scope)
+
+    def test_qbt_requires_exact_scope_and_public_identity(self):
+        scope="apps/agents/lab_rl_report.py@1-3"
+        confirm=f"review {QBT} PR 41 base {BASE} head {HEAD} scope {scope} with 3 interns max $0.05"
+        check_confirmation(QBT,"41",BASE,HEAD,confirm,scope)
+        for bad in (confirm.replace(scope,scope.replace("1-3","1-2")),
+                    confirm.replace(QBT,GAME_PILOT),confirm.replace("$0.05","$0.50")):
+            with self.assertRaises(ValueError):
+                check_confirmation(QBT,"41",BASE,HEAD,bad,scope)
+        with self.assertRaises(ValueError):
+            check_confirmation(QBT,"41",BASE,HEAD,confirm)
+        with self.assertRaises(ValueError):
+            check_confirmation(GAME_PILOT,"41",BASE,HEAD,confirm,scope)
+        m=meta(QBT);m["base"]["ref"]="develop"
+        f=files();f[0]["filename"]="apps/agents/lab_rl_report.py"
+        for key in ("private","id","full_name"):
+            bad=copy.deepcopy(m);bad["head"]["repo"][key]=True if key=="private" else "other"
+            with self.assertRaises(ValueError):
+                make_prompt(bad,f,"41",BASE,HEAD,QBT,scope)
+        f[0]["patch"]="@@ -1 +1 @@\n-old\n+"+"sk-or-v1-"+"1"*64
+        with self.assertRaises(ValueError):
+            make_prompt(m,f,"41",BASE,HEAD,QBT,scope)
+
+    def test_qbt_rejects_literal_secrets_and_trade_rows_even_outside_excerpt(self):
+        m=meta(QBT);m["base"]["ref"]="develop"
+        f=files();f[0]["filename"]="apps/agents/tests/test_rx_import.py"
+        for line in ('API_KEY = "' + "x"*64 + '"',
+                     'access_token: str = "' + "x"*30 + '"',
+                     "'client_secret': '" + "x"*24 + "'",
+                     'row = "2026-11-02,BTC,0.5123,EUR 41000"'):
+            f[0]["patch"]="@@ -1 +1 @@\n-old\n+"+line
+            with self.subTest(line_type=line.split()[0]),self.assertRaises(ValueError):
+                make_prompt(m,f,"41",BASE,HEAD,QBT,"apps/agents/tests/test_rx_import.py@2-2")
+        f[0]["patch"]='@@ -1 +1 @@\n-old\n+key = "market_price"'
+        self.assertIn("PARTIAL review",make_prompt(m,f,"41",BASE,HEAD,QBT,
+                                                   "apps/agents/tests/test_rx_import.py@1-3"))
+
+    def test_qbt_prepare_anonymous_read_and_recheck(self):
+        scope="apps/agents/lab_rl_report.py@1-3"
+        m=meta(QBT);m["base"]["ref"]="develop"
+        f=files();f[0]["filename"]="apps/agents/lab_rl_report.py"
+        confirm=f"review {QBT} PR 41 base {BASE} head {HEAD} scope {scope} with 3 interns max $0.05"
+        target=Mock()
+        with patch.object(prep,"fetch",side_effect=[m,f,copy.deepcopy(m)]):
+            prep.prepare(QBT,"41",BASE,HEAD,target,"fake",confirm,scope)
+        self.assertIn("PARTIAL review",target.write_text.call_args.args[0])
+        after=copy.deepcopy(m);after["head"]["sha"]="c"*40
+        target=Mock()
+        with patch.object(prep,"fetch",side_effect=[m,f,after]),self.assertRaises(ValueError):
+            prep.prepare(QBT,"41",BASE,HEAD,target,"fake",confirm,scope)
+        target.write_text.assert_not_called()
+        opener=Mock();response=Mock();response.read.return_value=b'{}'
+        opener.open.return_value.__enter__=Mock(return_value=response)
+        opener.open.return_value.__exit__=Mock(return_value=False)
+        with patch.object(prep.urllib.request,"build_opener",return_value=opener):
+            prep.fetch(QBT,"41","not-a-real-token",files=True)
+            req=opener.open.call_args.args[0]
+            self.assertEqual(req.full_url,"https://api.github.com/repos/ILayZ/QBT/pulls/41/files?per_page=100")
+            self.assertFalse(req.has_header("Authorization"))
 
 class GuardTests(unittest.TestCase):
     def test_bound(self):
