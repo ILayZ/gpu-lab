@@ -59,9 +59,10 @@ def download(archive,pins):
     try:
         request=urllib.request.Request(rc.URL,headers={"Accept-Encoding":"identity","User-Agent":"gpu-lab-runtime-cache"})
         with opener.open(request,timeout=60) as r,partial.open("xb") as f:
+            length=r.headers.get("Content-Length")
             require(release_url(r.geturl()) and r.status==200 and
                     r.headers.get("Content-Encoding","identity")=="identity" and
-                    r.headers.get("Content-Length")==str(obj.size),"unverified release response")
+                    (length is None or length==str(obj.size)),"unverified release response")
             n=0;h=hashlib.sha256()
             while True:
                 require(time.monotonic()<deadline,"release download deadline")
@@ -75,45 +76,66 @@ def download(archive,pins):
 
 class InventoryPending(RuntimeError):pass
 
-def list_page(read,prefix):
+def list_page(read,prefix,deadline):
     query=urllib.parse.urlencode({"prefix":prefix,"limit":1000})
-    d=s.api(read,f"/volumes/{rc.VOLUME_ID}/files?"+query)
+    d=s.api(read,f"/volumes/{rc.VOLUME_ID}/files?"+query,until=deadline)
     require(isinstance(d,dict) and isinstance(d.get("files"),list) and isinstance(d.get("folders"),list)
-            and not d.get("next_cursor"),"incomplete runtime inventory")
+            and (d.get("next_cursor") is None or d.get("next_cursor")==""),"incomplete runtime inventory")
     return d
 
 def permitted_directory(name,wanted):
     return isinstance(name,str) and name.endswith("/") and any(p.startswith(name) for p in wanted)
 
-def verify_inventory(read,wanted):
+def normalize_folder(raw,prefix,wanted):
+    require(isinstance(raw,str) and raw and not raw.startswith("/") and "//" not in raw,
+            "invalid inventory folder")
+    base=raw.removesuffix("/")
+    require(base and all(p not in ("",".","..") for p in base.split("/")),"invalid inventory folder")
+    candidates={base+"/"}
+    # Full relative paths are official. Accept an immediate child basename
+    # (with or without slash) only if it resolves unambiguously to our tree.
+    if "/" not in base:candidates.add(prefix+base+"/")
+    matches={p for p in candidates if permitted_directory(p,wanted) and
+             (p.startswith(prefix) or prefix.startswith(p))}
+    require(len(matches)==1,"unknown or ambiguous inventory folder")
+    return matches.pop()
+
+def verify_inventory(read,wanted,deadline=None):
     """Prove all known object sizes and no additional billable file/folder.
 
     Query only prefixes that already contain expected objects (including root);
     do not mistake a 404 for absence of a proposed runtime path.
     Accept only empty markers for directories of known expected objects.
     """
+    deadline=time.monotonic()+60 if deadline is None else deadline
     prefixes={""}
     for path in wanted:
         pieces=path.split("/")
         prefixes.update("/".join(pieces[:i])+"/" for i in range(1,len(pieces)))
     seen=set()
     for prefix in sorted(prefixes):
-        page=list_page(read,prefix); names=set(); folders=set()
-        for folder in page["folders"]:
-            require(permitted_directory(folder,wanted) and
-                    (folder.startswith(prefix) or prefix.startswith(folder)) and folder not in folders,
-                    "unknown or duplicate inventory folder")
-            folders.add(folder)
+        require(time.monotonic()<deadline,"inventory deadline")
+        page=list_page(read,prefix,deadline); names=set(); folders=set(); observed_children=set()
+        def observe(name):
+            relative=name[len(prefix):] if name.startswith(prefix) else ""
+            if "/" in relative:observed_children.add(prefix+relative.split("/",1)[0]+"/")
+        for raw in page["folders"]:
+            folder=normalize_folder(raw,prefix,wanted)
+            require(folder not in folders,"duplicate inventory folder")
+            folders.add(folder);observe(folder)
         for obj in page["files"]:
             require(isinstance(obj,dict) and isinstance(obj.get("name"),str) and
                     type(obj.get("size")) is int and obj["size"]>=0,"invalid inventory entry")
             name=obj["name"]
             require(name not in names,"duplicate inventory file");names.add(name)
             if permitted_directory(name,wanted) and obj["size"]==0 and (name.startswith(prefix) or prefix.startswith(name)):
-                continue
+                observe(name);continue
             require(name.startswith(prefix) and name in wanted and obj["size"]==wanted[name],
                     "unexpected object or wrong size")
-            seen.add(name)
+            seen.add(name);observe(name)
+        children={prefix+p[len(prefix):].split("/",1)[0]+"/" for p in wanted
+                  if p.startswith(prefix) and "/" in p[len(prefix):]}
+        if not children<=observed_children:raise InventoryPending("expected directory absent")
         # Expected immediate leaf files must be present in their own directory.
         direct={p for p in wanted if p.rsplit("/",1)[0]+"/"==prefix}
         if not direct<=names:raise InventoryPending("expected object missing from its own directory")
@@ -124,18 +146,20 @@ def wait_inventory(read,wanted,deadline):
     until=min(deadline,time.monotonic()+60)
     while True:
         require(time.monotonic()<until,"runtime listing deadline")
-        try:verify_inventory(read,wanted);return
+        try:verify_inventory(read,wanted,until);return
         except InventoryPending:pass
         except s.HTTPFailure as e:
             if e.status!=404 or e.reason=="route_missing":raise
         require(time.monotonic()+3<until,"runtime listing deadline")
         time.sleep(3)
 
-def identity(read,weight):
-    row=s.find_owned(read,weight)
+def identity(read,weight,deadline):
+    require(time.monotonic()<deadline,"identity deadline")
+    row=s.find_owned(read,weight,deadline)
     require(row is not None and row["id"]==rc.VOLUME_ID and row["created_at"]==rc.CREATED_AT,
             "volume identity mismatch")
     s.require_detached(read,row)
+    require(time.monotonic()<deadline,"identity deadline")
     require(s.now()+dt.timedelta(seconds=UPLOAD_LIMIT)<s.parse_time(rc.EXPIRES_AT),"pilot expiry too close")
     return row
 
@@ -166,20 +190,20 @@ def append(upload,read,run,archive,pins,weight):
         obj=rc.runtime_object(pins); marker=rc.manifest_bytes(pins)
         deadline=time.monotonic()+UPLOAD_LIMIT
         check_file(archive,obj,deadline) # before any provider mutation
-        identity(read,weight); require(s.verify_tariff()==float(rc.RATE),"tariff changed")
+        identity(read,weight,deadline); require(s.verify_tariff()==float(rc.RATE),"tariff changed")
         wanted=rc.expected_weight_files(pins,cache)
-        verify_inventory(read,wanted) # runtime directory absent everywhere, no overwrite
-        identity(read,weight)
+        verify_inventory(read,wanted,deadline) # runtime directory absent everywhere, no overwrite
+        identity(read,weight,deadline)
         # Receipt written before the first potentially ambiguous POST.
         rec["state"]="asset_upload";s.write_receipt(rec,RECEIPT)
         with archive.open("rb") as f:upload_object(upload,obj,f,deadline)
         wanted[rc.ASSET_PATH]=obj.size;wait_inventory(read,wanted,deadline)
-        identity(read,weight)
+        identity(read,weight,deadline)
         rec["state"]="manifest_upload";s.write_receipt(rec,RECEIPT)
         upload_object(upload,Marker(rc.MANIFEST_PATH,len(marker),hashlib.sha256(marker).hexdigest()),
                       io.BytesIO(marker),deadline)
         wanted[rc.MANIFEST_PATH]=len(marker)
-        wait_inventory(read,wanted,deadline);identity(read,weight)
+        wait_inventory(read,wanted,deadline);identity(read,weight,deadline)
         rec["state"]="ready";s.write_receipt(rec,RECEIPT)
         return rec
     except BaseException as e:
