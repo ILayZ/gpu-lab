@@ -44,7 +44,7 @@ jobs:
           python3 cache.py --pins ../qwen4/pins.json
   stage:
     if: github.event_name == 'workflow_dispatch' && inputs.action == 'stage' && inputs.confirmation == 'stage Qwen4 cache 7d max $0.08 no GPU' && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
-    environment: lium-lumine2
+    environment: lium-cache-management
     outputs:
       receipt: ${{ steps.receipt.outputs.receipt }}
     runs-on: ubuntu-24.04
@@ -59,7 +59,7 @@ jobs:
         run: cd experiments/model_cache && python3 -m unittest -v test_cache test_stage_lium && python3 cache.py --pins ../qwen4/pins.json
       - name: Create one volume and stream verified public weights (CPU only)
         env:
-          LIUM_API_KEY: ${{ secrets.LIUM_API_KEY }}
+          LIUM_CACHE_MANAGE_KEY: ${{ secrets.LIUM_CACHE_MANAGE_KEY }}
           LIUM_CACHE_ACCOUNT_READ_KEY: ${{ secrets.LIUM_CACHE_ACCOUNT_READ_KEY }}
         run: python3 experiments/model_cache/stage_lium.py stage
         timeout-minutes: 48

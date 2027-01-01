@@ -20,13 +20,13 @@ class StageTests(unittest.TestCase):
     def save(self,rec):(self.dir/"r.json").write_text(json.dumps(rec))
     def cleaned(self):return json.loads((self.dir/"c.json").read_text())
     def env(self):
-        return {"GITHUB_REPOSITORY":"ILayZ/gpu-lab","GITHUB_REF":"refs/heads/main","GITHUB_WORKFLOW_REF":"ILayZ/gpu-lab/.github/workflows/model-cache-stage.yml@refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_ACTOR":"ILayZ","GITHUB_TRIGGERING_ACTOR":"ILayZ","GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","CONFIRM":s.CONFIRM_STAGE,"LIUM_API_KEY":"a","LIUM_CACHE_ACCOUNT_READ_KEY":"b"}
+        return {"GITHUB_REPOSITORY":"ILayZ/gpu-lab","GITHUB_REF":"refs/heads/main","GITHUB_WORKFLOW_REF":"ILayZ/gpu-lab/.github/workflows/model-cache-stage.yml@refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_ACTOR":"ILayZ","GITHUB_TRIGGERING_ACTOR":"ILayZ","GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"123","CONFIRM":s.CONFIRM_STAGE,"LIUM_CACHE_MANAGE_KEY":"a","LIUM_CACHE_ACCOUNT_READ_KEY":"b"}
     def test_owner_gate(self):
         env=self.env()
         with patch.dict(os.environ,env,clear=True):
             up,read,run=s.checked_context("stage")
             self.assertEqual((up.role,up.secret,read.role,read.secret,run),("upload","a","read","b","123"));self.assertNotIn("a",repr(up).replace("upload",""))
-        for k,bad in (("GITHUB_REF","refs/heads/dev"),("GITHUB_RUN_ATTEMPT","2"),("CONFIRM","wrong"),("GITHUB_ACTOR","not-owner"),("LIUM_CACHE_ACCOUNT_READ_KEY",""),("LIUM_CACHE_ACCOUNT_READ_KEY","a"),("LIUM_API_KEY",""),("LIUM_CACHE_MANAGE_KEY","c")):
+        for k,bad in (("GITHUB_REF","refs/heads/dev"),("GITHUB_RUN_ATTEMPT","2"),("CONFIRM","wrong"),("GITHUB_ACTOR","not-owner"),("LIUM_CACHE_ACCOUNT_READ_KEY",""),("LIUM_CACHE_ACCOUNT_READ_KEY","a"),("LIUM_CACHE_MANAGE_KEY",""),("LIUM_API_KEY","c")):
             with patch.dict(os.environ,env|{k:bad},clear=True),self.assertRaises(ValueError):s.checked_context("stage")
     def test_find_owned_no_prefix_only(self):
         row=record();rec={"description":row["description"],"requested_at":row["created_at"],"volume_id":VID}
@@ -58,7 +58,7 @@ class StageTests(unittest.TestCase):
         api.assert_not_called()
     def test_each_credential_can_only_do_its_job(self):
         v=f"/volumes/{VID}"
-        requests=[(UP,"/volumes","POST"),(UP,v+"/files?prefix=a/","GET"),(UP,v+"/uploads","POST"),(READ,"/volumes","GET"),(READ,"/pods","GET"),(MANAGE,v,"DELETE")]
+        requests=[(UP,"/volumes","POST"),(READ,v+"/files?prefix=a/","GET"),(UP,v+"/uploads","POST"),(READ,"/volumes","GET"),(READ,"/pods","GET"),(MANAGE,v,"DELETE")]
         others=[("/executors/a/rent","POST"),("/pods/"+VID,"DELETE"),("/pods","POST"),("/pods","DELETE"),("/pods?x=1","GET"),("/volumes","DELETE"),("/volumes/abc","DELETE"),("/volumes/../../pods","GET"),("/volumes/{id}","DELETE"),(v,"PATCH"),("/keys","GET"),("https://x/volumes","GET")]
         for key in (UP,READ,MANAGE):
             for path,method in {(p,m) for _,p,m in requests}|set(others):
@@ -74,9 +74,10 @@ class StageTests(unittest.TestCase):
             if line[:2]=="  " and line[2:3].isalpha():name=line.strip(" :");jobs[name]=""
             elif jobs:jobs[name]+=line+"\n"
         uses={n:sorted({x for x in s.SECRETS.values() if "secrets."+x+" " in body}) for n,body in jobs.items()}
-        self.assertEqual(uses,{"free-transport-tests":[],"stage":["LIUM_API_KEY","LIUM_CACHE_ACCOUNT_READ_KEY"],"cleanup":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"],"purge":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"]})
-        for n in ("cleanup","purge"):self.assertIn("environment: lium-cache-management\n",jobs[n])
-        self.assertIn("environment: lium-lumine2\n",jobs["stage"]);self.assertIn("needs.stage.result != 'success' && needs.stage.result != 'skipped'",jobs["cleanup"])
+        self.assertEqual(uses,{"free-transport-tests":[],"stage":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"],"cleanup":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"],"purge":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"]})
+        for n in ("stage","cleanup","purge"):self.assertIn("environment: lium-cache-management\n",jobs[n])
+        self.assertNotIn("secrets.LIUM_API_KEY",text)
+        self.assertIn("needs.stage.result != 'success' && needs.stage.result != 'skipped'",jobs["cleanup"])
         gates=lambda n:next(l for l in jobs[n].splitlines() if l.startswith("    if: "))[8:]
         self.assertIn("github.ref == 'refs/heads/main' && github.actor == github.repository_owner",gates("stage"));self.assertTrue(gates("cleanup").endswith(" && "+gates("stage")))
         self.assertEqual(text.count("concurrency:"),1);self.assertIn("'madrona-grenoble-rental'",text[:text.index("\njobs:")])
@@ -190,7 +191,7 @@ class StageTests(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):s.verify_tariff()
     def test_api_get_retries_but_mutation_never_retries(self):
-        for key,path in ((READ,"/volumes"),(UP,f"/volumes/{VID}/files?prefix=x/"),(READ,"/pods")):
+        for key,path in ((READ,"/volumes"),(READ,f"/volumes/{VID}/files?prefix=x/"),(READ,"/pods")):
             with patch.object(s,"api_once",side_effect=[s.HTTPFailure(502,"GET"),s.TransientTransport("reset"),[]]) as once,patch.object(s.time,"sleep"):
                 self.assertEqual(s.api(key,path),[]);self.assertEqual(once.call_count,3)
         for key,path,method in [(UP,"/volumes","POST"),(MANAGE,f"/volumes/{VID}","DELETE"),(UP,f"/volumes/{VID}/uploads","POST")]:
@@ -244,7 +245,7 @@ class StageTests(unittest.TestCase):
                     r=io.BytesIO(put);r.status=200;r.headers={};return r
                 state["stored"][req.full_url.split("storage.example/")[1]]=req.data;r=io.BytesIO(b"");r.status=200;r.headers={"ETag":'"'+"0"*32+'"'};return r
             if req.full_url.endswith("/uploads"):
-                body=json.loads(req.data);calls.append(("POST","/volumes/ID/uploads"))
+                body=json.loads(req.data);calls.append(("POST","/volumes/ID/uploads"));self.keys.append((req.get_header("X-api-key"),"POST","/volumes/ID/uploads"))
                 if isinstance(uploads,tuple):raise urllib.error.HTTPError(req.full_url,uploads[0],"",{},io.BytesIO(uploads[1]))
                 r=io.BytesIO(json.dumps({"path":body["path"],"part_size_bytes":512,"part_urls":["https://storage.example/"+body["path"]],"complete_url":None,"expires_at":(s.now()+dt.timedelta(hours=1)).isoformat()}|(uploads or {})).encode());r.status=200;return r
             return open_(req,timeout)
@@ -267,6 +268,8 @@ class StageTests(unittest.TestCase):
         # Nothing asks for files before the first upload.
         wire=[c for c in calls if c[1]=="/volumes/ID/files" or c[0]=="PUT" or c[1].endswith("/uploads")]
         self.assertEqual(wire[0],("POST","/volumes/ID/uploads"));self.assertEqual(wire[1][0],"PUT");self.assertEqual(wire[2],("GET","/volumes/ID/files"))
+        # Files are listed with the account-wide read key, uploads go with the other.
+        self.assertEqual({k for k,m,p in self.keys if p=="/volumes/ID/files"},{"read-secret"});self.assertEqual({k for k,m,p in self.keys if m=="POST"},{"upload-secret"});self.assertNotIn("DELETE",{m for _,m,_ in self.keys})
         # The probe is neither in the manifest nor in the size the consumer compares.
         self.assertNotIn("probe",self.stored[names[-1]].decode());self.assertEqual(rec["total_bytes"],s.TOTAL+len(self.stored[names[-1]]));self.assertEqual(rec["stored_bytes"],rec["total_bytes"]+len(s.PROBE));self.assertLessEqual(rec["stored_bytes"],rec["max_bytes"])
     def test_failed_probe_upload_stops_before_the_weights(self):

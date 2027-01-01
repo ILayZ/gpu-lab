@@ -87,19 +87,20 @@ else fails at once. Uploads start once, after that 200. The receipt records
 one of `route_missing`, `volume_not_found`, `unclassified`; provider text is
 never copied.
 
-**Three credentials, one job each.** `ROLES` in `stage_lium.py` lists every
+**Two keys, three roles.** `ROLES` in `stage_lium.py` lists every
 request the program can send:
 
-| Key | Secret | Requests | Where |
+| Role | Secret | Requests | Where |
 |---|---|---|---|
-| upload | `LIUM_API_KEY` (Rent) | create a volume, list its files, start an upload | job `stage` |
-| read | `LIUM_CACHE_ACCOUNT_READ_KEY` (Read, whole account) | list volumes, list pods | all three jobs |
+| upload | `LIUM_CACHE_MANAGE_KEY` (Manage, whole account) | create a volume, start an upload | job `stage` |
+| read | `LIUM_CACHE_ACCOUNT_READ_KEY` (Read, whole account) | list volumes, their files and pods | all three jobs |
 | manage | `LIUM_CACHE_MANAGE_KEY` (Manage) | DELETE one volume | jobs `cleanup`, `purge` |
 
 Lium's Manage scope can also change or delete other pods of the account, so that
-key exists only in the protected environment `lium-cache-management` and the
-code can send nothing but `DELETE /volumes/{id}` with it. A job that finds a
-Lium secret it does not need stops. The code cannot check that the read key
+key exists only in the protected environment `lium-cache-management`. In job
+`stage` the code can only create a volume and start uploads with it, in
+`cleanup` and `purge` only send `DELETE /volumes/{id}`. A job that finds a Lium
+secret it does not need, the rental key included, stops. The code cannot check that the read key
 really sees the whole account; that was checked once in the dashboard.
 
 `cleanup` runs after a failed or cancelled `stage`. It gets the receipt without
@@ -113,7 +114,12 @@ records `unconfirmed` with the reason in `cache-cleanup.json` and asks the owner
 to look in the dashboard. Run 53035080283 used both keys: the failed volume was
 deleted and the owner's dashboard showed nothing left.
 
-**A few bytes first.** Both failed runs asked an empty new volume for its files
+**Why not the rental key.** Lium's volume page asks for account-wide pod
+visibility to list files, and also Rent or Manage to upload. The rental key sees
+only its own pods, which probably explains the 404 of runs 52963457725,
+53035080283 and 53107491973. Not confirmed until a run with the other key.
+
+**A few bytes first.** The first two failed runs asked an empty new volume for its files
 and got only 404, so no upload was ever tried. Now `stage` uploads
 `upload-probe.txt` next to the weights and waits up to 60 seconds until the
 listing shows exactly that file and no folder. Then the volume's identity and

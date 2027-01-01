@@ -89,10 +89,12 @@ class Key:
         require(role in ROLES and isinstance(secret,str) and bool(secret),"protected key missing")
         self.role=role;self.secret=secret
     def __repr__(self):return f"Key({self.role})"
-# Every request this program may send, by credential. No rent, no pod change,
-# no payment, no keys. "read" must be a key that sees the whole account.
-ROLES={"upload":{"POST /volumes","GET /volumes/{id}/files","POST /volumes/{id}/uploads"},
-       "read":{"GET /volumes","GET /pods"},
+# Every request this program may send, by role. No rent, no pod change, no
+# payment, no keys. Lium's volume page asks for a key with account-wide pod
+# visibility to list files, and also for Rent or Manage to upload. The rental
+# key sees only its own pods, the likely reason for the 404 of three runs.
+ROLES={"upload":{"POST /volumes","POST /volumes/{id}/uploads"},
+       "read":{"GET /volumes","GET /pods","GET /volumes/{id}/files"},
        "manage":{"DELETE /volumes/{id}"}}
 
 def api(key,path,method="GET",body=None,until=None):
@@ -230,7 +232,7 @@ def upload_small(key,vid,path,body,deadline):
     require(isinstance(plan,dict) and plan.get("path")==path and plan.get("complete_url") is None and isinstance(plan.get("part_urls"),list) and len(plan["part_urls"])==1 and parse_time(plan.get("expires_at"))>now(),"invalid small file presign")
     bounded_put(plan,deadline,plan["part_urls"][0],body)
 
-def wait_listed(upload,read,rec,path,size):
+def wait_listed(read,rec,path,size):
     """Read-only wait until the uploaded probe is listed with its exact size.
 
     Runs 52963457725 and 53035080283 asked an empty new volume for its files
@@ -243,7 +245,7 @@ def wait_listed(upload,read,rec,path,size):
     while True:
         rec["ready_polls"]+=1
         try:
-            d=api(upload,f"/volumes/{rec['volume_id']}/files?"+urllib.parse.urlencode({"prefix":path.rsplit("/",1)[0]+"/","limit":1000}),until=until)
+            d=api(read,f"/volumes/{rec['volume_id']}/files?"+urllib.parse.urlencode({"prefix":path.rsplit("/",1)[0]+"/","limit":1000}),until=until)
             require(isinstance(d,dict) and isinstance(d.get("files"),list) and not d.get("next_cursor"),"incomplete listing")
             require(time.monotonic()<until,"probe listed too late, no weights uploaded")
             # Both lists are required by the provider schema. Every weight has its
@@ -331,7 +333,7 @@ def stage(upload,read,run):
         # whole path works. It stays on the volume, outside the manifest.
         probe=f"models/{MODEL}/{REV}/upload-probe.txt";rec["probe"]={"path":probe,"bytes":len(PROBE),"step":"upload"};write_receipt(rec)
         upload_small(upload,vid,probe,PROBE,deadline);rec["probe"]["step"]="listing";write_receipt(rec)
-        wait_listed(upload,read,rec,probe,len(PROBE));rec["probe"]["step"]="listed";write_receipt(rec)
+        wait_listed(read,rec,probe,len(PROBE));rec["probe"]["step"]="listed";write_receipt(rec)
         # The wait can take a minute: same volume and still nobody else's?
         row=find_owned(read,rec)
         if row is None or row["created_at"]!=rec["created_at"]:raise UploadStopped("volume changed during the probe, no weights uploaded")
@@ -344,12 +346,12 @@ def stage(upload,read,run):
             plan=api(upload,f"/volumes/{vid}/uploads","POST",{"path":o.path,"size_bytes":o.size})
             part,_,_=upload_plan(o,plan)
             t=time.monotonic();receipt=verified_upload(o,RangeReader(o,part,deadline,plan),plan,put=lambda url,data:bounded_put(plan,deadline,url,data),complete=lambda url,data:(presign_guard(plan,deadline),complete(url,data)),deadline=deadline)
-            receipt["seconds"]=time.monotonic()-t;check_file(upload,vid,o.path,o.size);rec["objects"].append(receipt);write_receipt(rec)
+            receipt["seconds"]=time.monotonic()-t;check_file(read,vid,o.path,o.size);rec["objects"].append(receipt);write_receipt(rec)
             print(f"Verified {o.name}: {o.size} bytes",flush=True)
         path=f"models/{MODEL}/{REV}/manifest.json"
         require(time.monotonic()<deadline,"upload deadline")
-        check_file(upload,vid,path,len(body),absent=True)
-        upload_small(upload,vid,path,body,deadline);check_file(upload,vid,path,len(body))
+        check_file(read,vid,path,len(body),absent=True)
+        upload_small(upload,vid,path,body,deadline);check_file(read,vid,path,len(body))
         rec["manifest_path"]=path;rec["manifest_sha256"]=hashlib.sha256(body).hexdigest();rec["total_bytes"]=TOTAL+len(body);rec["stored_bytes"]=TOTAL+extra;rec["state"]="ready";write_receipt(rec)
         return rec
     except BaseException as e:
@@ -406,8 +408,10 @@ def purge(read,manage,vid,source_run):
     return recorded({"source_run":source_run,"volume_id":vid},work)
 
 # Which secrets each action gets. Any other Lium secret in the environment is
-# refused, so a wrong workflow cannot quietly widen a job.
-SECRETS={"upload":"LIUM_API_KEY","read":"LIUM_CACHE_ACCOUNT_READ_KEY","manage":"LIUM_CACHE_MANAGE_KEY"}
+# refused, so a wrong workflow cannot quietly widen a job. Upload and deletion
+# share one key, but a job gets only the role it needs and never both.
+RENTAL_SECRET="LIUM_API_KEY"
+SECRETS={"upload":"LIUM_CACHE_MANAGE_KEY","read":"LIUM_CACHE_ACCOUNT_READ_KEY","manage":"LIUM_CACHE_MANAGE_KEY"}
 NEEDS={"stage":("upload","read"),"cleanup-failed":("read","manage"),"purge":("read","manage")}
 def checked_context(action,vid=None,source_run=None):
     env=os.environ
@@ -416,7 +420,7 @@ def checked_context(action,vid=None,source_run=None):
     expected=CONFIRM_STAGE if action in ("stage","cleanup-failed") else f"delete Qwen4 cache {vid} source run {source_run}"
     require(env.get("CONFIRM")==expected,"explicit confirmation required")
     run=env.get("GITHUB_RUN_ID","");require(re.fullmatch(r"[0-9]+",run) is not None,"invalid run")
-    require(not any(env.get(name) for role,name in SECRETS.items() if role not in NEEDS[action]),"unexpected credential for this action")
+    require(not any(env.get(name) for name in {RENTAL_SECRET,*SECRETS.values()}-{SECRETS[role] for role in NEEDS[action]}),"unexpected credential for this action")
     keys=[Key(role,env.get(SECRETS[role])) for role in NEEDS[action]]
     require(len({k.secret for k in keys})==len(keys),"credentials must be separate")
     return *keys,run
