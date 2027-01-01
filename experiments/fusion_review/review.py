@@ -36,19 +36,34 @@ MAX_OUTPUT = 20480
 MAX_BODY = 128000
 MAX_STREAM = 8 * 1024 * 1024
 MAX_LINE = 128000
-MAX_PRICE = {"prompt": 0.15, "completion": 0.60, "request": 0}
-ROUTING = {"data_collection": "deny", "zdr": True, "allow_fallbacks": False,
-           "require_parameters": True, "max_price": MAX_PRICE}
+# Model-specific ceilings in USD / million tokens, based on the public
+# OpenRouter strict-ZDR endpoint catalogue (2027-01-02 CET). These are
+# enforced upstream selection ceilings, not optimistic average prices.
+MAX_PRICE = {
+    MODELS["deepseek"]: {"prompt": 0.11, "completion": 0.25, "request": 0},
+    MODELS["qwen"]: {"prompt": 0.06, "completion": 0.25, "request": 0},
+    MODELS["glm"]: {"prompt": 0.10, "completion": 0.35, "request": 0},
+}
 BUDGET = 0.015
-# Conservative text-byte estimate + 1024-token framing margin. The service's
-# tokenization/pricing and existing key limit remain the actual external controls.
-ESTIMATE = ((MAX_PROMPT + 1024) * MAX_PRICE["prompt"] + MAX_OUTPUT * MAX_PRICE["completion"]) / 1e6
-assert ESTIMATE < BUDGET and 3 * BUDGET < KEY_CAP
+
+def routing_for(model):
+    require(model in MODELS.values(), "unknown model")
+    return {"data_collection": "deny", "zdr": True, "allow_fallbacks": False,
+            "require_parameters": True, "max_price": dict(MAX_PRICE[model])}
+
+def estimated_model(model, prompt):
+    # Conservative UTF-8 byte upper estimate plus framing margin.
+    require(model in MODELS.values(), "unknown model")
+    size = len(prompt.encode("utf-8"))
+    require(0 < size <= MAX_PROMPT, "prompt out of bounds")
+    price = MAX_PRICE[model]
+    return ((size + 1024) * price["prompt"] + MAX_OUTPUT * price["completion"]) / 1e6
 
 def estimated_total(prompt):
-    size=len(prompt.encode("utf-8"))
-    require(0<size<=MAX_PROMPT,"prompt out of bounds")
-    return len(MODELS)*((size+1024)*MAX_PRICE["prompt"]+MAX_OUTPUT*MAX_PRICE["completion"])/1e6
+    return sum(estimated_model(model, prompt) for model in MODELS.values())
+
+ESTIMATE = max(estimated_model(model, "x" * MAX_PROMPT) for model in MODELS.values())
+assert ESTIMATE < BUDGET and estimated_total("x" * MAX_PROMPT) < KEY_CAP
 
 class ReviewFailure(ValueError):
     """Fixed diagnostic codes; never copy exception/provider strings."""
@@ -82,7 +97,8 @@ def validate_key(info,prompt="x"*MAX_PROMPT):
             "key budget missing, excessive, or insufficient")
     require(info.get("limit_reset") in (None, "") and info.get("include_byok_in_limit") is True,
             "key reset or BYOK excluded from budget")
-    return {"limit_usd":lim,"remaining_usd":left,"reserved_estimate_usd":estimated_total(prompt)}
+    return {"limit_usd":lim,"remaining_usd":left,"reserved_estimate_usd":estimated_total(prompt),
+            "model_reserves_usd":{name:estimated_model(model,prompt) for name,model in MODELS.items()}}
 
 def payload_for(model, prompt):
     require(model in MODELS.values(), "unknown model")
@@ -90,7 +106,7 @@ def payload_for(model, prompt):
     # Forward only the exact frozen public prompt, not CLI system/client metadata.
     payload = {"model": model, "messages": [{"role":"user", "content":prompt}],
             "max_tokens": MAX_OUTPUT, "stream": True,
-            "provider": ROUTING, "stream_options": {"include_usage": True}}
+            "provider": routing_for(model), "stream_options": {"include_usage": True}}
     payload["reasoning"] = REASONING[model]
     return payload
 
@@ -99,7 +115,7 @@ def validate_request(body, model, prompt):
             "wrong model or non-streaming request")
     require(type(body.get("max_tokens")) is int and body["max_tokens"] == MAX_OUTPUT,
             "wrong token bound")
-    require(body.get("provider") == ROUTING and not body.get("tools") and not body.get("functions"),
+    require(body.get("provider") == routing_for(model) and not body.get("tools") and not body.get("functions"),
             "routing changed or tools requested")
     messages = body.get("messages")
     require(isinstance(messages, list), "messages missing")
@@ -248,7 +264,7 @@ class Guard:
         self.text_parts = []
         self.lock = threading.Lock()
         self.finished=threading.Event()
-        self.stats = {"model":model, "forwarded":False, "stage":"cli_start", "reasoning":REASONING.get(model), "budget_estimate_usd":estimated_total(prompt)/len(MODELS),"max_prompt_tokens":len(prompt.encode("utf-8"))+1024,
+        self.stats = {"model":model, "forwarded":False, "stage":"cli_start", "reasoning":REASONING.get(model), "budget_estimate_usd":estimated_model(model,prompt),"max_price_usd_per_million":dict(MAX_PRICE[model]),"max_prompt_tokens":len(prompt.encode("utf-8"))+1024,
                       "engineering_limit_usd":BUDGET, "max_output_tokens":MAX_OUTPUT,"deadline_s":DEADLINES[model],"answer_reserve_target_tokens":4096,"answer_bytes":0,"request_count":0}
         self.placeholder = "fusion-local-" + secrets.token_hex(16)
 
@@ -326,7 +342,7 @@ def config(model, port):
             "compaction":{"auto":False},
             "agents":{"title":{"disabled":True},"summary":{"disabled":True},"plan":{"steps":1}},
             "providers":{"openrouter":{"settings":{"timeout":(DEADLINES[model]+10)*1000,"baseURL":f"http://127.0.0.1:{port}/api/v1"},
-              "body":{"provider":ROUTING,"max_tokens":MAX_OUTPUT},
+              "body":{"provider":routing_for(model),"max_tokens":MAX_OUTPUT},
               "models":{model:{"name":model,"limit":{"context":131072,"output":MAX_OUTPUT}}}}},
             "permissions":[{"action":"*","resource":"*","effect":"deny"}]}
 
@@ -422,7 +438,7 @@ if __name__ == "__main__":
         require(args.mock or bool(key), "protected key unavailable")
         # Reserve all three independent engineering allocations before any call.
         try:
-            reservation=(validate_key({"limit":KEY_CAP,"limit_remaining":.001 if args.mock_fixture=="insufficient" else .046085,
+            reservation=(validate_key({"limit":KEY_CAP,"limit_remaining":.001 if args.mock_fixture=="insufficient" else .0420696135,
                                        "limit_reset":None,"include_byok_in_limit":True},prompt)
                          if args.mock else Upstream(key).check(prompt))
             (args.out/"preflight.json").write_text(json.dumps({"status":"ready",**reservation}),encoding="utf-8")
