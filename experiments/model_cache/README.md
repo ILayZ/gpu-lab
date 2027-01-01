@@ -232,7 +232,12 @@ asset HTTPS redirect hosts are accepted.
 
 Before a write, verify the original weight receipt against pins, exact account
 listing/identity/detachment, complete known inventory excluding any runtime
-folder, unchanged tariff and expiry. The archive is stored at a separate
+folder, unchanged tariff and expiry. The [official listing docs](https://docs.lium.io/pod-users/volumes)
+state names are relative to /mnt, one folder level per response, and an empty
+prefix lists top level. All known ancestor prefixes must enumerate each
+expected direct folder/file; a folder basename is accepted only if it resolves
+unambiguously to an expected directory, zero-byte markers only for known
+ancestors. Unexpected data or pagination blocks the run. The archive is stored at a separate
 content-addressed runtime path beneath the existing model revision; its canonical
 runtime manifest is uploaded only after the archive is uploaded and independently
 listed with the exact size. The original weights manifest is never rewritten.
