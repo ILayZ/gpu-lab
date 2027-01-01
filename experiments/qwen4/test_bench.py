@@ -19,6 +19,23 @@ class Response(io.BytesIO):
     pass
 
 
+PLAIN={'thinking_closed':True,'thinking_stop':None,'thinking_tokens':0,'thinking_s':0.0}
+
+
+def generated(text,stop='eos',tokens=9):
+    return Response(b'data: '+json.dumps({'content':text,'stop':True,'stop_type':stop,'timings':{'prompt_n':9,'predicted_n':tokens,'predicted_per_second':40,'prompt_per_second':300}}).encode()+b'\n\n')
+
+
+def row_of(task,mode,repeat,text):
+    """A complete report row as the pod writes it."""
+    thought={'thinking_closed':True,'thinking_stop':'word','thinking_tokens':900,'thinking_s':6.0} if mode=='think' else PLAIN
+    return dict(id=task['id'],mode=mode,repeat=repeat,response=text,**bench.grade(task,text),ttft_s=.1,elapsed_s=1,prompt_tokens=100,cache_tokens=0,output_tokens=20,decode_tps=40,prompt_tps=300,
+                stop_type='eos',token_limited=False,**thought,template=bench.template_evidence(task['prompt']+('<think>' if mode=='think' else ''),task))
+
+
+def rendered(task,tail='<think></think>'): return Response(json.dumps({'prompt':task['prompt']+tail}).encode())
+
+
 class ContractSmoke(unittest.TestCase):
     def test_model_goes_only_to_a_large_enough_local_volume(self):
         overlay='21 1 0:50 / / rw,relatime - overlay overlay rw,lowerdir=/x\n'
@@ -94,7 +111,7 @@ class ContractSmoke(unittest.TestCase):
         self.assertEqual(got(flags,[int(x) for x in flags['expected']]),(False,False,False,0,False))
         fenced=bench.grade(words,'```json\n'+json.dumps(right)+'\n```'); self.assertEqual((fenced['schema_ok'],fenced['correct']),(False,n))
         for task in bench.TASKS: self.assertLessEqual(set(task['expected']),set(task['labels']))
-        rows=[dict(id=t['id'],mode=m,repeat=r,token_limited=False,**bench.grade(t,json.dumps(['outside enum']*n if t is words else t['expected']))) for t,m,r in bench.plan()]
+        rows=[dict(id=t['id'],mode=m,repeat=r,token_limited=False,**PLAIN,**bench.grade(t,json.dumps(['outside enum']*n if t is words else t['expected']))) for t,m,r in bench.plan()]
         for row in bench.summarize(rows)[:2]: self.assertEqual((row['format_ok'],row['schema_ok'],row['correct_items']),(2,0,0),row['mode'])
 
     def test_answers_of_the_first_paid_run(self):
@@ -105,7 +122,7 @@ class ContractSmoke(unittest.TestCase):
 
     def test_schema_is_sent_only_in_schema_mode(self):
         for task in (bench.TASKS[0],bench.TASKS[2]):
-            for mode in bench.MODES:
+            for mode in ('free','schema'):
                 text=json.dumps(task['expected'])
                 raw=b'data: '+json.dumps({'content':text,'stop':True,'stop_type':'eos','timings':{'prompt_n':9,'predicted_n':9,'predicted_per_second':40,'prompt_per_second':300}}).encode()+b'\n\n'
                 with patch.object(bench,'call',side_effect=[Response(json.dumps({"prompt":task['prompt']+"\n<assistant>"}).encode()),Response(raw)]) as call:
@@ -116,6 +133,40 @@ class ContractSmoke(unittest.TestCase):
         schema=bench.answer_schema(bench.TASKS[0])
         self.assertEqual((schema['minItems'],schema['maxItems'],schema['items']['enum']),(4,4,bench.TASKS[0]['labels']))
         self.assertEqual(bench.answer_schema(bench.TASKS[2])['items'],{'type':'boolean'})
+
+    def think(self,*generations,tail='<think>'):
+        task=next(t for t in bench.TASKS if t['set']=='v2')
+        with tempfile.TemporaryDirectory() as d,patch.object(bench,'RESULTS',Path(d)),patch.object(bench,'call',side_effect=[rendered(task,tail),*generations]) as call:
+            row=bench.complete(task,'think',0)
+            return task,row,[c.args[1] for c in call.call_args_list],[json.loads(x) for x in (Path(d)/'thinking.jsonl').read_text().splitlines()]
+
+    def test_reasoning_then_answer_under_the_schema(self):
+        task=next(t for t in bench.TASKS if t['set']=='v2'); right=json.dumps(task['expected'])
+        task,row,sent,saved=self.think(generated('view 2 differs',stop='word',tokens=700),generated(right))
+        self.assertTrue(row['pass']); self.assertEqual((row['thinking_tokens'],row['thinking_closed'],row['output_tokens']),(700,True,9))
+        self.assertEqual(sent[0]['chat_template_kwargs'],{'enable_thinking':True,'reasoning_effort':'high'})
+        self.assertEqual((sent[1]['n_predict'],sent[1]['stop'],sent[1]['preserved_tokens'],sent[1]['temperature']),(12288,['</think>'],['</think>'],1.0))
+        self.assertNotIn('json_schema',sent[1])  # a schema would forbid the reasoning itself
+        self.assertEqual((sent[2]['n_predict'],sent[2]['json_schema']),(512,bench.answer_schema(task))); self.assertTrue(sent[2]['prompt'].endswith('<think>view 2 differs</think>'))
+        self.assertEqual(saved,[{'id':task['id'],'closed':True,'stop_type':'word','text':'view 2 differs'}])
+        _,row,sent,_=self.think(generated('',stop='word',tokens=1),generated(right)); self.assertTrue(row['pass']); self.assertTrue(sent[2]['prompt'].endswith('<think></think>'))
+
+    def test_unfinished_reasoning_gets_no_answer(self):
+        for stop,tokens in (('limit',bench.THINK_TOKENS),('eos',300)):
+            task=next(t for t in bench.TASKS if t['set']=='v2')
+            _,row,sent,saved=self.think(generated('so '+json.dumps(task['expected']),stop=stop,tokens=tokens))
+            self.assertEqual((len(sent),row['response'],row['pass'],row['answer_found'],row['correct'],row['token_limited'],saved[0]['closed']),(2,'',False,False,0,stop=='limit',False))
+
+    def test_template_must_obey_the_reasoning_switch(self):
+        with self.assertRaisesRegex(RuntimeError,'ignored the reasoning switch'): self.think(tail='<think></think>')
+        with patch.object(bench,'call',side_effect=[rendered(bench.TASKS[0],'<think>')]),self.assertRaisesRegex(RuntimeError,'ignored the reasoning switch'): bench.complete(bench.TASKS[0],'schema',0)
+
+    def test_reasoning_fits_the_context_and_the_hour(self):
+        steps=bench.plan(); self.assertEqual(len(steps),136); self.assertEqual({t['set'] for t,m,_ in steps if m=='think'},{'v2'}); self.assertTrue(all(m=='think' for _,m,_ in steps[-24:]))
+        self.assertGreaterEqual(bench.CONTEXT,bench.THINK_TOKENS+bench.OUT_TOKENS+1024)
+        worst=2884-bench.RUNTIME_LIMIT_S-bench.COPY_LIMIT_S-bench.LOAD_LIMIT_S  # run 53203653135 gave the pod 2884 s and 145 tokens/s
+        self.assertLess(24*bench.THINK_TOKENS/145,worst); self.assertLess(bench.THINK_TOKENS/145,bench.THINK_LIMIT_S)
+        with patch.object(bench,'call',return_value=generated('x')),self.assertRaisesRegex(RuntimeError,'time limit'): bench.stream({},bench.MAX_STREAM,-1)
 
     def test_stream_entry_point(self):
         task=bench.TASKS[0]; text=json.dumps(task['expected'])
@@ -172,11 +223,21 @@ class ContractSmoke(unittest.TestCase):
         rows=[]
         for task,mode,repeat in bench.plan():
             text=json.dumps(task['expected'])
-            rows.append(dict(id=task['id'],mode=mode,repeat=repeat,response=text,**bench.grade(task,text),ttft_s=.1,elapsed_s=1,prompt_tokens=100,cache_tokens=0,output_tokens=20,decode_tps=40,prompt_tps=300,stop_type='eos',token_limited=False,template=bench.template_evidence(task['prompt'],task)))
-        r={'model_revision':bench.PINS['model_revision'],'llama_commit':bench.PINS['llama_commit'],'tasks_sha256':bench.sha(bench.HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume','benchmark_protocol':bench.BENCH_PROTOCOL,'output_token_cap':bench.OUT_TOKENS,'copy_s':120,'load_s':50,'copy_bytes_per_s':1e8,'offloaded_layers':10,'gpu_model_mib':20000.0,'rows':rows,'passed':len(rows),'summary':bench.summarize(rows)}
+            rows.append(row_of(task,mode,repeat,text))
+        r={'model_revision':bench.PINS['model_revision'],'llama_commit':bench.PINS['llama_commit'],'tasks_sha256':bench.sha(bench.HERE/'tasks.json'),'device':'cuda','context':16384,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume','benchmark_protocol':bench.BENCH_PROTOCOL,'output_token_cap':bench.OUT_TOKENS,'thinking_token_cap':bench.THINK_TOKENS,'copy_s':120,'load_s':50,'copy_bytes_per_s':1e8,'offloaded_layers':10,'gpu_model_mib':20000.0,'rows':rows,'passed':len(rows),'summary':bench.summarize(rows)}
         bench.validate_report(json.dumps(r).encode())
         for field,value in [('device','cpu'),('offloaded_layers',0),('gpu_model_mib',0.0),('gpu_model_mib',None),('passed',7),('copy_s',0),('weights_source','huggingface'),('summary',[])]:
             with self.assertRaises(RuntimeError): bench.validate_report(json.dumps(r|{field:value}).encode())
+        last=len(rows)-1; self.assertEqual(rows[last]['mode'],'think')
+        def changed(i,**fields): return r|{'rows':[row|fields if n==i else row for n,row in enumerate(rows)]}
+        for i,fields in ((0,{'thinking_tokens':5}),(last,{'thinking_tokens':0}),(last,{'thinking_tokens':bench.THINK_TOKENS+1}),(last,{'thinking_closed':False}),(last,{'thinking_stop':'limit'}),
+                         (last,{'template':rows[0]['template']}),(0,{'template':rows[last]['template']}),(last,{'mode':'schema'})):
+            with self.subTest(i=i,fields=fields),self.assertRaises(RuntimeError): bench.validate_report(json.dumps(changed(i,**fields)).encode())
+        # A reasoning cut at its cap is a measured failure, not a broken run.
+        cut={k:v for k,v in rows[last].items() if k in ('id','mode','repeat','template','thinking_s')}|{'response':'','stop_type':None,'token_limited':True,'thinking_closed':False,'thinking_stop':'limit','thinking_tokens':bench.THINK_TOKENS}|bench.grade(bench.TASKS[-1],'')
+        short=rows[:-1]+[cut]; fixed=r|{'rows':short,'passed':len(rows)-1,'summary':bench.summarize(short)}
+        bench.validate_report(json.dumps(fixed).encode()); self.assertEqual(fixed['summary'][-1]['thinking_unfinished'],1)
+        with self.assertRaises(RuntimeError): bench.validate_report(json.dumps(fixed|{'rows':rows[:-1]+[cut|{'response':'[]'}]}).encode())
         r['rows'][0]['correct']=0
         with self.assertRaises(RuntimeError): bench.validate_report(json.dumps(r).encode())
 
@@ -224,7 +285,7 @@ class Telemetry(unittest.TestCase):
         hardware={'gpu':'NVIDIA GeForce RTX 4090','vram_mib':24564,'vram_free_mib':24100,'driver':'580.1','ram_bytes':58*gb,'available_bytes':55*gb,'disk_bytes':200*10**9,'cpus':16}
         def answer(task,mode,repeat):
             time.sleep(.002); text=json.dumps(task['expected'])
-            return dict(id=task['id'],mode=mode,repeat=repeat,response=text,**bench.grade(task,text),ttft_s=.1,elapsed_s=1,prompt_tokens=100,cache_tokens=0,output_tokens=20,decode_tps=40,prompt_tps=300,stop_type='eos',token_limited=False,template=bench.template_evidence(task['prompt'],task))
+            return row_of(task,mode,repeat,text)
         class Server:
             pid=os.getpid()
             def terminate(self): pass

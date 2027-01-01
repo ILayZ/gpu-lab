@@ -40,6 +40,7 @@ def fakes(work):
     tool=work/'bin'; tool.mkdir(); smi=tool/'nvidia-smi'; smi.write_text(SMI); smi.chmod(smi.stat().st_mode|stat.S_IXUSR)
     tiny=bench.PINS['rehearsal']; pins=bench.PINS|{'weights':{'rehearsal.gguf':[tiny['bytes'],tiny['sha256']]}}
     real_install,real_args,real_run,real_read=bench.install_binary,bench.server_args,subprocess.run,Path.read_text
+    template=bench.real_template(bench.HERE/'work')
     volume=work/'volume'; stage_volume(pins,volume,tiny['url'])
     # Reuse the exact archive already fetched/verified by the CPU preflight.
     rc=bench.runtime_cache();source=bench.HERE/'work'/rc.ASSET_NAME
@@ -70,7 +71,7 @@ def fakes(work):
     with patch.dict(bench.os.environ,PATH=f"{tool}:{bench.os.environ['PATH']}"),\
          patch.object(bench,'PINS',pins),patch.object(bench,'VOLUME',volume),\
          patch.object(bench,'install_binary',install),\
-         patch.object(bench,'server_args',lambda exe,model:real_args(exe,model)+['--override-kv','llama.context_length=int:4096']),\
+         patch.object(bench,'server_args',lambda exe,model:real_args(exe,model)+['--override-kv','llama.context_length=int:'+str(bench.CONTEXT),'--chat-template-file',str(template)]),\
          patch.object(bench,'gpu_offload',lambda text:(1,1.0)),\
          patch.object(bench.subprocess,'run',run),\
          patch.object(bench.shutil,'disk_usage',lambda path:type('Disk',(),{'free':200*10**9})()),\
@@ -82,12 +83,14 @@ def fakes(work):
 def main():
     with tempfile.TemporaryDirectory() as d:
         work=Path(d)
-        with patch.multiple(bench,RESULTS=work/'results',WORK=work/'work',LOCAL_VOLUME=str(work.resolve())),fakes(work):
+        with patch.multiple(bench,RESULTS=work/'results',WORK=work/'work',LOCAL_VOLUME=str(work.resolve())),bench.toy_thinking(),fakes(work):
             with bench.recorded(): bench.run(1200,runtime_cached=True)
             report=bench.validate_directory(bench.RESULTS)
             bench.validate_runtime_result(bench.RESULTS,report)
+            thoughts=[json.loads(x) for x in (bench.RESULTS/'thinking.jsonl').read_text().splitlines()]
             events=[json.loads(x) for x in (bench.RESULTS/'events.jsonl').read_text().splitlines()]
-    bench.require(all(r['schema_ok'] for r in report['rows'] if r['mode']=='schema'),'structured output did not follow its schema')
+    bench.require(all(r['schema_ok'] for r in report['rows'] if r['mode']=='schema' or r['mode']=='think' and r['thinking_closed']),'structured output did not follow its schema')
+    bench.require(any(t['closed'] for t in thoughts) and len(thoughts)==sum(r['mode']=='think' for r in report['rows']),'reasoning was not recorded')
     kinds={e['event'] for e in events}
     bench.require({'gpu','host','copied','runtime_cached','fetched','answer','samples','score','finished'}<=kinds,'missing events: '+str(kinds))
     print(f"rehearsal of run(): {len(report['rows'])} answers, {len(events)} events, controller validator accepted")
