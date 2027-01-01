@@ -36,10 +36,12 @@ MAX_THINK_STREAM=32*1024**2  # every streamed token repeats its timings
 MAX_OUTPUT_CHARS=16000
 OUT_TOKENS=512
 # Mode 'think': the reasoning has its own cap, the answer after it keeps OUT_TOKENS.
-# 24 tasks at the cap and the measured 145 tokens/s take 34 min, which fits the
-# hour even after the slowest allowed copy.
+# All 24 tasks at the cap and the measured 145 tokens/s take 34 min. That fits
+# after a normal start; after the slowest allowed one the last tasks may not get
+# their turn, and the report then says how many were done.
 THINK_TOKENS=12288
 THINK_LIMIT_S=240  # one reasoning, wall clock
+MAX_THINK_FILE=16*1024**2
 THINK_END='</think>'
 # The model card's sampling for thinking; it repeats itself at temperature 0.
 THINK_SAMPLING={'temperature':1.0,'top_p':.95,'top_k':20,'min_p':0.0}
@@ -406,18 +408,24 @@ def plan():
     return short+[(task,'think',0) for task in TASKS if passes(task,'think')]
 
 
+def time_for(mode, left):
+    """The longest this step may take, plus the time to save the results."""
+    return left>CALL_LIMIT_S+40+(THINK_LIMIT_S if mode=='think' else 0)
+
+
 def summarize(rows):
     """Per rule and mode; guess_items is what always giving the most common label scores."""
     out=[]; rules={}
     for task in TASKS: rules.setdefault((task['set'],task['rule']),[]).append(task)
     for (group,rule),tasks in rules.items():
-        ids={task['id'] for task in tasks}; labels=[x for task in tasks for x in task['expected']]
+        wanted={task['id']:task['expected'] for task in tasks}; labels=[x for task in tasks for x in task['expected']]
+        common=max(dict.fromkeys(labels),key=labels.count)
         for mode in MODES:
-            mine=[r for r in rows if r['mode']==mode and r['id'] in ids]
+            mine=[r for r in rows if r['mode']==mode and r['id'] in wanted]
             if not passes(tasks[0],mode): continue
-            out.append({'set':group,'rule':rule,'mode':mode,'answers':len(mine),**{k:sum(r[k] for r in mine) for k in ('format_ok','schema_ok','answer_found','pass')},
-                        'limit_answers':sum(r['token_limited'] for r in mine),'completed_answers':sum(not r['token_limited'] for r in mine),
-                        'correct_items':sum(r['correct'] for r in mine),'items':sum(r['total'] for r in mine),'guess_items':max(map(labels.count,labels))*passes(tasks[0],mode),
+            out.append({'set':group,'rule':rule,'mode':mode,'planned':len(tasks)*passes(tasks[0],mode),'answers':len(mine),**{k:sum(r[k] for r in mine) for k in ('format_ok','schema_ok','answer_found','pass')},
+                        'limit_answers':sum(r['token_limited'] for r in mine),'completed_answers':sum(r['thinking_closed'] and not r['token_limited'] for r in mine),
+                        'correct_items':sum(r['correct'] for r in mine),'items':sum(r['total'] for r in mine),'guess_items':sum(wanted[r['id']].count(common) for r in mine),
                         'thinking_tokens':sum(r['thinking_tokens'] for r in mine),'thinking_unfinished':sum(not r['thinking_closed'] for r in mine)})
     return out
 
@@ -542,11 +550,21 @@ def check_thinking(row):
     if stop!='word': require(row['response']=='' and row.get('stop_type') is None and row['token_limited']==(stop=='limit'),'answer after an unfinished reasoning')
 
 
+def check_thoughts(path, rows):
+    """The file with the reasoning texts belongs to exactly these rows."""
+    require(path.is_file() and path.stat().st_size<=MAX_THINK_FILE,'reasoning file missing or too large')
+    saved=[json.loads(x) for x in path.read_text().splitlines()]
+    require(all(isinstance(t.get('text'),str) for t in saved) and [(t.get('id'),t.get('closed'),t.get('stop_type')) for t in saved]==
+            [(r['id'],r['thinking_closed'],r['thinking_stop']) for r in rows if r['mode']=='think'],'reasoning file does not match the report')
+
+
 def validate_report(raw):
     require(len(raw)<=MAX_REPORT,'oversized report')
     r=json.loads(raw); required={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':CONTEXT,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume','benchmark_protocol':BENCH_PROTOCOL,'output_token_cap':OUT_TOKENS,'thinking_token_cap':THINK_TOKENS}
     require(all(r.get(k)==v for k,v in required.items()),'report identity mismatch')
-    rows=r['rows']; wanted=plan(); require(len(rows)==len(wanted),'incomplete benchmark')
+    rows=r['rows']; wanted=plan(); short=sum(mode!='think' for _,mode,_ in wanted)
+    # Only the reasoning, which comes last, may run out of time, and the report must say so.
+    require(short<len(rows)<=len(wanted) and r.get('thinking')=={'planned':len(wanted)-short,'done':len(rows)-short},'incomplete benchmark')
     for row,(task,mode,repeat) in zip(rows,wanted):
         require((row['id'],row['mode'],row['repeat'])==(task['id'],mode,repeat),'row order mismatch')
         got=grade(task,row['response']); require(all(type(row[k]) is type(v) and row[k]==v for k,v in got.items()),'score mismatch')
@@ -584,6 +602,7 @@ def validate_directory(dest):
     with (dest/'gpu.csv').open() as f:
         rows=list(csv.DictReader(f))
     require(any(r['gpu_memory_mib'] for r in rows),'missing GPU samples')
+    check_thoughts(dest/'thinking.jsonl',report['rows'])
     events=[json.loads(x) for x in (dest/'events.jsonl').read_text().splitlines()]
     require([e['stage'] for e in events if e['event']=='stage']==STAGES and events[-1]['event']=='finished' and sum(e['event']=='answer' for e in events)==len(report['rows']),'incomplete timeline')
     return report
@@ -694,10 +713,14 @@ def run(seconds,runtime_cached=False):
             stage('inference',load_s=round(load_s,3),offloaded_layers=layers,gpu_model_mib=gpu_mib)
             rows=[]
             for task,mode,repeat in plan():
-                require(deadline-time.monotonic()>CALL_LIMIT_S+40+(THINK_LIMIT_S if mode=='think' else 0),'benchmark deadline reached')
+                if not time_for(mode,deadline-time.monotonic()):
+                    require(mode=='think' and rows[-1]['mode']=='think','benchmark deadline reached')
+                    break
                 rows.append(complete(task,mode,repeat))
                 event('answer',**rows[-1])  # kept if a later answer fails
-            report={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':CONTEXT,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume','runtime_source':'volume' if runtime_cached else 'github','benchmark_protocol':BENCH_PROTOCOL,'output_token_cap':OUT_TOKENS,'thinking_token_cap':THINK_TOKENS,'copy_s':copy_s,'load_s':load_s,'copy_bytes_per_s':rate,'offloaded_layers':layers,'gpu_model_mib':gpu_mib,'rows':rows,'passed':sum(x['pass'] for x in rows),'summary':summarize(rows)}
+            thinking={'planned':sum(mode=='think' for _,mode,_ in plan()),'done':sum(r['mode']=='think' for r in rows)}
+            event('thinking',**thinking)
+            report={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':CONTEXT,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume','runtime_source':'volume' if runtime_cached else 'github','benchmark_protocol':BENCH_PROTOCOL,'output_token_cap':OUT_TOKENS,'thinking_token_cap':THINK_TOKENS,'copy_s':copy_s,'load_s':load_s,'copy_bytes_per_s':rate,'offloaded_layers':layers,'gpu_model_mib':gpu_mib,'thinking':thinking,'rows':rows,'passed':sum(x['pass'] for x in rows),'summary':summarize(rows)}
             for row in report['summary']: event('score',**row)
             validate_report(json.dumps(report).encode()); atomic_json(RESULTS/'qwen-report.json',report)
         finally:
