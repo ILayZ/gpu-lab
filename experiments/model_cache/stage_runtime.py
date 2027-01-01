@@ -14,16 +14,40 @@ DOWNLOAD_LIMIT=8*60
 
 def require(ok,msg):rc.require(ok,msg)
 
-def approved_context(environ):
+def safe_error(e):
+    if type(e) is rc.ValidationFailure or type(e) is InventoryPending:
+        return str(e)[:512]
+    if type(e) is s.HTTPFailure:
+        status=e.status if type(e.status) is int and 100<=e.status<=599 else "unknown"
+        reason=e.reason if isinstance(e.reason,str) and e.reason in ("route_missing","volume_not_found") else "unclassified"
+        return f"HTTPFailure: HTTP {status} ({reason})"
+    return type(e).__name__[:80]
+
+def inventory_error(reason,page,reference):
+    entries=[]
+    for item in page["files"][:5]:
+        if isinstance(item,dict):
+            size=item.get("size")
+            entries.append({"name":item.get("name"),"size":size if type(size) is int and 0<=size<=rc.WEIGHT_STORED+rc.ASSET_BYTES+65536 else None})
+        else:entries.append(None)
+    entries += [{"name":item if isinstance(item,str) else None,"size":None} for item in page["folders"][:5]]
+    return rc.ValidationFailure(reason + "; files=" + str(len(page["files"])) +
+               " folders=" + str(len(page["folders"])) + "; " +
+               cache.describe_entries(entries,reference)[:300])
+
+
+def approved_context(environ,action="append"):
+    workflow="qwen4-runtime-cache-preflight.yml" if action=="preflight" else "qwen4-runtime-cache.yml"
+    confirmation=rc.CONFIRM_PREFLIGHT if action=="preflight" else rc.CONFIRM_APPEND
     require(environ.get("GITHUB_REPOSITORY")=="ILayZ/gpu-lab" and
             environ.get("GITHUB_REF")=="refs/heads/main" and
-            environ.get("GITHUB_WORKFLOW_REF")=="ILayZ/gpu-lab/.github/workflows/qwen4-runtime-cache.yml@refs/heads/main" and
+            environ.get("GITHUB_WORKFLOW_REF")==f"ILayZ/gpu-lab/.github/workflows/{workflow}@refs/heads/main" and
             environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch" and
             environ.get("GITHUB_ACTOR")=="ILayZ" and environ.get("GITHUB_ACTOR_ID")=="23453629" and
             environ.get("GITHUB_TRIGGERING_ACTOR")=="ILayZ" and environ.get("GITHUB_RUN_ATTEMPT")=="1",
             "protected first owner dispatch only")
     require(environ.get("VOLUME_ID")==rc.VOLUME_ID and environ.get("SOURCE_RUN")==rc.SOURCE_RUN and
-            environ.get("CONFIRM")==rc.CONFIRM_APPEND,"exact pilot confirmation required")
+            environ.get("CONFIRM")==confirmation,"exact pilot confirmation required")
     run=environ.get("GITHUB_RUN_ID","")
     require(re.fullmatch(r"[1-9][0-9]{0,19}",run) is not None,"invalid runtime run")
     return run
@@ -122,18 +146,21 @@ def verify_inventory(read,wanted,deadline=None):
             relative=name[len(prefix):] if name.startswith(prefix) else ""
             if "/" in relative:observed_children.add(prefix+relative.split("/",1)[0]+"/")
         for raw in page["folders"]:
-            folder=normalize_folder(raw,prefix,wanted)
-            require(folder not in folders,"duplicate inventory folder")
+            try:folder=normalize_folder(raw,prefix,wanted)
+            except rc.ValidationFailure as e:raise inventory_error(str(e),page,rc.WEIGHT_MANIFEST) from None
+            if folder in folders:raise inventory_error("duplicate inventory folder",page,rc.WEIGHT_MANIFEST)
             folders.add(folder);observe(folder)
         for obj in page["files"]:
-            require(isinstance(obj,dict) and isinstance(obj.get("name"),str) and
-                    type(obj.get("size")) is int and obj["size"]>=0,"invalid inventory entry")
+            if not (isinstance(obj,dict) and isinstance(obj.get("name"),str) and
+                    type(obj.get("size")) is int and obj["size"]>=0):
+                raise inventory_error("invalid inventory entry",page,rc.WEIGHT_MANIFEST)
             name=obj["name"]
-            require(name not in names,"duplicate inventory file");names.add(name)
+            if name in names:raise inventory_error("duplicate inventory file",page,rc.WEIGHT_MANIFEST)
+            names.add(name)
             if permitted_directory(name,wanted) and obj["size"]==0 and (name.startswith(prefix) or prefix.startswith(name)):
                 observe(name);continue
-            require(name.startswith(prefix) and name in wanted and obj["size"]==wanted[name],
-                    "unexpected object or wrong size")
+            if not (name.startswith(prefix) and name in wanted and obj["size"]==wanted[name]):
+                raise inventory_error("unexpected object or wrong size",page,rc.WEIGHT_MANIFEST)
             seen.add(name);observe(name)
         children={prefix+p[len(prefix):].split("/",1)[0]+"/" for p in wanted
                   if p.startswith(prefix) and "/" in p[len(prefix):]}
@@ -180,6 +207,17 @@ class Marker:
     size: int
     digest: str
 
+def preflight(read,pins,weight,deadline):
+    require(isinstance(read,s.Key) and read.role=="read","wrong inventory credential role")
+    rc.verify_weight_receipt(weight,pins,cache,rc.SOURCE_RUN,rc.VOLUME_ID)
+    rc.aggregate(pins)
+    identity(read,weight,deadline)
+    require(s.verify_tariff()==float(rc.RATE),"tariff changed")
+    wanted=rc.expected_weight_files(pins,cache)
+    verify_inventory(read,wanted,deadline)
+    identity(read,weight,deadline)
+    return wanted
+
 def append(upload,read,run,archive,pins,weight):
     import io
     # Nothing from untrusted receipt controls URL, path, source, volume or expiry.
@@ -192,10 +230,7 @@ def append(upload,read,run,archive,pins,weight):
         obj=rc.runtime_object(pins); marker=rc.manifest_bytes(pins)
         deadline=time.monotonic()+UPLOAD_LIMIT
         check_file(archive,obj,deadline) # before any provider mutation
-        identity(read,weight,deadline); require(s.verify_tariff()==float(rc.RATE),"tariff changed")
-        wanted=rc.expected_weight_files(pins,cache)
-        verify_inventory(read,wanted,deadline) # runtime directory absent everywhere, no overwrite
-        identity(read,weight,deadline)
+        wanted=preflight(read,pins,weight,deadline) # same full check; runtime directory must be absent
         # Receipt written before the first potentially ambiguous POST.
         rec["state"]="asset_upload";s.write_receipt(rec,RECEIPT)
         with archive.open("rb") as f:upload_object(upload,obj,f,deadline)
@@ -209,7 +244,7 @@ def append(upload,read,run,archive,pins,weight):
         rec["state"]="ready";s.write_receipt(rec,RECEIPT)
         return rec
     except BaseException as e:
-        rec["failed_in"]=rec["state"];rec["state"]="failed";rec["error"]=type(e).__name__
+        rec["failed_in"]=rec["state"];rec["state"]="failed";rec["error"]=safe_error(e)
         # Never purge an existing volume after an append failure. Its original
         # sealed weights and expiry are preserved even if an incomplete runtime
         # object or marker may have been written.
@@ -218,10 +253,19 @@ def append(upload,read,run,archive,pins,weight):
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument("action",choices=("download","append"))
-    parser.add_argument("--archive",required=True,type=Path)
+    parser.add_argument("action",choices=("download","append","preflight"))
+    parser.add_argument("--archive",type=Path)
     args=parser.parse_args()
-    run=approved_context(os.environ);pins=json.loads(PINS.read_text(),object_pairs_hook=cache.unique_pairs)
+    run=approved_context(os.environ,args.action);pins=json.loads(PINS.read_text(),object_pairs_hook=cache.unique_pairs)
+    if args.action=="preflight":
+        require(args.archive is None,"archive forbidden in read-only preflight")
+        require(not any(os.environ.get(k) for k in (s.RENTAL_KEY,s.MANAGE_KEY,s.UPLOAD_KEY)),"unexpected credential")
+        read=s.Key("read",os.environ.get(s.READ_KEY))
+        weight=rc.read_bounded_json(WEIGHT_RECEIPT,cache)
+        wanted=preflight(read,pins,weight,time.monotonic()+120)
+        print(f"Runtime preflight passed: {len(wanted)} exact existing files, detached, unchanged expiry/tariff; no writes")
+        return
+    require(args.archive is not None,"archive required")
     # No provider keys are permitted during public download.
     if args.action=="download":
         require(not any(os.environ.get(k) for k in s.SECRETS),"provider key in public download")
@@ -237,5 +281,5 @@ def main():
 if __name__=="__main__":
     try:main()
     except Exception as e:
-        print("Runtime cache refused:",type(e).__name__,"preserve the existing volume; inspect the bounded receipt",file=sys.stderr)
+        print("Runtime cache refused:",safe_error(e),"preserve the existing volume; inspect the bounded receipt",file=sys.stderr)
         sys.exit(1)
