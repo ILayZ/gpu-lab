@@ -54,6 +54,15 @@ def image(*without):
     return reply
 
 
+def node_quote(price=.35,**changes):
+    """Fake GET /executors/{id}/quote with a complete allocation."""
+    def reply(path,**kwargs):
+        return {'executor_id':path.split('/')[2],'gpu_count':1,'hours':1,'price_per_hour':price,'total_usd':price,
+                'lines':[{'item':'compute','unit':'hour','rate_usd':price,'quantity':1,'amount_usd':price}],
+                'allocation':{'share':1.0,'ram_gb':55,'local_volume_gb':100,'storage_gb':100}}|changes
+    return reply
+
+
 NODE_IMAGE={'mode':'provider_reports_cached_template','image_bytes':6491891139}
 READY={'cache':{'state':'receipt_and_sizes_match','source_run':'123','bytes':32897838496}}
 
@@ -66,6 +75,7 @@ def with_cache(replies):
         elif path=='/pods' and state['pods']: state['pods']=False; return cache(path)
         if path.startswith('/volumes'): return cache(path)
         if path.startswith('/executors/de'): return image()(path)
+        if '/quote?' in path: return node_quote()(path)
         return next(rest)
     return reply
 
@@ -219,7 +229,9 @@ class QwenSelection(unittest.TestCase):
     def test_provider_quote_is_explained_without_identifiers(self):
         a,b,c,d=(f'00000000-0000-4000-8000-{i:012d}' for i in range(4))
         tmp=tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup); path=Path(tmp.name)/'receipt.json'
-        feed={'count':3,'nodes':[self.node|{'id':a},self.node|{'id':b,'tier':'spot'},self.node|{'id':c,'gpu_count':2}]}
+        # Spot still goes through the provider's dry run.
+        spot=patch.object(job,'TARGET_TIER','spot'); spot.start(); self.addCleanup(spot.stop)
+        feed={'count':3,'nodes':[self.node|{'id':a,'tier':'spot'},self.node|{'id':b},self.node|{'id':c,'tier':'spot','gpu_count':2}]}
         def reply(node,*more):
             return {'success':True,'dry_run':True,'pod_id':None,'selected_executor':{'id':node},'price_per_hour':.3,
                     'alternatives_considered':[{'id':x,'price_per_hour':.3} for x in more]}
@@ -231,6 +243,42 @@ class QwenSelection(unittest.TestCase):
         self.assertIn('Provider quote summary:',text); self.assertNotIn('00000000-0000',text)
         with patch.object(job,'api',side_effect=with_cache([feed,reply(b,a),[]])),patch.object(job,'native_summary',side_effect=KeyError),patch('builtins.print'):
             self.assertEqual(job.select_live_offer('pub','123',1,set(),'key',dict(READY),path)['id'],a)
+
+    def test_every_secure_node_is_asked_directly(self):
+        ids=[f'00000000-0000-4000-8000-{i:012d}' for i in range(12)]
+        def select(images=image(),quotes=node_quote(),nodes=6,speed={}):
+            # Listed from the most expensive one; the cheapest is ids[0].
+            feed={'count':nodes,'nodes':[self.node|{'id':x,'price_per_gpu_hour':.2+i/100,'network_download_mbps':speed.get(x,300)} for i,x in enumerate(ids[:nodes])][::-1]}
+            def api(path,*args,**kwargs):
+                self.assertFalse(args,'only free GET requests')
+                return feed if path=='/public/v1/nodes' else quotes(path) if '/quote?' in path else [] if path=='/pods' else images(path)
+            receipt=dict(READY)
+            with patch.object(job,'api',side_effect=api) as calls,patch('builtins.print') as out:
+                try: chosen=job.select_live_offer('pub','123',1,set(),'key',receipt)['id']
+                except RuntimeError as err: chosen=str(err)
+            return chosen,receipt,[c.args[0] for c in calls.call_args_list],' '.join(str(a) for c in out.call_args_list for a in c.args)
+        priced=lambda path: node_quote(.2+ids.index(path.split('/')[2])/100)(path)
+        chosen,receipt,calls,log=select(quotes=priced)
+        self.assertEqual(chosen,ids[0]); self.assertEqual(sum('/quote?' in c for c in calls),6); self.assertTrue(receipt['cold_gate']['allow_paid_pod'])
+        self.assertEqual((receipt['image_preflight']['node'],receipt['exact_node_quote']['total_usd']),(ids[0],.2))
+        # Only the last one holds the image: three were not enough.
+        chosen,receipt,_,log=select(image(*ids[:5]),priced); self.assertEqual(chosen,ids[5])
+        asked=receipt['exact_node_quote_candidates']; self.assertEqual([x['status'] for x in asked],['rejected']*5+['usable'])
+        self.assertEqual(asked[0],{'candidate':1,'status':'rejected','phase':'image_cache','reason':'6.49GB template not verified cached; no rent','image':{'cached':False,'estimated_s':20,'slow_node':False,'expected_size':True}})
+        self.assertNotIn('00000000-0000',log)
+        # Nobody holds it, a bounded number of questions, and no gate without an image.
+        chosen,receipt,calls,_=select(image(*ids),priced,nodes=12); self.assertIn('no exact secure GPU quote',chosen); self.assertEqual(sum('/quote?' in c for c in calls),job.QWEN_NODES)
+        self.assertNotIn('cold_gate',receipt); self.assertNotIn('image_preflight',receipt)
+        # The gate refuses a slow cheapest node and the next one is taken.
+        self.assertEqual(select(quotes=priced)[0],ids[0])
+        with patch.object(job,'MIN_DOWN',10): chosen,receipt,_,_=select(quotes=priced,speed={ids[0]:20}); self.assertEqual((chosen,receipt['image_preflight']['node']),(ids[1],ids[1]))
+        with patch.object(job,'TARGET_MINUTES',30): self.assertRegex(select(quotes=priced)[0],'^cold transfer gate refused: .*; no rent$')
+        for change in ({'allocation':{'share':1.0,'ram_gb':53,'local_volume_gb':100,'storage_gb':100}},{'total_usd':.36},{'executor_id':VOLUME},{'lines':[]}):
+            with self.subTest(change=change): self.assertIn('no exact secure GPU quote',select(quotes=node_quote(**change))[0])
+
+    def test_provider_answer_about_the_image_is_recorded_as_known_fields_only(self):
+        self.assertEqual(job.image_answer({'is_cached_template':'PRIVATE','estimated_seconds':'PRIVATE','is_slow_machine':None,'docker_image_size':1,'note':'PRIVATE'}),{'cached':None,'estimated_s':None,'slow_node':None,'expected_size':False})
+        for bad in (None,[],'PRIVATE',{'estimated_seconds':float('nan')}): self.assertEqual(set(job.image_answer(bad).values()),{None,False})
 
     def test_image_must_already_be_on_the_node(self):
         offers=[self.node|{'id':f'00000000-0000-4000-8000-{i:012d}','selected_price':.3+i/100,'selected_tier':'secure'} for i in range(4)]; ids=[o['id'] for o in offers]
@@ -283,11 +331,11 @@ class QwenSelection(unittest.TestCase):
         self.assertIn("- 'experiments/gpulab/cold_gate.py'",(Path(job.__file__).parents[2]/'.github/workflows/qwen4-gpu.yml').read_text())
 
     def refused_rental(self,gate):
-        template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG); quote=test_job.SafetyTests().quote(); quote['price_per_hour']=.35
+        template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
         real=job.load_module
         def keygen(cmd,**kwargs): Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
         with tempfile.TemporaryDirectory() as d,patch.object(job,'RESULTS',Path(d)),patch.object(job,'checked_context',return_value=('123','key')),patch.object(job,'load_module',side_effect=lambda n,p:gate if n=='cold_gate' else real(n,p)),\
-             patch.object(job,'api',side_effect=with_cache([[template],[],{'count':1,'nodes':[self.node]},quote,[],[],[]])) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch('builtins.print'):
+             patch.object(job,'api',side_effect=with_cache([[template],[],{'count':1,'nodes':[self.node]},[],[],[]])) as api,patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch('builtins.print'):
             with self.assertRaisesRegex(RuntimeError,'cold transfer gate refused: .*; no rent'): job.main()
             receipt=json.loads((Path(d)/'controller.json').read_text())
         self.assertFalse([c for c in api.call_args_list if c.args[0].endswith('/rent')])
@@ -398,9 +446,8 @@ class QwenSelection(unittest.TestCase):
         row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status="RUNNING",rental_tier="secure",price=.35,volume={'id':VOLUME},
                  ssh_connect_cmd="ssh -p 40100 root@85.247.15.144",removal_scheduled_at=dt.datetime.now(dt.timezone.utc).isoformat())
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
-        quote=test_job.SafetyTests().quote();quote['price_per_hour']=.35
         pending=row|{"status":"PENDING","rental_tier":" ","price":None}
-        replies=[[template],[],{"count":1,"nodes":[self.node]},quote,[],{"success":True,"pod_id":pod},pending,{},pending,row,{},[],{"pod_id":pod,"removed":True}]
+        replies=[[template],[],{"count":1,"nodes":[self.node]},[],{"success":True,"pod_id":pod},pending,{},pending,row,{},[],{"pod_id":pod,"removed":True}]
         env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_CACHE_ACCOUNT_READ_KEY':'account-read','LIUM_API_KEY':'fake'}
         def fake_run(cmd,**kwargs):
             if cmd[0]=='ssh':
@@ -428,8 +475,7 @@ class QwenSelection(unittest.TestCase):
         pod="123e4567-e89b-12d3-a456-426614174000"; name=job.pod_name("123"); now=dt.datetime.now(dt.timezone.utc)
         row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status="PENDING",rental_tier=" ",price=None,pending_price=.36,price_change_effective_at=(now+dt.timedelta(minutes=40)).isoformat(),removal_scheduled_at=now.isoformat())
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
-        quote=test_job.SafetyTests().quote();quote['price_per_hour']=.35
-        replies=[[template],[],{"count":1,"nodes":[self.node]},quote,[],{"success":True,"pod_id":pod},row,{},row,{},[],{"pod_id":pod,"removed":True}]
+        replies=[[template],[],{"count":1,"nodes":[self.node]},[],{"success":True,"pod_id":pod},row,{},row,{},[],{"pod_id":pod,"removed":True}]
         env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_CACHE_ACCOUNT_READ_KEY':'account-read','LIUM_API_KEY':'fake'}
         def keygen(cmd,**kwargs):
             self.assertEqual(cmd[0],'ssh-keygen');Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
@@ -443,10 +489,9 @@ class QwenSelection(unittest.TestCase):
     def test_empty_tier_boot_expiry_and_missing_running_abort_without_ssh(self):
         pod="123e4567-e89b-12d3-a456-426614174000"; name=job.pod_name("123"); now=dt.datetime.now(dt.timezone.utc)
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
-        quote=test_job.SafetyTests().quote();quote['price_per_hour']=.35
         for state,value,price,error in [("PENDING"," ",.35,"boot failed or exceeded"),("RUNNING",None,.35,"rental_tier_mismatch"),("PENDING","unknown",.35,"rental_tier_mismatch"),("RUNNING","secure",None,"unexpected billed hourly rate")]:
             row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status=state,rental_tier=value,price=price,removal_scheduled_at=now.isoformat())
-            replies=[[template],[],{"count":1,"nodes":[self.node]},quote,[],{"success":True,"pod_id":pod},row,{},row,{},[],{"pod_id":pod,"removed":True}]
+            replies=[[template],[],{"count":1,"nodes":[self.node]},[],{"success":True,"pod_id":pod},row,{},row,{},[],{"pod_id":pod,"removed":True}]
             env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_CACHE_ACCOUNT_READ_KEY':'account-read','LIUM_API_KEY':'fake'}
             def keygen(cmd,**kwargs):
                 self.assertEqual(cmd[0],'ssh-keygen');Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')

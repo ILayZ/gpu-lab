@@ -43,9 +43,9 @@ Fresh public + native quote: one RTX 4090 exactly 24GB, ≥55GB catalogue CPU RA
 
 No automatic continuation or second rental. Results: per-shard copy seconds+SHA, hardware resource and GPU/CPU/memory samples, pinned binary version, load latency, per-request TTFT/total/decode/prompt rates and token counts, decision score, log and local SHA manifest. Failed transfer/inference preserves partial telemetry before exact removal; upload follows removal on the runner, so not an independently durable pre-DELETE receipt. Actual GPU inference unavailable until separately authorized; free CPU preflight checks pinned release CLI and one small metadata shard only.
 
-**Before a rental.** Two free checks follow the provider's quote, also in `quote only`:
+**Before a rental.** For `secure`, up to ten catalogue nodes are asked one by one for an exact price and allocation, cheapest first, as for BiRefNet; `spot` still uses the provider's dry run. Free quote 53135032824 showed why: the dry run offered two usable nodes of six, neither confirmed the image, and the answer was not recorded. The exact quote does not mention the volume, so only the rent request shows whether a node accepts it. Two free checks follow, also in `quote only`:
 
-1. The 6.49 GB image must already be on the node (`verify_cached_image`, the provider's own estimate, no guarantee). Up to three nodes are asked, cheapest first. The boot limit is therefore 8 minutes, not 15.
+1. The 6.49 GB image must already be on the node (`verify_cached_image`, the provider's own estimate, no guarantee). A refusal is recorded with its known fields (`cached`, `estimated_s`, `slow_node`), without node IDs. The boot limit is therefore 8 minutes, not 15.
 2. `experiments/gpulab/cold_gate.py` adds up everything the paid hour has to move. The volume has not been measured, so its full copy limit counts:
 
 | Stage | Seconds |
