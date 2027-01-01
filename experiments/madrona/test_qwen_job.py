@@ -82,7 +82,7 @@ def with_cache(replies):
 
 class QwenSelection(unittest.TestCase):
     def setUp(self):
-        names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN')
+        names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN','RUNTIME_SOURCE_RUN')
         restore=patch.multiple(job,**{n:getattr(job,n) for n in names});restore.start();self.addCleanup(restore.stop)
         with patch.dict(os.environ,{'QWEN_TIER':'secure','QWEN_MINUTES':'60','QWEN_VOLUME':VOLUME,'QWEN_SOURCE_RUN':'123'},clear=True):job.configure_qwen()
         # A receipt outside the repository; everything else keeps the real folder.
@@ -547,5 +547,135 @@ class QwenSelection(unittest.TestCase):
                     self.assertEqual(len([c for c in api.call_args_list if c.args[0].endswith('/rent')]),1)
                     self.assertTrue(any(c.args[:2]==(f'/pods/{pod}?expected_name={name}','DELETE') for c in api.call_args_list))
 
+
+class RuntimePilot(unittest.TestCase):
+    def setUp(self):
+        names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN','RUNTIME_SOURCE_RUN')
+        restore=patch.multiple(job,**{n:getattr(job,n) for n in names});restore.start();self.addCleanup(restore.stop)
+        self.rc=job.load_module("rt_contract",job.HERE.parent/"model_cache/runtime_cache.py")
+        self.cache=job.load_module("model_cache",job.HERE.parent/"model_cache/cache.py")
+        self.pins=json.loads((job.HERE.parent/"qwen4/pins.json").read_text())
+        self.run="53148463957"
+    def env(self):
+        return {"QWEN_TIER":"secure","QWEN_MINUTES":"60","QWEN_VOLUME":self.rc.VOLUME_ID,
+                "QWEN_SOURCE_RUN":self.rc.SOURCE_RUN,"QWEN_RUNTIME_SOURCE_RUN":self.run}
+    def weight(self):
+        rc=self.rc; plan=self.cache.manifest(self.cache.read_plan(self.pins))
+        return {"name":rc.VOLUME_NAME,"description":rc.DESCRIPTION,"source_run":rc.SOURCE_RUN,"state":"ready",
+                "volume_id":rc.VOLUME_ID,"requested_at":rc.REQUESTED_AT,"created_at":rc.CREATED_AT,
+                "expires_at":rc.EXPIRES_AT,"manifest_path":rc.WEIGHT_MANIFEST,"manifest_sha256":rc.WEIGHT_SHA,
+                "total_bytes":rc.WEIGHT_TOTAL,"stored_bytes":rc.WEIGHT_STORED,
+                "max_cost_usd":.08,"new_volume_gb_hour_price_usd":float(rc.RATE),
+                "objects":[{k:o[k] for k in ("path","bytes","sha256")} for o in plan["objects"]]}
+    def test_pilot_configuration_requires_runtime_run_and_binds_confirmation(self):
+        for changes in ({"QWEN_RUNTIME_SOURCE_RUN":""},{"QWEN_RUNTIME_SOURCE_RUN":"../bad"},{"QWEN_RUNTIME_SOURCE_RUN":"1234567890"},
+                        {"QWEN_SOURCE_RUN":"123"},{"QWEN_VOLUME":VOLUME}):
+            with self.subTest(changes=changes),patch.dict(os.environ,self.env()|changes,clear=True),self.assertRaises(SystemExit):
+                job.configure_qwen()
+        with patch.dict(os.environ,self.env(),clear=True):job.configure_qwen()
+        self.assertEqual(job.RUN_MODE,"cuda-cache")
+        self.assertTrue(job.CONFIRM.endswith("runtime cache run "+self.run))
+        self.assertTrue(job.QUOTE_CONFIRM.endswith("runtime cache run "+self.run))
+        self.assertIn("../model_cache/runtime_cache.py",job.PACKAGE_FILES)
+        self.assertTrue(all((job.HERE/p).is_file() for p in job.PACKAGE_FILES))
+    def test_verified_runtime_receipt_and_exact_listing(self):
+        with patch.dict(os.environ,self.env(),clear=True):job.configure_qwen()
+        rc=self.rc;receipt=rc.receipt_fields(self.pins,self.run)|{"state":"ready"}
+        files=[{"name":rc.RUNTIME_ROOT,"size":0},{"name":rc.ASSET_PATH,"size":rc.ASSET_BYTES},
+               {"name":rc.MANIFEST_PATH,"size":len(rc.manifest_bytes(self.pins))}]
+        page={"files":files,"folders":[],"next_cursor":None}
+        weight=self.weight()
+        def load(name,path):return rc if name=="runtime_cache" else self.cache
+        with patch.object(job,"load_module",side_effect=load),patch.object(rc,"read_bounded_json",return_value=receipt):
+            out={"cache":{}}
+            with patch.object(job,"api",return_value=page) as api:job.verify_runtime_cache("account-read",out,weight)
+            self.assertEqual(out["cache"]["runtime"]["sha256"],rc.ASSET_SHA)
+            self.assertEqual(out["cache"]["runtime"]["source_run"],self.run)
+            self.assertEqual(api.call_args.kwargs["key"],"account-read")
+            for bad in (page|{"files":files[:2]},page|{"files":files+[files[-1]]},
+                        page|{"folders":["foreign/"]},page|{"next_cursor":"more"},
+                        page|{"files":[files[0],files[1]|{"size":rc.ASSET_BYTES-1},files[2]]}):
+                with self.subTest(bad=bad),patch.object(job,"api",return_value=bad),self.assertRaises(RuntimeError):
+                    job.verify_runtime_cache("account-read",{"cache":{}},weight)
+        with patch.object(job,"load_module",side_effect=load),patch.object(rc,"read_bounded_json",return_value=receipt|{"state":"failed"}),patch.object(job,"api") as api,self.assertRaises(RuntimeError):
+            job.verify_runtime_cache("account-read",{"cache":{}},weight)
+        api.assert_not_called()
+
+
+    def gate_fixture(self,offer):
+        rc=self.rc
+        return {"cache":{"state":"receipt_and_sizes_match","source_run":rc.SOURCE_RUN,"bytes":32_897_838_496,
+                         "manifest_sha256":rc.WEIGHT_SHA,
+                         "runtime":{"state":"receipt_and_sizes_match","source_run":self.run,"volume_id":rc.VOLUME_ID,
+                                    "weight_source_run":rc.SOURCE_RUN,"weight_manifest_sha256":rc.WEIGHT_SHA,
+                                    "bytes":rc.ASSET_BYTES,"sha256":rc.ASSET_SHA,
+                                    "manifest_sha256":hashlib.sha256(rc.manifest_bytes(self.pins)).hexdigest(),
+                                    "checked_utc":dt.datetime.now(dt.timezone.utc).isoformat()}},
+                "image_preflight":NODE_IMAGE|{"node":offer["id"],"template":job.TEMPLATE,"tag":job.TAG,
+                                              "checked_utc":dt.datetime.now(dt.timezone.utc).isoformat()}}
+    def offer(self):
+        return test_job.SafetyTests().node()|{"tier":"secure","selected_tier":"secure","selected_price":.35,
+                                               "price_per_gpu_hour":.35,"ram_gb":55,"disk_free_gb":100,
+                                               "network_download_mbps":300,"gpu_count":1,"gpu_driver":"595.58.03"}
+    def test_runtime_volume_gate_exact_bytes_and_full_copy_reserve(self):
+        with patch.dict(os.environ,self.env(),clear=True):job.configure_qwen()
+        offer=self.offer();receipt=self.gate_fixture(offer)
+        manifest=job.cold_manifest(offer,receipt)
+        dep=[a for a in manifest["artifacts"] if a["kind"]=="dependency"]
+        self.assertEqual(len(dep),1);self.assertEqual(dep[0]["source"],"volume")
+        self.assertIs(dep[0]["proof"]["verified"],True)
+        self.assertEqual(dep[0]["bytes"],self.rc.ASSET_BYTES)
+        self.assertEqual(dep[0]["sha256"],self.rc.ASSET_SHA)
+        self.assertEqual(manifest["volume_trial"]["hard_cap_seconds"],660)
+        with patch("builtins.print"):job.cold_gate(offer|{"network_download_mbps":None},receipt)
+        report=receipt["cold_gate"]
+        self.assertEqual(report["bytes_by_source"],{"cold":0,"volume":32_897_838_496+244_927_963,"local":0,"provider_free":0})
+        self.assertEqual(report["paid_transfer_budget_seconds"],660)
+        self.assertEqual(report["reserve_seconds"],480+60+180+300+600)
+        self.assertEqual(report["paid_transfer_budget_seconds"]+report["reserve_seconds"],2280)
+        with patch.object(job,"TARGET_MINUTES",30),patch("builtins.print"),self.assertRaisesRegex(RuntimeError,"paid_transfer_plus_reserve_exceeds_target"):
+            job.cold_gate(offer,receipt)
+    def test_runtime_gate_rejects_moved_stale_or_missing_proof_no_cold_fallback(self):
+        with patch.dict(os.environ,self.env(),clear=True):job.configure_qwen()
+        offer=self.offer();ago=lambda t:(dt.datetime.now(dt.timezone.utc)-dt.timedelta(seconds=t)).isoformat()
+        baseline=self.gate_fixture(offer)
+        for changes in (None,{"source_run":"999"},{"volume_id":VOLUME},{"weight_source_run":"999"},
+                        {"weight_manifest_sha256":"a"*64},{"bytes":1},{"sha256":"a"*64},
+                        {"manifest_sha256":"a"*64},{"state":"failed"},{"checked_utc":ago(181)},
+                        {"checked_utc":ago(-1)}):
+            with self.subTest(changes=changes):
+                receipt=self.gate_fixture(offer)
+                if changes is None:del receipt["cache"]["runtime"]
+                else:receipt["cache"]["runtime"].update(changes)
+                manifest=job.cold_manifest(offer,receipt);dep=[a for a in manifest["artifacts"] if a["kind"]=="dependency"][0]
+                self.assertEqual(dep["source"],"volume");self.assertIs(dep["proof"]["verified"],False)
+                with patch("builtins.print"),self.assertRaisesRegex(RuntimeError,"verified_source_evidence_missing"):
+                    job.cold_gate(offer,receipt)
+        for change in (None,{"node":VOLUME},{"template":VOLUME},{"checked_utc":ago(181)}):
+            receipt=self.gate_fixture(offer)
+            if change is None:del receipt["image_preflight"]
+            else:receipt["image_preflight"].update(change)
+            with self.subTest(change=change),patch("builtins.print"),self.assertRaisesRegex(RuntimeError,"inventory_categories_unaccounted"):
+                job.cold_gate(offer,receipt)
+        with patch.object(job,"RUNTIME_SOURCE_RUN",None),patch("builtins.print"),self.assertRaisesRegex(RuntimeError,"verified_source_evidence_missing"):
+            job.cold_gate(offer,baseline)
+    def test_second_gate_refuses_runtime_disappeared_before_rent(self):
+        with patch.dict(os.environ,self.env(),clear=True):job.configure_qwen()
+        offer=self.offer();template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
+        seen=[]
+        def prove(key,receipt):
+            seen.append(True);receipt["cache"]=self.gate_fixture(offer)["cache"]
+            if len(seen)==2:del receipt["cache"]["runtime"]  # disappeared after quote
+        def select(pubkey,run,attempt,excluded,key,receipt):
+            receipt["image_preflight"]=self.gate_fixture(offer)["image_preflight"]
+            job.cold_gate(offer,receipt)
+            return offer
+        def keygen(cmd,**kwargs):Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
+        with tempfile.TemporaryDirectory() as d,patch.object(job,"RESULTS",Path(d)),patch.object(job,"checked_context",return_value=("123","key")),patch.object(job,"api",return_value=[template]) as api,patch.object(job,"list_pods",return_value=[]),patch.object(job,"verify_cache",side_effect=prove),patch.object(job,"select_live_offer",side_effect=select),patch.object(job,"cleanup_after_dry_run",return_value="verified_absent"),patch.object(job.subprocess,"run",side_effect=keygen),patch.object(job.signal,"signal"),patch("builtins.print"):
+            with self.assertRaisesRegex(RuntimeError,"verified_source_evidence_missing.*no rent"):job.main()
+            receipt=json.loads((Path(d)/"controller.json").read_text())
+        self.assertEqual(len(seen),2)
+        self.assertEqual(receipt["cleanup"],"verified_absent")
+        self.assertFalse(any(c.args[0].endswith("/rent") for c in api.call_args_list))
 
 if __name__=='__main__':unittest.main()

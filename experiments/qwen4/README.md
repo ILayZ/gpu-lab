@@ -65,3 +65,43 @@ The gate accepts the image only on the provider's answer for exactly this node, 
 **Telemetry.** `events.jsonl` is the pod timeline: every stage, the copy from the volume and its speed per file, all answers, per-stage peaks and a final `finished` or `failed` with the reason and the end of the server log, also after the time limit. `gpu.csv` samples GPU, memory, disk, network and the server process every second from the start; an unsupported metric is an empty cell. A stage missed by a slow `nvidia-smi` is listed in `unsampled_stages` and does not fail a complete run; stage order is checked from the events. The controller keeps its own `timeline` in `controller.json`. Both timelines are echoed into the job log as `Pod:` and `Stage:` lines, bounded and escaped. Copies are made every 45 seconds and once more before removal. `--server-rehearsal` exercises the same recorder for free.
 
 **Full rehearsal.** `rehearse.py` runs the exact paid entry point `run()` and then the controller validator, with a real copy from a staged folder and a real server. Only the card, host size, CUDA build, GPU placement check and model size are faked. It exists because paid run 52896321438 stopped after three seconds on a `TypeError` that no earlier free check could reach: they all replaced or skipped `resources()`.
+
+
+## Runtime-ready pilot (separate reviewed append)
+
+For the original ready volume `591960e6-9279-4943-be4f-b36b2b3b7d9a` from
+weight stage `53128873066`, the runtime cache adapter requires the exact
+successful CPU append run from `.github/workflows/qwen4-runtime-cache.yml`.
+The original expiry is January 8, 10:59:25.216069 UTC; never extend it.
+The workflow now accepts an additional `runtime_source_run` input. The
+confirmation strings for this configuration are:
+
+    quote only Qwen4 RTX4090 secure 60m target max $0.35 runtime cache run RUN
+    rent Qwen4 RTX4090 secure 60m target 1h max $0.35 runtime cache run RUN
+
+These are examples, not authorization. Replace tier/minutes/RUN only with the
+owner-approved exact values. New runtime-mode requests retain the original
+source_run/volume binding and the existing separate quote/rental permissions.
+For this pilot there is no legacy cold-runtime downgrade: missing, failed,
+foreign, or mismatched runtime append receipt or incomplete object listing
+blocks the quote/rental before provider rent. Other historical volumes keep
+the previously reviewed explicit behavior; a runtime receipt for them is refused.
+
+The controller verifies the separate successful runtime artifact, exact
+archive and marker names/sizes in the account Read listing, original weight
+receipt, immutable expiry, and same detached volume. The remote bounded
+runner validates the mounted canonical marker and copies the runtime archive
+to local disk with exact byte count and SHA-256 before extraction. It never
+falls back to downloading the binary. Successful runtime-mode output must
+contain a single checked `runtime_cached` event (and no cold runtime fetch) and
+`runtime_source=volume` in the report. The CUDA image itself is separate and
+must already be present on the exact selected node (fresh scoped #61 cache
+report). Runtime-mode cold gate accounts 245 MB as verified volume data, not a
+cold download; the bounded first measurement reserve is the full 600s weight copy
++ 60s runtime copy (660s) plus 480s boot, 60s extraction/install, 180s load,
+300s inference and 600s cleanup, total 2280s. Unknown, changed or stale runtime
+proof never becomes a cold dependency. The gate runs at offer selection and again
+immediately before rent, after freshly checking both receipts/listings; old or
+wrong-node image evidence also fails. This contract does not authorize a run.
+
+The actual current runtime append succeeded on run 53148463957, artifact 18405442468, protected main f4f50e849f88875c4d3d88b0c215363680ec60ac. The exact runtime run, source weight run, volume UUID and sealed receipt are mandatory for this pilot. Storage remains 33,142,768,398 bytes through the original 7-day expiry; no fallback to cold runtime download and no new volume. The quote and rent controller rechecks matching fresh evidence and cold-gate budget before any paid request.

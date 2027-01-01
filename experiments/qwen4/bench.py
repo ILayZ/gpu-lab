@@ -70,12 +70,16 @@ LOAD_LIMIT_S=180
 INFERENCE_MIN_S=300
 
 
-def install_binary(mode, seconds=240):
+def install_binary(mode, seconds=240, runtime_cached=False):
     tag=PINS['llama_tag']
     name=f'llama-{tag}-bin-ubuntu-'+('cuda-12.8-x64.tar.gz' if mode=='cuda' else 'x64.tar.gz')
     WORK.mkdir(exist_ok=True)
     archive=WORK/name
-    fetch(f'https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{name}',archive,PINS['binaries'][name],seconds,RUNTIME_BYTES if mode=='cuda' else None)
+    if runtime_cached:
+        require(mode=='cuda','runtime cache is CUDA-only')
+        copy_runtime(seconds)
+    else:
+        fetch(f'https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{name}',archive,PINS['binaries'][name],seconds,RUNTIME_BYTES if mode=='cuda' else None)
     dest=WORK/mode
     dest.mkdir(exist_ok=True)
     with tarfile.open(archive,'r:gz') as t: t.extractall(dest,filter='data')
@@ -420,42 +424,88 @@ def model_cache():
     return mod
 
 
-def copy_weights(limit):
+def runtime_cache():
+    path=HERE/'runtime_cache.py'
+    if not path.is_file():path=HERE.parent/'model_cache/runtime_cache.py'
+    spec=importlib.util.spec_from_file_location('runtime_cache',path); mod=importlib.util.module_from_spec(spec)
+    sys.modules['runtime_cache']=mod;spec.loader.exec_module(mod)
+    return mod
+
+
+def copy_runtime(limit):
+    """Bound even a hung volume read; never call the cold fetch path here."""
+    require(limit>0,'no runtime copy budget')
+    rc=runtime_cache(); cache=model_cache(); done=[]; failed=[]; start=time.monotonic()
+    def work():
+        try:done.append(rc.copy_from_mount(PINS,cache,VOLUME,WORK,start+limit))
+        except BaseException as e:failed.append(e)
+    thread=threading.Thread(target=work,daemon=True);thread.start()
+    while thread.is_alive():
+        thread.join(min(5,max(.1,start+limit-time.monotonic())))
+        require(time.monotonic()<start+limit or not thread.is_alive(),'runtime copy deadline')
+    if failed:raise failed[0]
+    require(time.monotonic()<=start+limit and len(done)==1,'runtime copy did not produce proof within deadline')
+    row=done[0];event('runtime_cached',file=row['name'],bytes=row['bytes'],sha256=row['sha256'],
+                      copy_hash_s=round(row['copy_hash_s'],3))
+
+
+def validate_runtime_result(dest,report):
+    rc=runtime_cache()
+    require(report.get('runtime_source')=='volume','runtime cache result not verified')
+    events=[json.loads(line) for line in (dest/'events.jsonl').read_text().splitlines()]
+    rows=[e for e in events if e['event']=='runtime_cached']
+    require(len(rows)==1 and rows[0].get('file')==rc.ASSET_NAME and
+            type(rows[0].get('bytes')) is int and rows[0]['bytes']==rc.ASSET_BYTES and
+            rows[0].get('sha256')==rc.ASSET_SHA,'runtime cache transfer receipt mismatch')
+    require(not any(e['event']=='fetched' and e.get('file')==rc.ASSET_NAME for e in events),
+            'runtime cold fetch observed')
+
+
+def copy_weights(limit,strict=False):
     """Volume to local disk, hashed on the way. There is no download fallback.
 
     A read from a stuck mount may never return, so the copy runs in a daemon
     thread and this one keeps the time limit.
     """
     cache=model_cache(); done=[]; failed=[]; start=time.monotonic(); total=sum(v[0] for v in PINS['weights'].values())
+    # Historic mode retained its 15s hung-mount watchdog grace. Runtime-ready
+    # mode has a strict combined transfer budget; do not extend its copy cap.
+    if strict:require(limit>0,'no weight copy budget')
+    watchdog=start+limit+(0 if strict else 15)
     def work():
         try: done.extend(cache.stage_local(PINS,VOLUME,WORK,start+limit))
         except BaseException as err: failed.append(err)
     thread=threading.Thread(target=work,daemon=True); thread.start()
     while thread.is_alive():
-        thread.join(min(15,max(.1,start+limit+15-time.monotonic())))
+        thread.join(min(15,max(.001 if strict else .1,watchdog-time.monotonic())))
         if thread.is_alive():
             copied=sum(attempt(lambda: p.stat().st_size) or 0 for p in WORK.iterdir() if '.gguf' in p.name)
             event('copying',bytes=copied,total_bytes=total,seconds=round(time.monotonic()-start,1))
-            require(time.monotonic()<start+limit+15,'volume copy exceeded its time limit')
+            require(time.monotonic()<watchdog,'volume copy exceeded its time limit')
     if failed: raise failed[0]
     elapsed=time.monotonic()-start
+    if strict:require(elapsed<=limit,'volume copy exceeded its time limit')
     for row in done: event('copied',file=row['name'],bytes=row['bytes'],copy_hash_s=round(row['copy_hash_s'],3),mbps=round(row['bytes']*8/1e6/row['copy_hash_s'],1))
     return elapsed,{r['name']:{'bytes':r['bytes'],'sha256':r['sha256'],'seconds':r['copy_hash_s']} for r in done}
 
 
-def run(seconds):
+def run(seconds,runtime_cached=False):
     global SERVER_PID
     require(120<=seconds<=3000,'invalid run bound')
     deadline=STARTED+seconds
     stage('hardware',limit_s=seconds)
     hardware=resources(); atomic_json(RESULTS/'resources.json',hardware)
     stage('install')
-    exe,env,version=install_binary('cuda',min(RUNTIME_LIMIT_S,deadline-time.monotonic()-120))
+    runtime_limit=min(RUNTIME_LIMIT_S,deadline-time.monotonic()-120)
+    if runtime_cached:exe,env,version=install_binary('cuda',runtime_limit,runtime_cached=True)
+    else:exe,env,version=install_binary('cuda',runtime_limit)
     (RESULTS/'versions.txt').write_text(version+'\n'+PINS['model_revision']+'\n'+sha(HERE/'pins.json')+'\n')
     devices=subprocess.run([str(exe),'--list-devices'],env=env,capture_output=True,text=True,check=True,timeout=20)
     require('CUDA0' in devices.stdout+devices.stderr and '4090' in devices.stdout+devices.stderr,'llama CUDA backend unavailable')
     stage('copy',mounted=os.path.ismount(VOLUME))
-    copy_s,files=copy_weights(min(COPY_LIMIT_S,deadline-time.monotonic()-420))
+    weights_limit=min(COPY_LIMIT_S,deadline-time.monotonic()-420)
+    if runtime_cached:copy_s,files=copy_weights(weights_limit,strict=True)
+    else:copy_s,files=copy_weights(weights_limit)
     rate=sum(f['bytes'] for f in files.values())/copy_s
     atomic_json(RESULTS/'transfer.json',{'source':'volume','copy_s':copy_s,'copy_bytes_per_s':rate,'files':files})
     require(deadline-time.monotonic()>=INFERENCE_MIN_S,'not enough time for load and inference')
@@ -473,7 +523,7 @@ def run(seconds):
                 require(deadline-time.monotonic()>100,'benchmark deadline reached')
                 rows.append(complete(task,mode,repeat))
                 event('answer',**rows[-1])  # kept if a later answer fails
-            report={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume','copy_s':copy_s,'load_s':load_s,'copy_bytes_per_s':rate,'offloaded_layers':layers,'gpu_model_mib':gpu_mib,'rows':rows,'passed':sum(x['pass'] for x in rows),'summary':summarize(rows)}
+            report={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':4096,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume','runtime_source':'volume' if runtime_cached else 'github','copy_s':copy_s,'load_s':load_s,'copy_bytes_per_s':rate,'offloaded_layers':layers,'gpu_model_mib':gpu_mib,'rows':rows,'passed':sum(x['pass'] for x in rows),'summary':summarize(rows)}
             for row in report['summary']: event('score',**row)
             validate_report(json.dumps(report).encode()); atomic_json(RESULTS/'qwen-report.json',report)
         finally:
@@ -486,7 +536,9 @@ def run(seconds):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(); group=parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--run',type=int);group.add_argument('--cpu-preflight',action='store_true');group.add_argument('--cuda-runtime-preflight',action='store_true');group.add_argument('--server-rehearsal',action='store_true')
+    parser.add_argument('--runtime-cache',action='store_true')
     args=parser.parse_args()
+    require(not args.runtime_cache or args.run is not None,'runtime cache flag is only for a bounded run')
     if args.cpu_preflight:
         exe,env,version=install_binary('cpu'); print(version)
         cuda=f"llama-{PINS['llama_tag']}-bin-ubuntu-cuda-12.8-x64.tar.gz"
@@ -506,4 +558,4 @@ if __name__=='__main__':
             require(set(missing)<={'libcuda.so.1'},'unexpected missing CUDA template library')
             print(path.name+': '+('driver library not present (CPU runner)' if missing else 'all dependencies resolved'))
     else:
-        with recorded(): run(args.run)
+        with recorded(): run(args.run,runtime_cached=args.runtime_cache)
