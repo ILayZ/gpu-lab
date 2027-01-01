@@ -12,12 +12,17 @@ REV="3491e7cd686ae33d406931faf76db98fc6cb9c06"
 TOTAL=32_897_838_496
 CONFIRM_STAGE="stage Qwen4 cache 7d max $0.08 no GPU"
 RECEIPT=Path(__file__).parent/"cache-receipt.json"
+CLEANUP_RECEIPT=Path(__file__).parent/"cache-cleanup.json"
 PINS=Path(__file__).parent.parent/"qwen4"/"pins.json"
 def now():return dt.datetime.now(dt.timezone.utc)
 def parse_time(v):
     require(isinstance(v,str),"missing provider time")
     t=dt.datetime.fromisoformat(v.replace("Z","+00:00"))
     return t.replace(tzinfo=dt.timezone.utc) if t.tzinfo is None else t.astimezone(dt.timezone.utc)
+def valid_time(v):
+    try:parse_time(v)
+    except ValueError:return False
+    return True
 def canonical_uuid(v):
     require(isinstance(v,str),"bad volume UUID")
     x=str(uuid.UUID(v));require(x==v,"noncanonical UUID");return x
@@ -34,9 +39,29 @@ class HFRedirect(urllib.request.HTTPRedirectHandler):
 API_OPENER=urllib.request.build_opener(NoRedirect())
 HF_OPENER=urllib.request.build_opener(HFRedirect())
 class HTTPFailure(RuntimeError):
-    def __init__(self,status,stage):
-        super().__init__(f"{stage}: HTTP {status}");self.status=status
+    def __init__(self,status,stage,reason=None):
+        super().__init__(f"{stage}: HTTP {status}"+(f" ({reason})" if reason else ""));self.status=status;self.reason=reason
 class TransientTransport(RuntimeError):pass
+# Exact public texts only; any other provider text is never recorded.
+KNOWN_DETAILS={"Not Found":"route_missing","Volume not found":"volume_not_found"}
+# An unknown answer is described only with words from these two lists, so
+# nothing the server wrote about us or the volume can reach a public log.
+FIELDS=("detail","error","message","msg","code","status","title","type")
+WORDS=frozenset("not found no such does exist missing empty invalid unknown unsupported disabled available ready pending provisioned initialized volume storage bucket prefix folder directory path file files object key backend region pod mount mounted attached yet route endpoint feature".split())
+def known_detail(e):
+    """Tell a missing route from a missing volume without echoing the body."""
+    try:body=json.loads(e.read(65536))
+    except Exception:return "unclassified, not JSON"
+    if not isinstance(body,dict):return "unclassified, not an object"
+    detail=body.get("detail")
+    if isinstance(detail,str) and detail in KNOWN_DETAILS:return KNOWN_DETAILS[detail]
+    texts=[body[f] for f in FIELDS if f in body]
+    texts+=[x[f] for x in texts if isinstance(x,dict) for f in FIELDS if f in x]
+    words=[w for x in texts if isinstance(x,str) for w in re.findall("[a-z]+",x[:300].lower()) if w in WORDS][:12]
+    return f"unclassified, fields: {' '.join(f for f in FIELDS if f in body) or 'none known'}, words: {' '.join(words) or 'none known'}"
+def endpoint(method,path):
+    """The request without its query and volume ID, safe for a public log."""
+    return f"{method} "+re.sub(r"/[0-9a-f-]{36}(?=/|$)","/{id}",path.split("?",1)[0])
 
 def retry_transient(do,guard):
     """Retry only identical range GET/part PUT, never control-plane mutations."""
@@ -58,29 +83,38 @@ def verify_tariff():
     require((Decimal(TOTAL+65536)/Decimal(10**9))*Decimal(str(rate))*168<=Decimal("0.08"),"storage cap")
     return rate
 
-def api(key,path,method="GET",body=None):
-    require("://" not in path,"unexpected API scope")
-    # Volume control plane plus read-only account-wide attachment verification.
-    # No pod rent, pod delete, payment or keys.
-    path_only=path.split("?",1)[0]
-    if path_only=="/pods":
-        require(path=="/pods" and method=="GET" and body is None,"pod listing only")
-    else:
-        require(bool(re.fullmatch(r"/volumes(?:/[0-9a-f-]{36}(?:/(?:files|uploads|current-stats))?)?",path_only)),"unexpected API endpoint")
-        require(method=="GET" or method=="POST" and (path_only=="/volumes" or path_only.endswith("/uploads")) or method=="DELETE" and bool(re.fullmatch(r"/volumes/[0-9a-f-]{36}",path_only)), "unexpected volume method")
+class Key:
+    """One Lium credential with its single job. The secret never shows in repr."""
+    def __init__(self,role,secret):
+        require(role in ROLES and isinstance(secret,str) and bool(secret),"protected key missing")
+        self.role=role;self.secret=secret
+    def __repr__(self):return f"Key({self.role})"
+# Every request this program may send, by credential. No rent, no pod change,
+# no payment, no keys. "read" must be a key that sees the whole account.
+ROLES={"upload":{"POST /volumes","GET /volumes/{id}/files","POST /volumes/{id}/uploads"},
+       "read":{"GET /volumes","GET /pods"},
+       "manage":{"DELETE /volumes/{id}"}}
+
+def api(key,path,method="GET",body=None,until=None):
+    """until: shared monotonic deadline of the caller, for reads only."""
+    require(isinstance(key,Key),"credential role required")
+    request=endpoint(method,path)
+    require("{" not in path and request in ROLES[key.role],"request not allowed for this credential")
+    require("?" not in path or request=="GET /volumes/{id}/files","unexpected query")
     if method=="GET":
-        deadline=time.monotonic()+50
-        return retry_transient(lambda:api_once(key,path,method,body),lambda:require(time.monotonic()<deadline,"read deadline"))
+        deadline=time.monotonic()+50 if until is None else min(until,time.monotonic()+50)
+        return retry_transient(lambda:api_once(key,path,method,body,min(15,max(.1,deadline-time.monotonic()))),lambda:require(time.monotonic()<deadline,"read deadline"))
+    require(until is None,"deadline is for reads only")
     return api_once(key,path,method,body)
 
-def api_once(key,path,method,body):
-    req=urllib.request.Request(BASE+path,method=method,headers={"X-API-Key":key,"Content-Type":"application/json"},data=json.dumps(body).encode() if body is not None else None)
+def api_once(key,path,method,body,timeout=30):
+    req=urllib.request.Request(BASE+path,method=method,headers={"X-API-Key":key.secret,"Content-Type":"application/json"},data=json.dumps(body).encode() if body is not None else None)
     try:
-        with API_OPENER.open(req,timeout=15 if method=="GET" else 30) as resp:
+        with API_OPENER.open(req,timeout=timeout) as resp:
             raw=resp.read(2*1024*1024+1)
             require(len(raw)<=2*1024*1024,"API response oversized")
             return json.loads(raw) if raw else None
-    except urllib.error.HTTPError as e:raise HTTPFailure(e.code,"volume API") from None
+    except urllib.error.HTTPError as e:raise HTTPFailure(e.code,"volume API "+endpoint(method,path),known_detail(e)) from None
     except (urllib.error.URLError,TimeoutError,ConnectionError,http.client.IncompleteRead):
         if method=="GET":raise TransientTransport("volume API read transport error") from None
         raise RuntimeError("volume API mutation outcome unconfirmed") from None
@@ -97,7 +131,7 @@ def signed_request(url,data,method):
     except (urllib.error.URLError,TimeoutError,ConnectionError,http.client.IncompleteRead):raise TransientTransport("signed object transport error") from None
 def put(url,b):
     etag,raw=signed_request(url,b,"PUT")
-    require(len(raw)<=65536,"unexpected PUT body")
+    require(len(raw)<=65536 and b"<Error" not in raw,"unexpected PUT body")
     return etag
 def complete(url,body):
     _,raw=signed_request(url,body,"POST")
@@ -142,15 +176,15 @@ class RangeReader:
         b=self.buf[self.offset:self.offset+amount];self.offset+=amount;self.pos+=amount
         return b
 
-def listing(key,vid):
-    rows=api(key,"/volumes")
+def listing(key,vid,until=None):
+    rows=api(key,"/volumes",until=until)
     require(isinstance(rows,list) and all(isinstance(x,dict) and isinstance(x.get("name"),str) and isinstance(x.get("id"),str) for x in rows),"invalid volume listing")
     return rows if vid is None else [x for x in rows if x["id"]==vid]
 def write_receipt(data,path=None):
     path=RECEIPT if path is None else path
     t=path.with_suffix(".tmp");t.write_text(json.dumps(data,indent=2));t.replace(path)
-def find_owned(key,rec):
-    rows=[x for x in listing(key,None) if x["name"]==VOLUME_NAME]
+def find_owned(key,rec,until=None):
+    rows=[x for x in listing(key,None,until) if x["name"]==VOLUME_NAME]
     require(len(rows)<=1,"duplicate volume name; inspect account")
     if not rows:return None
     row=rows[0];vid=canonical_uuid(row["id"])
@@ -186,91 +220,195 @@ def require_detached(key,row):
         require(vol is None or isinstance(vol,dict) and isinstance(vol.get("id"),str),"invalid pod volume")
         if vol is not None:require(canonical_uuid(vol["id"])!=vid,"volume attached to another pod")
 
+READY_S=60
+class UploadStopped(RuntimeError):
+    """Only our own fixed texts and counts, safe for a public log."""
+PROBE=b"GPU Lab cache probe: the first small upload, no model data.\n"
+def upload_small(key,vid,path,body,deadline):
+    """One upload request and one presigned PUT, for files that fit one part."""
+    plan=api(key,f"/volumes/{vid}/uploads","POST",{"path":path,"size_bytes":len(body)})
+    require(isinstance(plan,dict) and plan.get("path")==path and plan.get("complete_url") is None and isinstance(plan.get("part_urls"),list) and len(plan["part_urls"])==1 and parse_time(plan.get("expires_at"))>now(),"invalid small file presign")
+    bounded_put(plan,deadline,plan["part_urls"][0],body)
+
+def wait_listed(upload,read,rec,path,size):
+    """Read-only wait until the uploaded probe is listed with its exact size.
+
+    Runs 52963457725 and 53035080283 asked an empty new volume for its files
+    first and got only 404, so no upload was ever tried. Now the listing is
+    asked after the first upload. Only here a 404 or an empty list means "not
+    yet", and only while the volume stays in the account listing. A missing
+    route or a wrong size fails at once. One deadline covers everything.
+    """
+    started=time.monotonic();until=started+READY_S;rec["ready_polls"]=0
+    while True:
+        rec["ready_polls"]+=1
+        try:
+            d=api(upload,f"/volumes/{rec['volume_id']}/files?"+urllib.parse.urlencode({"prefix":path.rsplit("/",1)[0]+"/","limit":1000}),until=until)
+            require(isinstance(d,dict) and isinstance(d.get("files"),list) and not d.get("next_cursor"),"incomplete listing")
+            require(time.monotonic()<until,"probe listed too late, no weights uploaded")
+            # Both lists are required by the provider schema. Every weight has its
+            # own folder, so a folder here would mean a path we could overwrite.
+            if not isinstance(d.get("folders"),list):raise UploadStopped("listing without a folder list, no weights uploaded")
+            if d["folders"]:raise UploadStopped(f"{len(d['folders'])} folders in a new volume, no weights uploaded")
+            names=[o.get("name") if isinstance(o,dict) else None for o in d["files"]]
+            if names==[path]:
+                if type(d["files"][0].get("size")) is not int or d["files"][0]["size"]!=size:raise UploadStopped("probe listed with another size, no weights uploaded")
+                return
+            # The volume is new and only ours: any other file is not "not yet".
+            if names:raise UploadStopped(f"{len(names)} files listed instead of the probe, short name: {path.rsplit('/',1)[1] in names}, no weights uploaded")
+            if time.monotonic()+3>=until:raise UploadStopped("probe not listed in time, no weights uploaded")
+        except HTTPFailure as e:
+            if e.status!=404 or e.reason=="route_missing" or time.monotonic()+3>=until:raise
+        finally:rec["ready_wait_s"]=round(time.monotonic()-started,1);write_receipt(rec)
+        require(find_owned(read,rec,until) is not None,"created volume left the listing")
+        time.sleep(3)
+
 def check_file(key,vid,path,size,absent=False):
     prefix=path.rsplit("/",1)[0]+"/"
     for attempt in range(1 if absent else 3):
         d=api(key,f"/volumes/{vid}/files?"+urllib.parse.urlencode({"prefix":prefix,"limit":1000}))
         require(isinstance(d,dict) and isinstance(d.get("files"),list) and not d.get("next_cursor"),"incomplete listing")
         matches=[o for o in d["files"] if isinstance(o,dict) and o.get("name")==path]
-        if (not matches if absent else len(matches)==1 and matches[0].get("size")==size):return
+        if (not matches if absent else len(matches)==1 and type(matches[0].get("size")) is int and matches[0]["size"]==size):return
         if not absent and attempt<2:time.sleep(2)
     raise ValueError("unexpected object size/presence")
-def delete_owned(key,rec,expired=False):
-    row=poll_owned(key,rec)
+class ManualDeletion(RuntimeError):
+    """Only our own fixed texts, safe for a public log."""
+
+def delete_owned(read,manage,rec,expired=False):
+    """One DELETE of the volume the receipt names, after an account-wide check."""
+    if not rec.get("volume_id"):raise ManualDeletion("receipt has no volume ID, nothing deleted")
+    canonical_uuid(rec["volume_id"])
+    if not valid_time(rec.get("created_at")):raise ManualDeletion("receipt has no valid creation time, nothing deleted")
+    row=poll_owned(read,rec)
     if row is None:return "unconfirmed"
+    if row["created_at"]!=rec["created_at"]:raise ManualDeletion("creation time differs from the receipt, nothing deleted")
     if expired:require(now()>=parse_time(row["created_at"])+dt.timedelta(days=7),"not expired")
-    require_detached(key,row)
-    vid=canonical_uuid(row["id"]);api(key,f"/volumes/{vid}","DELETE")
+    require_detached(read,row)
+    vid=canonical_uuid(row["id"])
+    try:api(manage,f"/volumes/{vid}","DELETE")
+    except HTTPFailure as e:
+        if e.status<500:raise
+        # Outcome unknown: never a second DELETE, the listing decides.
+    except RuntimeError:pass
     consecutive=0
     for _ in range(6):
-        consecutive=consecutive+1 if not listing(key,vid) else 0
+        consecutive=consecutive+1 if not listing(read,vid) else 0
         if consecutive>=2:return "verified_absent"
         time.sleep(2)
-    raise RuntimeError("volume deletion unconfirmed")
+    raise ManualDeletion("volume is still listed after one DELETE")
 
 def scoped_pins():
     pins=json.loads(PINS.read_text());rows=read_plan(pins);m=manifest(rows)
     require(m["model_repo"]==MODEL and m["model_revision"]==REV and m["total_bytes"]==TOTAL,"only exact approved Qwen4 weights")
     return rows,m
 
-def stage(key,run):
+def stage(upload,read,run):
+    # "checking" is the proof that no create request was sent: it changes to
+    # "requesting" on disk before the POST.
+    write_receipt({"name":VOLUME_NAME,"description":description(run),"source_run":run,"state":"checking"})
     rows,m=scoped_pins()
+    # Everything that will be stored is known, and capped, before creation.
+    body=json.dumps(m,sort_keys=True,separators=(",",":")).encode();extra=len(body)+len(PROBE)
+    require(extra<=65536,"manifest and probe over the size cap")
     rate=verify_tariff()
-    require(not any(x["name"]==VOLUME_NAME for x in listing(key,None)),"cache name already exists, no creation")
-    rec={"name":VOLUME_NAME,"description":f"GPU Lab Qwen4 cache pilot run {run} expires after 7 days",
+    require(not any(x["name"]==VOLUME_NAME for x in listing(read,None)),"cache name already exists, no creation")
+    require(isinstance(api(read,"/pods"),list),"account-wide pod listing unavailable, no creation")
+    rec={"name":VOLUME_NAME,"description":description(run),
          "requested_at":now().isoformat(),"source_run":run,"max_bytes":TOTAL+65536,"max_cost_usd":.08,"new_volume_gb_hour_price_usd":rate,"tariff_basis":"new volume per official docs and public shared-config; response has no backend field","state":"requesting"}
     write_receipt(rec)
-    # One create POST only. Always cleanup this exact new volume on incomplete upload.
+    # One create POST only. The separate cleanup job removes an incomplete upload.
     try:
-        result=api(key,"/volumes","POST",{"name":VOLUME_NAME,"description":rec["description"]})
+        result=api(upload,"/volumes","POST",{"name":VOLUME_NAME,"description":rec["description"]})
         require(isinstance(result,dict) and result.get("name")==VOLUME_NAME and result.get("description")==rec["description"],"invalid create receipt")
-        rec["volume_id"]=canonical_uuid(result["id"]);write_receipt(rec);row=poll_owned(key,rec);require(row is not None,"created volume not listed")
-        require_detached(key,row);require(verify_tariff()==rate,"tariff changed before upload");rec["created_at"]=row["created_at"];rec["expires_at"]=(parse_time(row["created_at"])+dt.timedelta(days=7)).isoformat();rec["state"]="uploading";rec["objects"]=[];write_receipt(rec)
+        rec["volume_id"]=canonical_uuid(result["id"])
+        if valid_time(result.get("created_at")):rec["created_at"]=result["created_at"]
+        write_receipt(rec);row=poll_owned(read,rec);require(row is not None,"created volume not listed")
+        rec["created_at"]=row["created_at"];write_receipt(rec)
+        require_detached(read,row);require(verify_tariff()==rate,"tariff changed before upload");rec["expires_at"]=(parse_time(row["created_at"])+dt.timedelta(days=7)).isoformat();rec["state"]="uploading";rec["objects"]=[];write_receipt(rec)
         deadline=time.monotonic()+45*60;vid=rec["volume_id"]
+        # A few bytes first, next to the weights: 33 GB start only after the
+        # whole path works. It stays on the volume, outside the manifest.
+        probe=f"models/{MODEL}/{REV}/upload-probe.txt";rec["probe"]={"path":probe,"bytes":len(PROBE),"step":"upload"};write_receipt(rec)
+        upload_small(upload,vid,probe,PROBE,deadline);rec["probe"]["step"]="listing";write_receipt(rec)
+        wait_listed(upload,read,rec,probe,len(PROBE));rec["probe"]["step"]="listed";write_receipt(rec)
+        # The wait can take a minute: same volume and still nobody else's?
+        row=find_owned(read,rec)
+        if row is None or row["created_at"]!=rec["created_at"]:raise UploadStopped("volume changed during the probe, no weights uploaded")
+        require_detached(read,row)
         for o in rows:
-            require(time.monotonic()<deadline,"upload deadline");check_file(key,vid,o.path,o.size,absent=True)
-            plan=api(key,f"/volumes/{vid}/uploads","POST",{"path":o.path,"size_bytes":o.size})
+            require(time.monotonic()<deadline,"upload deadline")
+            # No "absent" question here: every weight has its own folder, and an
+            # unknown folder may answer 404. The probe listing showed no other
+            # file and no folder, and each path is uploaded once.
+            plan=api(upload,f"/volumes/{vid}/uploads","POST",{"path":o.path,"size_bytes":o.size})
             part,_,_=upload_plan(o,plan)
             t=time.monotonic();receipt=verified_upload(o,RangeReader(o,part,deadline,plan),plan,put=lambda url,data:bounded_put(plan,deadline,url,data),complete=lambda url,data:(presign_guard(plan,deadline),complete(url,data)),deadline=deadline)
-            receipt["seconds"]=time.monotonic()-t;check_file(key,vid,o.path,o.size);rec["objects"].append(receipt);write_receipt(rec)
+            receipt["seconds"]=time.monotonic()-t;check_file(upload,vid,o.path,o.size);rec["objects"].append(receipt);write_receipt(rec)
             print(f"Verified {o.name}: {o.size} bytes",flush=True)
         path=f"models/{MODEL}/{REV}/manifest.json"
-        body=json.dumps(m,sort_keys=True,separators=(",",":")).encode()
-        require(len(body)<=65536 and time.monotonic()<deadline,"manifest cap")
-        check_file(key,vid,path,len(body),absent=True)
-        plan=api(key,f"/volumes/{vid}/uploads","POST",{"path":path,"size_bytes":len(body)})
-        require(plan.get("path")==path and plan.get("complete_url") is None and isinstance(plan.get("part_urls"),list) and len(plan["part_urls"])==1 and parse_time(plan["expires_at"])>now(),"invalid manifest presign")
-        bounded_put(plan,deadline,plan["part_urls"][0],body);check_file(key,vid,path,len(body))
-        rec["manifest_path"]=path;rec["manifest_sha256"]=hashlib.sha256(body).hexdigest();rec["total_bytes"]=TOTAL+len(body);rec["state"]="ready";write_receipt(rec)
+        require(time.monotonic()<deadline,"upload deadline")
+        check_file(upload,vid,path,len(body),absent=True)
+        upload_small(upload,vid,path,body,deadline);check_file(upload,vid,path,len(body))
+        rec["manifest_path"]=path;rec["manifest_sha256"]=hashlib.sha256(body).hexdigest();rec["total_bytes"]=TOTAL+len(body);rec["stored_bytes"]=TOTAL+extra;rec["state"]="ready";write_receipt(rec)
         return rec
-    except BaseException:
-        rec["state"]="failed";write_receipt(rec);raise
+    except BaseException as e:
+        rec["failed_in"]=rec["state"];rec["state"]="failed";rec["error"]=safe_error(e);write_receipt(rec);raise
 
-def cleanup_failed(key,run):
-    if not RECEIPT.is_file():return
-    rec=json.loads(RECEIPT.read_text());require(rec.get("source_run")==run and rec.get("name")==VOLUME_NAME and rec.get("description")==f"GPU Lab Qwen4 cache pilot run {run} expires after 7 days","receipt scope mismatch")
-    if rec.get("state")=="ready":return
-    try:rec["cleanup"]=delete_owned(key,rec)
-    except Exception:
-        rec["cleanup"]="unconfirmed";write_receipt(rec);raise
-    write_receipt(rec)
-    require(rec["cleanup"]=="verified_absent","volume creation/deletion unconfirmed; watchdog must verify")
+def safe_error(e):
+    # These are built from our own words; other messages stay private.
+    return str(e) if isinstance(e,(HTTPFailure,ManualDeletion,UploadStopped)) else type(e).__name__
 
-def purge(key,vid,source_run):
-    # No broad scanning or prefix-only deletion; operator supplies exact receipt UUID/run.
+def description(run):return f"GPU Lab Qwen4 cache pilot run {run} expires after 7 days"
+def load_receipt(run):
+    if not RECEIPT.is_file():return None
+    try:rec=json.loads(RECEIPT.read_text())
+    except ValueError:raise ManualDeletion("staging receipt unreadable, nothing deleted") from None
+    if not (isinstance(rec,dict) and rec.get("source_run")==run and rec.get("name")==VOLUME_NAME and rec.get("description")==description(run)):raise ManualDeletion("staging receipt belongs to something else, nothing deleted")
+    return rec
+
+def recorded(result,work):
+    """Leave a cleanup receipt whatever happens, and say who must act."""
+    try:
+        result["cleanup"]=work()
+        if result["cleanup"]=="unconfirmed":raise ManualDeletion("volume not listed, creation or deletion unconfirmed")
+    except BaseException as e:
+        result["cleanup"]="unconfirmed";result["cleanup_error"]=safe_error(e)
+        print(f"Volume {VOLUME_NAME} may still exist and cost money: the owner must check the Lium dashboard",file=sys.stderr)
+        raise
+    finally:write_receipt(result,CLEANUP_RECEIPT)
+    return result
+
+def cleanup_failed(read,manage,run):
+    def work():
+        rec=load_receipt(run)
+        # A lost receipt or an empty listing cannot rule out a created volume.
+        if rec is None:raise ManualDeletion("no staging receipt arrived, a volume may exist")
+        if rec.get("state")=="checking":return "nothing_created"
+        # Even a "ready" volume of a failed run goes: consumers accept only a
+        # successful run, so it would cost money and never be used.
+        result["volume_id"]=rec.get("volume_id")
+        return delete_owned(read,manage,rec)
+    result={"source_run":run}
+    return recorded(result,work)
+
+def purge(read,manage,vid,source_run):
+    """Delete the expired volume of a successful staging run, by its receipt."""
     require(re.fullmatch(r"[0-9]+",source_run) is not None,"invalid source run")
-    for i in range(3):
-        matches=listing(key,vid)
-        if matches:break
-        if i<2:time.sleep(2)
-    if not matches:return {"volume_id":vid,"cleanup":"absent_after_repeated_listings"}
-    require(len(matches)==1,"ambiguous volume UUID")
-    row=matches[0]
-    rec={"name":VOLUME_NAME,"volume_id":vid,"description":f"GPU Lab Qwen4 cache pilot run {source_run} expires after 7 days","requested_at":row["created_at"]}
-    require(row.get("name")==VOLUME_NAME,"wrong volume name")
-    cleanup=delete_owned(key,rec,expired=True);require(cleanup=="verified_absent","purge unconfirmed")
-    return {"volume_id":vid,"cleanup":cleanup}
+    def work():
+        rec=load_receipt(source_run)
+        if rec is None or rec.get("state")!="ready" or rec.get("volume_id")!=vid:raise ManualDeletion("no ready staging receipt for this volume, nothing deleted")
+        for i in range(3):
+            if listing(read,vid):break
+            if i<2:time.sleep(2)
+        else:return "absent_after_repeated_listings"
+        return delete_owned(read,manage,rec,expired=True)
+    return recorded({"source_run":source_run,"volume_id":vid},work)
 
+# Which secrets each action gets. Any other Lium secret in the environment is
+# refused, so a wrong workflow cannot quietly widen a job.
+SECRETS={"upload":"LIUM_API_KEY","read":"LIUM_CACHE_ACCOUNT_READ_KEY","manage":"LIUM_CACHE_MANAGE_KEY"}
+NEEDS={"stage":("upload","read"),"cleanup-failed":("read","manage"),"purge":("read","manage")}
 def checked_context(action,vid=None,source_run=None):
     env=os.environ
     require(env.get("GITHUB_REPOSITORY")=="ILayZ/gpu-lab" and env.get("GITHUB_REF")=="refs/heads/main" and env.get("GITHUB_WORKFLOW_REF")=="ILayZ/gpu-lab/.github/workflows/model-cache-stage.yml@refs/heads/main","protected main workflow only")
@@ -278,17 +416,19 @@ def checked_context(action,vid=None,source_run=None):
     expected=CONFIRM_STAGE if action in ("stage","cleanup-failed") else f"delete Qwen4 cache {vid} source run {source_run}"
     require(env.get("CONFIRM")==expected,"explicit confirmation required")
     run=env.get("GITHUB_RUN_ID","");require(re.fullmatch(r"[0-9]+",run) is not None,"invalid run")
-    key=env.get("LIUM_API_KEY");require(bool(key),"protected key missing")
-    return key,run
+    require(not any(env.get(name) for role,name in SECRETS.items() if role not in NEEDS[action]),"unexpected credential for this action")
+    keys=[Key(role,env.get(SECRETS[role])) for role in NEEDS[action]]
+    require(len({k.secret for k in keys})==len(keys),"credentials must be separate")
+    return *keys,run
 if __name__=="__main__":
     p=argparse.ArgumentParser();p.add_argument("action",choices=("stage","cleanup-failed","purge"));p.add_argument("--volume-id");p.add_argument("--source-run");a=p.parse_args()
     try:
         vid=canonical_uuid(a.volume_id) if a.action=="purge" else None
-        key,run=checked_context(a.action,vid,a.source_run)
-        if a.action=="stage":r=stage(key,run);print(f"Cache ready: {r['volume_id']}, {r['total_bytes']} bytes, expires {r['expires_at']}")
-        elif a.action=="cleanup-failed":cleanup_failed(key,run)
-        else: r=purge(key,vid,a.source_run);write_receipt(r);print(r["cleanup"])
+        first,second,run=checked_context(a.action,vid,a.source_run)
+        if a.action=="stage":r=stage(first,second,run);print(f"Cache ready: {r['volume_id']}, {r['total_bytes']} bytes, expires {r['expires_at']}")
+        elif a.action=="cleanup-failed":print(cleanup_failed(first,second,run)["cleanup"])
+        else:print(purge(first,second,vid,a.source_run)["cleanup"])
     except Exception as e:
         # Never print presigned URLs/keys or remote error body.
-        print("Cache job failed:",type(e).__name__,str(e) if isinstance(e,HTTPFailure) else "check bounded receipt",file=sys.stderr)
+        print("Cache job failed:",type(e).__name__,str(e) if isinstance(e,(HTTPFailure,ManualDeletion,UploadStopped)) else "check bounded receipt",file=sys.stderr)
         sys.exit(1)
