@@ -471,18 +471,26 @@ def staging_receipt(plan):
     return proof
 
 
+CACHE_READ_SECRET = "LIUM_CACHE_ACCOUNT_READ_KEY"  # Read scope, whole account; never sent to a pod
+
+
 def verify_cache(key, receipt):
     """Free check before any quote and again before the rent request.
 
     The staging receipt proves what was uploaded, the listing that it is still
-    there. The pod itself compares the manifest and every SHA-256.
+    there. The pod itself compares the manifest and every SHA-256. All of it is
+    read with the account-wide Read key: Lium asks for that visibility to list
+    files, and the rental key sees only its own pods.
     """
     if VOLUME_ID is None:
         return
+    reader = os.environ.get(CACHE_READ_SECRET)
+    if not reader or reader == key:
+        raise RuntimeError("separate account-wide read key required; no rent")
     receipt["cache"] = {"state": "not_verified"}
     plan = cache_manifest()
     proof = staging_receipt(plan)
-    rows = api("/volumes", key=key)
+    rows = api("/volumes", key=reader)
     if not isinstance(rows, list):
         raise RuntimeError("invalid volume listing; no rent")
     own = [v for v in rows if isinstance(v, dict) and v.get("id") == VOLUME_ID]
@@ -490,10 +498,8 @@ def verify_cache(key, receipt):
         raise RuntimeError("model cache volume not found; no rent")
     if "pod" not in own[0] or own[0]["pod"] is not None:
         raise RuntimeError("model cache volume is attached elsewhere; no rent")
-    # Not a proof for the whole account: Lium lets several pods mount one volume
-    # and the rental key sees only its own pods. Another reader or writer cannot
-    # spoil the result, because the pod copies the files and checks every SHA-256.
-    for pod in list_pods(key):
+    # Lium lets several pods mount one volume, so every pod of the account counts.
+    for pod in list_pods(reader):
         if "volume" not in pod or pod["volume"] is not None and not isinstance(pod["volume"], dict):
             raise RuntimeError("unknown pod attachment; no rent")
         if pod["volume"] is not None and canonical_uuid(pod["volume"].get("id")) in (None, VOLUME_ID):
@@ -512,7 +518,7 @@ def verify_cache(key, receipt):
     found = {}
     for prefix in [root] + [path.rsplit("/", 1)[0] + "/" for path in wanted]:
         query = urllib.parse.urlencode({"prefix": prefix, "limit": 1000})
-        page = api(f"/volumes/{VOLUME_ID}/files?{query}", key=key)
+        page = api(f"/volumes/{VOLUME_ID}/files?{query}", key=reader)
         if not isinstance(page, dict) or not isinstance(page.get("files"), list) or page.get("next_cursor"):
             raise RuntimeError("incomplete model cache listing; no rent")
         found.update({f["name"]: f.get("size") for f in page["files"] if isinstance(f, dict) and isinstance(f.get("name"), str)})
@@ -520,7 +526,7 @@ def verify_cache(key, receipt):
     wanted[root + "manifest.json"] = len(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode())
     if any(found.get(path) != n for path, n in wanted.items()):
         raise RuntimeError("model cache incomplete; no rent")
-    receipt["cache"] = {"state": "receipt_and_sizes_match", "source_run": SOURCE_RUN, "attachment_scope": "pods_of_this_key",
+    receipt["cache"] = {"state": "receipt_and_sizes_match", "source_run": SOURCE_RUN, "attachment_scope": "account",
                         "manifest_sha256": proof["manifest_sha256"], "objects": len(plan["objects"]), "bytes": plan["total_bytes"]}
 
 
