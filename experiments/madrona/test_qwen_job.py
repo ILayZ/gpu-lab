@@ -355,6 +355,23 @@ class QwenSelection(unittest.TestCase):
         text=(job.HERE.parents[1]/'.github/workflows/qwen4-gpu.yml').read_text()
         self.assertIn("default: 'cached only'",text); self.assertEqual(text.count('IMAGE_START: ${{ inputs.image_start }}'),2); self.assertEqual(text.count("' image exception 120s' || ''"),4)
 
+    def test_unknown_storage_is_accepted_only_with_a_large_local_volume(self):
+        full={'share':1.0,'ram_gb':54.6,'local_volume_gb':161,'storage_gb':None}  # free quote 53170394050
+        answer=job.allocation_answer(full,1); self.assertEqual((answer['failed'],answer['container_limit'],answer['offered']['storage_gb']),([],'not stated',None))
+        missing={k:v for k,v in full.items() if k!='storage_gb'}
+        for bad in (full|{'local_volume_gb':99},full|{'local_volume_gb':None},full|{'storage_gb':99},full|{'storage_gb':'PRIVATE'},full|{'storage_gb':float('nan')},missing):
+            answer=job.allocation_answer(bad,1); self.assertIn('storage_gb',answer['failed']); self.assertNotIn('container_limit',answer)
+        self.assertEqual(job.allocation_answer(full|{'ram_gb':53},1)['failed'],['ram_gb'])
+        for field,value in (('WORKLOAD','birefnet'),('TARGET_TIER','spot')):
+            with patch.object(job,field,value): self.assertEqual(job.allocation_answer(full,1)['failed'],['storage_gb'])
+        self.assertEqual(job.REMOTE,'/root/qwen4-bench')
+        node='00000000-0000-4000-8000-000000000001'; receipt=dict(READY); feed={'count':1,'nodes':[self.node|{'id':node}]}
+        def reply(path,**kwargs):
+            if path=='/public/v1/nodes': return feed
+            return node_quote(allocation=full)(path) if '/quote?' in path else [] if path=='/pods' else image()(path)
+        with patch.object(job,'api',side_effect=reply),patch('builtins.print'): self.assertEqual(job.select_live_offer('pub','123',1,set(),'key',receipt)['id'],node)
+        quote=receipt['exact_node_quote']; self.assertEqual((quote['allocated_storage_gb'],quote['allocated_local_volume_gb'],quote['container_limit']),(None,161,'not stated')); self.assertIn('not measured',quote['data_on'])
+
     def test_refused_allocation_shows_the_offer_and_the_need(self):
         full={'share':1.0,'ram_gb':55,'local_volume_gb':100,'storage_gb':100}; need={'ram_gb':54,'local_volume_gb':100,'storage_gb':100,'share':1.0}
         self.assertEqual(job.allocation_answer(full,1),{'offered':full,'needed':need,'failed':[]})

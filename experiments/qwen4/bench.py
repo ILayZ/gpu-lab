@@ -24,6 +24,7 @@ PINS=json.loads((HERE/'pins.json').read_text())
 TASKS=json.loads((HERE/'tasks.json').read_text())
 RESULTS=HERE/'results'
 WORK=HERE/'work'
+LOCAL_VOLUME='/root'  # where the template mounts the pod's local volume
 BASE='http://127.0.0.1:18080'
 MAX_RESPONSE=65536
 MAX_STREAM=512*1024
@@ -107,6 +108,30 @@ def hf_url(name):
     return f"https://huggingface.co/{PINS['model_repo']}/resolve/{PINS['model_revision']}/{name}"
 
 
+def mount_of(path, table):
+    """The mount that holds path, from the text of /proc/self/mountinfo; later lines cover earlier ones."""
+    best=None
+    for line in table.splitlines():
+        left,sep,right=line.partition(' - '); left,right=left.split(),right.split()
+        if not sep or len(left)<5 or len(right)<2: continue
+        point=re.sub(r'\\([0-7]{3})',lambda m:chr(int(m[1],8)),left[4])
+        if Path(path).is_relative_to(point) and (best is None or len(point)>=len(best['mount'])):
+            best={'mount':point,'fstype':right[0],'source':right[1]}
+    return best
+
+
+def local_volume(table=None):
+    """Free bytes for the model, measured on the pod's own local volume and nowhere else."""
+    found=mount_of(WORK.resolve(),Path('/proc/self/mountinfo').read_text() if table is None else table) or {}
+    free=shutil.disk_usage(WORK).free
+    # The source may name a host path, so only what it says about encryption is kept.
+    encrypted='crypt' in found.get('fstype','') or '/dev/mapper/' in found.get('source','')
+    event('local_volume',mount=found.get('mount'),fstype=found.get('fstype'),looks_encrypted=encrypted,free_bytes=free)
+    require(found.get('mount')==LOCAL_VOLUME and found['fstype']!='overlay','work directory is not on the local volume')
+    require(free>=100*10**9,'local volume has less than 100 GB free')
+    return free
+
+
 def resources():
     gpu=subprocess.run(['nvidia-smi','--query-gpu=name,memory.total,memory.free,driver_version','--format=csv,noheader,nounits'],capture_output=True,text=True,check=True,timeout=15).stdout.strip()
     rows=list(csv.reader(gpu.splitlines(),skipinitialspace=True))
@@ -125,9 +150,9 @@ def resources():
         cg=Path('/sys/fs/cgroup/memory/memory.limit_in_bytes');used=Path('/sys/fs/cgroup/memory/memory.usage_in_bytes')
         require(cg.is_file() and used.is_file(),'unverified cgroup RAM limit')
         limit=int(cg.read_text());ram=min(ram,limit);avail=min(avail,limit-int(used.read_text()))
-    disk=shutil.disk_usage(WORK).free
+    disk=local_volume()
     event('host',ram_bytes=ram,available_bytes=avail,disk_bytes=disk,cpus=len(os.sched_getaffinity(0)))
-    require(ram>=50*1024**3 and avail>=40*1024**3 and disk>=100*10**9,'pod resource preflight failed')
+    require(ram>=50*1024**3 and avail>=40*1024**3,'pod resource preflight failed')
     return {'gpu':name,'vram_mib':total,'vram_free_mib':free,'driver':driver,'ram_bytes':ram,'available_bytes':avail,'disk_bytes':disk,'cpus':len(os.sched_getaffinity(0))}
 
 
