@@ -97,6 +97,30 @@ class Contract(unittest.TestCase):
             return x
         with patch.object(rt,"list_page",side_effect=wrong_size),self.assertRaises(ValueError):
             rt.verify_inventory("read",wanted)
+    def test_preflight_separate_context_and_no_write(self):
+        env=ctx()|{"GITHUB_WORKFLOW_REF":"ILayZ/gpu-lab/.github/workflows/qwen4-runtime-cache-preflight.yml@refs/heads/main",
+                   "CONFIRM":rc.CONFIRM_PREFLIGHT}
+        self.assertEqual(rt.approved_context(env,"preflight"),RUN)
+        with self.assertRaises(ValueError):rt.approved_context(env)
+        with self.assertRaises(ValueError):rt.approved_context(ctx(),"preflight")
+        read=s.Key("read","test-read")
+        with patch.object(rt,"identity") as ident,patch.object(s,"verify_tariff",return_value=float(rc.RATE)),patch.object(rt,"verify_inventory") as inv,patch.object(rt,"upload_object") as write,patch.object(s,"delete_owned") as delete:
+            self.assertEqual(rt.preflight(read,PINS,proof(),time.monotonic()+120),rc.expected_weight_files(PINS,cache))
+            self.assertEqual(ident.call_count,2);inv.assert_called_once();write.assert_not_called();delete.assert_not_called()
+            for bad in (s.Key("upload","masked"),s.Key("manage","masked")):
+                with self.assertRaises(ValueError):rt.preflight(bad,PINS,proof(),time.monotonic()+120)
+            with self.assertRaises(ValueError):rt.preflight(read,PINS,proof()|{"requested_at":"wrong"},time.monotonic()+120)
+            write.assert_not_called();delete.assert_not_called()
+    def test_safe_diagnostics(self):
+        for exc in (RuntimeError("https://secret.invalid"),ValueError("private path"),s.HTTPFailure(404,"GET secret","arbitrary-secret")):
+            result=rt.safe_error(exc)
+            self.assertNotIn("secret",result);self.assertNotIn("private",result)
+        self.assertEqual(rt.safe_error(s.HTTPFailure(404,"GET secret","volume_not_found")),"HTTPFailure: HTTP 404 (volume_not_found)")
+        self.assertEqual(rt.safe_error(rc.ValidationFailure("receipt identity mismatch")),"receipt identity mismatch")
+        with patch.object(rt,"list_page",return_value={"files":[{"name":"secret.invalid","size":1}],"folders":[{"name":"secretfolder"}]}):
+            with self.assertRaises(ValueError) as err:rt.verify_inventory(s.Key("read","masked"),rc.expected_weight_files(PINS,cache))
+        result=rt.safe_error(err.exception)
+        self.assertIn("invalid inventory folder",result);self.assertIn("files=1 folders=1",result);self.assertNotIn("secret",result)
     def test_listing_schema_and_deadline(self):
         deadline=time.monotonic()+1
         for bad in ({"files":[],"folders":[],"next_cursor":"more"},{"files":[],"folders":{}}, {"files":[],"folders":[],"next_cursor":False}):
@@ -109,7 +133,7 @@ class Contract(unittest.TestCase):
             rt.verify_inventory("reader",rc.expected_weight_files(PINS,cache),time.monotonic()-1)
         page.assert_not_called()
     def test_append_order_failure_never_deletes_or_retries(self):
-        up=Mock();read=Mock()
+        up=Mock();read=s.Key("read","test-read")
         original=proof()
         for fail in (None,"identity","inventory","asset","manifest"):
             with self.subTest(fail=fail),tempfile.TemporaryDirectory() as d:
