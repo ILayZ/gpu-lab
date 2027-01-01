@@ -738,14 +738,15 @@ def allocation_answer(allocation, gpu_count):
     need={"ram_gb":MIN_ALLOC_RAM,"local_volume_gb":MIN_DISK,"storage_gb":MIN_DISK}
     got={k:number(k) for k in (*need,"share")}
     short=[k for k,least in need.items() if not at_least(got[k],least)]
-    # Lium sends storage_gb: null for some nodes; its definition is not verified.
-    # Qwen4 keeps everything on the local volume (/root), so that size decides,
-    # and the pod measures it before the first copy and stops below the limit.
+    # storage_gb is the limit of the container's own filesystem, null when the
+    # node cannot impose one; local_volume_gb is the volume at /root
+    # (JobQuoteAllocation in https://lium.io/api/openapi.json). Qwen4 keeps
+    # everything in /root, and the pod checks that mount and its free space.
     unknown=WORKLOAD=="qwen4" and TARGET_TIER=="secure" and "storage_gb" in allocation and allocation["storage_gb"] is None and "local_volume_gb" not in short
     if unknown:short.remove("storage_gb")
     share=1/gpu_count
     if got["share"] is None or not math.isclose(got["share"],share,rel_tol=1e-6,abs_tol=0):short.append("share")
-    return {"offered":got,"needed":need|{"share":round(share,6)},"failed":short}|({"unknown":["storage_gb"]} if unknown else {})
+    return {"offered":got,"needed":need|{"share":round(share,6)},"failed":short}|({"container_limit":"not stated","data_on":"local volume"} if unknown else {})
 
 def verify_cached_image(offer, key, receipt, end=None):
     """The tested CUDA12.8 image is >2GB: reject an unknown billable cold pull.
@@ -842,7 +843,7 @@ def secure_node_quotes(matching,key,receipt,receipt_path=None):
             phase="image_cache"
             candidate={**n,"catalogue_price":n["selected_price"],"selected_price":rate}
             verify_cached_image(candidate,key,temp,end)
-            confirmed.append((candidate,temp["image_preflight"],{"mode":"exact_node_get","hours":1,"gpu_count":1,"total_usd":total,"allocated_ram_gb":allocation["ram_gb"],"allocated_local_volume_gb":allocation["local_volume_gb"],"allocated_storage_gb":allocation["storage_gb"],"reservation":False}|({"volume_checked":False} if WORKLOAD=="qwen4" else {})))
+            confirmed.append((candidate,temp["image_preflight"],{"mode":"exact_node_get","hours":1,"gpu_count":1,"total_usd":total,"allocated_ram_gb":allocation["ram_gb"],"allocated_local_volume_gb":allocation["local_volume_gb"],"allocated_storage_gb":allocation["storage_gb"],"reservation":False}|({"volume_checked":False,"container_limit":"not stated" if allocation["storage_gb"] is None else "stated","data_on":"local volume, free space not measured yet"} if WORKLOAD=="qwen4" else {})))
             diagnostics.append({**name,"status":"usable","rate":rate})
         except LiumAPIError as err:
             # diagnostic() retains only the sanitized provider status/code/ID.

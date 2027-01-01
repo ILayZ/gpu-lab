@@ -20,6 +20,30 @@ class Response(io.BytesIO):
 
 
 class ContractSmoke(unittest.TestCase):
+    def test_model_goes_only_to_a_large_enough_local_volume(self):
+        overlay='21 1 0:50 / / rw,relatime - overlay overlay rw,lowerdir=/x\n'
+        volume='30 21 253:3 /pods/1 /root rw,relatime shared:5 - ext4 /dev/mapper/pod-1 rw\n'
+        def check(table,work='/root/qwen4-bench/work',free=161*10**9):
+            events=[]
+            with patch.object(bench,'WORK',Path(work)),patch.object(bench.shutil,'disk_usage',return_value=type('Disk',(),{'free':free})()),\
+                 patch.object(bench,'event',lambda name,**fields:events.append(fields)):
+                try: return bench.local_volume(table),events[0]
+                except RuntimeError as err: return str(err),events[0]
+        free,seen=check(overlay+volume)
+        self.assertEqual((free,seen),(161*10**9,{'mount':'/root','fstype':'ext4','looks_encrypted':True,'free_bytes':161*10**9}))
+        self.assertFalse(check(overlay+volume.replace('/dev/mapper/pod-1','/dev/sda1'))[1]['looks_encrypted'])
+        self.assertEqual(check(overlay+volume,free=100*10**9)[0],100*10**9)
+        self.assertIn('less than 100 GB',check(overlay+volume,free=100*10**9-1)[0])
+        wrong='not on the local volume'
+        for table,work in ((overlay,'/root/qwen4-bench/work'),(overlay+volume,'/tmp/qwen4-bench/work'),(overlay+volume,'/rootless/work'),('','/root/work'),
+                           (overlay+volume.replace('ext4','overlay'),'/root/work'),(overlay+volume+volume.replace(' /root ',' /root/qwen4-bench '),'/root/qwen4-bench/work')):
+            with self.subTest(work=work): self.assertIn(wrong,check(table,work)[0])
+        with tempfile.TemporaryDirectory() as d:  # a link leads out of the volume
+            real=Path(d).resolve(); (real/'volume').mkdir(); (real/'elsewhere').mkdir(); (real/'volume'/'work').symlink_to(real/'elsewhere')
+            with patch.object(bench,'LOCAL_VOLUME',str(real/'volume')):
+                table=overlay+volume.replace(' /root ',f" {real/'volume'} ")
+                self.assertIn(wrong,check(table,real/'volume'/'work')[0]); self.assertEqual(check(table,real/'volume')[0],161*10**9)
+
     def test_format_and_decision_are_graded_apart(self):
         task=bench.TASKS[2]; right=json.dumps(task['expected']); n=len(task['expected'])
         def got(text): return tuple(bench.grade(task,text)[k] for k in ('format_ok','answer_found','correct','pass'))

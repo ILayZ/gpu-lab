@@ -62,6 +62,7 @@ def fakes(work):
     def read(path,*args,**kwargs):
         name=str(path)
         if name=='/proc/meminfo': return f'MemTotal: {62*GB//1024} kB\nMemAvailable: {58*GB//1024} kB\n'
+        if name=='/proc/self/mountinfo': return f'1 0 0:1 / {bench.LOCAL_VOLUME} rw - ext4 /dev/fake rw\n'
         if name=='/sys/fs/cgroup/memory.max': return str(60*GB)
         if name=='/sys/fs/cgroup/memory.current': return str(GB)
         return real_read(path,*args,**kwargs)
@@ -81,7 +82,7 @@ def fakes(work):
 def main():
     with tempfile.TemporaryDirectory() as d:
         work=Path(d)
-        with patch.multiple(bench,RESULTS=work/'results',WORK=work/'work'),fakes(work):
+        with patch.multiple(bench,RESULTS=work/'results',WORK=work/'work',LOCAL_VOLUME=str(work.resolve())),fakes(work):
             with bench.recorded(): bench.run(1200,runtime_cached=True)
             report=bench.validate_directory(bench.RESULTS)
             bench.validate_runtime_result(bench.RESULTS,report)
