@@ -8,6 +8,7 @@ on:
       - 'experiments/model_cache/cache.py'
       - 'experiments/model_cache/stage_lium.py'
       - '.github/workflows/qwen4-runtime-cache.yml'
+      - '.github/workflows/qwen4-runtime-cache-preflight.yml'
       - 'experiments/qwen4/pins.json'
   workflow_dispatch:
     inputs:
@@ -71,7 +72,18 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$SOURCE_RUN" == 53128873066 && "$VOLUME_ID" == 591960e6-9279-4943-be4f-b36b2b3b7d9a ]]
-          # A previous dispatch (including failed/ambiguous) forbids retry.
+          # Separate, successful preflight on this exact main commit is required.
+          preflight_ids="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/qwen4-runtime-cache-preflight.yml/runs?event=workflow_dispatch&head_sha=$GITHUB_SHA&per_page=100" | jq -r --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '.workflow_runs[]|select(.head_sha==$sha and .head_branch=="main" and .head_repository.full_name==$repo and .status=="completed" and .conclusion=="success" and .run_attempt==1 and .actor.id==23453629)|.id')"
+          found=false
+          for id in $preflight_ids; do
+            [[ "$id" =~ ^[0-9]+$ ]]
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" | jq -e 'any(.jobs[]; .name=="preflight" and .conclusion=="success" and any(.steps[]; .name=="Verify the full existing inventory, read-only" and .conclusion=="success"))' >/dev/null; then
+              found=true
+              break
+            fi
+          done
+          test "$found" = true
+          # A previous append dispatch (including failed/ambiguous) forbids retry.
           test "$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/qwen4-runtime-cache.yml/runs?event=workflow_dispatch&per_page=100" --jq '[.total_count, .workflow_runs[0].id]|join(" ")')" = "1 $GITHUB_RUN_ID"
           test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" --jq '[.path,.event,.head_branch,.head_repository.full_name,.status,.conclusion,.head_sha,.run_attempt,.actor.id]|join(" ")')" = ".github/workflows/model-cache-stage.yml workflow_dispatch main $GITHUB_REPOSITORY completed success de52d8f82796a18db7ad5f2f954e3c0fbadd67b4 1 23453629"
           test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN/artifacts?per_page=100" --jq '[.artifacts[]|select(.name=="model-cache-receipt" and .expired==false)|.id]|join(" ")')" = "18397149576"
