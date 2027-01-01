@@ -1,0 +1,106 @@
+name: Qwen4 runtime cache append
+on:
+  pull_request:
+    paths:
+      - 'experiments/model_cache/runtime_cache.py'
+      - 'experiments/model_cache/stage_runtime.py'
+      - 'experiments/model_cache/test_runtime_cache.py'
+      - 'experiments/model_cache/cache.py'
+      - 'experiments/model_cache/stage_lium.py'
+      - '.github/workflows/qwen4-runtime-cache.yml'
+      - '.github/workflows/qwen4-runtime-cache-preflight.yml'
+      - 'experiments/qwen4/pins.json'
+  workflow_dispatch:
+    inputs:
+      volume_id:
+        description: Exact existing ready pilot volume UUID
+        type: string
+        required: true
+      source_run:
+        description: Exact original successful weight staging run
+        type: string
+        required: true
+      confirmation:
+        description: Exact sentence from model_cache/README.md
+        type: string
+        required: true
+permissions: {}
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && 'madrona-grenoble-rental' || format('runtime-cache-pr-{0}', github.run_id) }}
+  cancel-in-progress: false
+jobs:
+  free:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: cd experiments/model_cache && python3 -m unittest -v test_cache test_stage_lium test_runtime_cache
+  append:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' &&
+      github.actor == github.repository_owner && github.actor_id == '23453629' &&
+      github.triggering_actor == github.repository_owner && github.run_attempt == 1 &&
+      inputs.volume_id == '591960e6-9279-4943-be4f-b36b2b3b7d9a' &&
+      inputs.source_run == '53128873066' &&
+      inputs.confirmation == 'append Qwen4 runtime 591960e6-9279-4943-be4f-b36b2b3b7d9a source run 53128873066 within $0.08 7d no GPU'
+    environment: lium-cache-management
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      VOLUME_ID: ${{ inputs.volume_id }}
+      SOURCE_RUN: ${{ inputs.source_run }}
+      CONFIRM: ${{ inputs.confirmation }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate before obtaining any key
+        run: cd experiments/model_cache && python3 -m unittest -v test_cache test_stage_lium test_runtime_cache
+      - name: Verify the singleton attempt and immutable original weight receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN" == 53128873066 && "$VOLUME_ID" == 591960e6-9279-4943-be4f-b36b2b3b7d9a ]]
+          # Separate, successful preflight on this exact main commit is required.
+          preflight_ids="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/qwen4-runtime-cache-preflight.yml/runs?event=workflow_dispatch&head_sha=$GITHUB_SHA&per_page=100" | jq -r --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '.workflow_runs[]|select(.head_sha==$sha and .head_branch=="main" and .head_repository.full_name==$repo and .status=="completed" and .conclusion=="success" and .run_attempt==1 and .actor.id==23453629)|.id')"
+          found=false
+          for id in $preflight_ids; do
+            [[ "$id" =~ ^[0-9]+$ ]]
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" | jq -e 'any(.jobs[]; .name=="preflight" and .conclusion=="success" and any(.steps[]; .name=="Verify the full existing inventory, read-only" and .conclusion=="success"))' >/dev/null; then
+              found=true
+              break
+            fi
+          done
+          test "$found" = true
+          # A previous append dispatch (including failed/ambiguous) forbids retry.
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/qwen4-runtime-cache.yml/runs?event=workflow_dispatch&per_page=100" --jq '[.total_count, .workflow_runs[0].id]|join(" ")')" = "1 $GITHUB_RUN_ID"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" --jq '[.path,.event,.head_branch,.head_repository.full_name,.status,.conclusion,.head_sha,.run_attempt,.actor.id]|join(" ")')" = ".github/workflows/model-cache-stage.yml workflow_dispatch main $GITHUB_REPOSITORY completed success de52d8f82796a18db7ad5f2f954e3c0fbadd67b4 1 23453629"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN/artifacts?per_page=100" --jq '[.artifacts[]|select(.name=="model-cache-receipt" and .expired==false)|.id]|join(" ")')" = "18397149576"
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name model-cache-receipt --dir experiments/model_cache
+      - name: Download and hash exact public runtime on CPU, no provider secret
+        run: python3 experiments/model_cache/stage_runtime.py download --archive "$RUNNER_TEMP/llama-runtime.tar.gz"
+        timeout-minutes: 9
+      - name: Append only exact runtime and separate marker to the already-ready detached volume
+        env:
+          LIUM_CACHE_UPLOAD_READ_MANAGE_KEY: ${{ secrets.LIUM_CACHE_UPLOAD_READ_MANAGE_KEY }}
+          LIUM_CACHE_ACCOUNT_READ_KEY: ${{ secrets.LIUM_CACHE_ACCOUNT_READ_KEY }}
+        run: python3 experiments/model_cache/stage_runtime.py append --archive "$RUNNER_TEMP/llama-runtime.tar.gz"
+        timeout-minutes: 13
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: runtime-cache-receipt
+          path: experiments/model_cache/runtime-cache-receipt.json
+          if-no-files-found: ignore
+          retention-days: 10

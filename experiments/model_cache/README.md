@@ -207,3 +207,57 @@ Do not start if no verified cleanup capability. Actual transfer speed and
 provider transfer wire semantics still unverified until real CPU upload; no GPU
 test authorized by this approval. Cache-only pod materialization and pre-rent
 uncached artifact/time threshold manifest remain separate integration work.
+
+
+## Runtime-only append to the existing Qwen4 pilot (CPU)
+
+The successful weight staging run **53128873066** (artifact **18397149576**)
+created volume `591960e6-9279-4943-be4f-b36b2b3b7d9a`, expiry
+`2027-01-08T10:59:25.216069+00:00`. Its sealed weight manifest and 32,897,839,722
+stored bytes (including 60-byte probe) remain unchanged. The owner asked to
+cache the runtime as well under the same aggregate $0.08 seven-day cap.
+
+The free, separately protected `qwen4-runtime-cache-preflight.yml` workflow runs first on the exact main commit. Its confirmation is:
+
+    preflight Qwen4 runtime 591960e6-9279-4943-be4f-b36b2b3b7d9a source run 53128873066 read only no GPU
+
+It receives only the existing Read key, downloads the exact original receipt, checks complete inventory, detachment, expiry and tariff, and performs no upload, mutation, creation, or deletion. Its successful read step on the same main SHA is required before append. A skipped preflight job does not count. Read-only preflight does not consume any append attempt; the append repeats these exact checks immediately before the first POST. Failures report fixed validation text, bounded inventory shape without object names, or sanitized HTTP status/reason; arbitrary exceptions expose only type. An append dispatch is still one-shot, even if it ended before upload.
+
+The separate `qwen4-runtime-cache.yml` workflow accepts only this exact source
+and volume and a single main-only manual dispatch. The explicit sentence is:
+
+    append Qwen4 runtime 591960e6-9279-4943-be4f-b36b2b3b7d9a source run 53128873066 within $0.08 7d no GPU
+
+It checks the immutable original GitHub Actions run and artifact ID and refuses
+a second workflow dispatch (including prior failed/ambiguous attempts). Existing
+read/upload role keys are available only in the append step, in the same protected
+environment and rental concurrency group. The public 244,927,963-byte llama.cpp
+b13816 CUDA12.8 archive is downloaded to the CPU runner and hashed before any
+provider upload. Only the exact public GitHub release URL and approved GitHub
+asset HTTPS redirect hosts are accepted.
+
+Before a write, verify the original weight receipt against pins, exact account
+listing/identity/detachment, complete known inventory excluding any runtime
+folder, unchanged tariff and expiry. The [official listing docs](https://docs.lium.io/pod-users/volumes)
+state names are relative to /mnt, one folder level per response, and an empty
+prefix lists top level. All known ancestor prefixes must enumerate each
+expected direct folder/file; a folder basename is accepted only if it resolves
+unambiguously to an expected directory, zero-byte markers only for known
+ancestors. Unexpected data or pagination blocks the run. The archive is stored at a separate
+content-addressed runtime path beneath the existing model revision; its canonical
+runtime manifest is uploaded only after the archive is uploaded and independently
+listed with the exact size. The original weights manifest is never rewritten.
+The aggregate upper bound is 33,142,768,398 bytes, **$0.077951791272096** at the
+published tariff for seven days (conservative: runtime is added after creation).
+No new volume, no rental, no paid inference, no added keys, no create/delete and
+no expiry extension. Each presign/PUT/completion and manifest write is attempted
+once. Read-only listing may wait for eventual consistency. A failed/ambiguous
+append is recorded without deleting the original volume or resubmitting a write;
+inspect the exact volume independently. The same original expiry cleanup applies.
+
+A separate runtime receipt and the mounted canonical marker must prove the
+runtime archive before a runtime-cache-ready consumer can start. The consumer
+copies and hashes the mounted archive, and cannot fall back to a GitHub download.
+This PR does not yet activate a paid consumer; the controller/runner integration
+and cold-transfer gate are reviewed separately. Free mock/CPU tests only until
+an exact independent review and protected-main owner dispatch.
