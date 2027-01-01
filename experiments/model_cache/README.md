@@ -103,7 +103,7 @@ key exists only in the protected environment `lium-cache-management`. In job
 secret it does not need, the rental key included, stops. The code cannot check that the read key
 really sees the whole account; that was checked once in the dashboard.
 
-`cleanup` runs after a failed or cancelled `stage`. It gets the receipt without
+`cleanup` runs after every `probe` and after a failed or cancelled `stage`. It gets the receipt without
 keys and deletes at most once, and only the volume whose ID, name, description,
 run and exact creation time match and that no pod of the account uses. Only a
 receipt still in state `checking`, written before the create request, proves that
@@ -118,6 +118,13 @@ deleted and the owner's dashboard showed nothing left.
 visibility to list files, and also Rent or Manage to upload. The rental key sees
 only its own pods, which probably explains the 404 of runs 52963457725,
 53035080283 and 53107491973. Not confirmed until a run with the other key.
+
+**Probe run.** Action `probe` with the sentence `probe Lium volume upload 60
+bytes max $0.01 then delete` does only the first part of `stage`: one new volume,
+one 60 byte file, its exact size in the listing. It reads no weights, its receipt
+ends as `probed`, which no consumer accepts, and `cleanup` deletes the volume
+after success as well as after failure. It tests the same keys and requests the
+real run uses, creation included.
 
 **A few bytes first.** The first two failed runs asked an empty new volume for its files
 and got only 404, so no upload was ever tried. Now `stage` uploads

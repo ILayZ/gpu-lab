@@ -11,6 +11,7 @@ MODEL="ggml-org/Qwen4-35B-A3B-GGUF"
 REV="3491e7cd686ae33d406931faf76db98fc6cb9c06"
 TOTAL=32_897_838_496
 CONFIRM_STAGE="stage Qwen4 cache 7d max $0.08 no GPU"
+CONFIRM_PROBE="probe Lium volume upload 60 bytes max $0.01 then delete"
 RECEIPT=Path(__file__).parent/"cache-receipt.json"
 CLEANUP_RECEIPT=Path(__file__).parent/"cache-cleanup.json"
 PINS=Path(__file__).parent.parent/"qwen4"/"pins.json"
@@ -305,7 +306,8 @@ def scoped_pins():
     require(m["model_repo"]==MODEL and m["model_revision"]==REV and m["total_bytes"]==TOTAL,"only exact approved Qwen4 weights")
     return rows,m
 
-def stage(upload,read,run):
+def stage(upload,read,run,weights=True):
+    """Create one volume and fill it; weights=False stops after the probe file."""
     # "checking" is the proof that no create request was sent: it changes to
     # "requesting" on disk before the POST.
     write_receipt({"name":VOLUME_NAME,"description":description(run),"source_run":run,"state":"checking"})
@@ -317,7 +319,7 @@ def stage(upload,read,run):
     require(not any(x["name"]==VOLUME_NAME for x in listing(read,None)),"cache name already exists, no creation")
     require(isinstance(api(read,"/pods"),list),"account-wide pod listing unavailable, no creation")
     rec={"name":VOLUME_NAME,"description":description(run),
-         "requested_at":now().isoformat(),"source_run":run,"max_bytes":TOTAL+65536,"max_cost_usd":.08,"new_volume_gb_hour_price_usd":rate,"tariff_basis":"new volume per official docs and public shared-config; response has no backend field","state":"requesting"}
+         "requested_at":now().isoformat(),"source_run":run,"max_bytes":TOTAL+65536 if weights else len(PROBE),"max_cost_usd":.08 if weights else .01,"new_volume_gb_hour_price_usd":rate,"tariff_basis":"new volume per official docs and public shared-config; response has no backend field","state":"requesting"}
     write_receipt(rec)
     # One create POST only. The separate cleanup job removes an incomplete upload.
     try:
@@ -338,6 +340,9 @@ def stage(upload,read,run):
         row=find_owned(read,rec)
         if row is None or row["created_at"]!=rec["created_at"]:raise UploadStopped("volume changed during the probe, no weights uploaded")
         require_detached(read,row)
+        if not weights:
+            # Never "ready": no consumer takes it, and the cleanup job deletes it.
+            rec["stored_bytes"]=len(PROBE);rec["state"]="probed";write_receipt(rec);return rec
         for o in rows:
             require(time.monotonic()<deadline,"upload deadline")
             # No "absent" question here: every weight has its own folder, and an
@@ -387,7 +392,7 @@ def cleanup_failed(read,manage,run):
         # A lost receipt or an empty listing cannot rule out a created volume.
         if rec is None:raise ManualDeletion("no staging receipt arrived, a volume may exist")
         if rec.get("state")=="checking":return "nothing_created"
-        # Even a "ready" volume of a failed run goes: consumers accept only a
+        # A probe volume always goes. Even a "ready" volume of a failed run goes: consumers accept only a
         # successful run, so it would cost money and never be used.
         result["volume_id"]=rec.get("volume_id")
         return delete_owned(read,manage,rec)
@@ -412,24 +417,25 @@ def purge(read,manage,vid,source_run):
 # share one key, but a job gets only the role it needs and never both.
 RENTAL_SECRET="LIUM_API_KEY"
 SECRETS={"upload":"LIUM_CACHE_MANAGE_KEY","read":"LIUM_CACHE_ACCOUNT_READ_KEY","manage":"LIUM_CACHE_MANAGE_KEY"}
-NEEDS={"stage":("upload","read"),"cleanup-failed":("read","manage"),"purge":("read","manage")}
+NEEDS={"stage":("upload","read"),"probe":("upload","read"),"cleanup-failed":("read","manage"),"purge":("read","manage")}
 def checked_context(action,vid=None,source_run=None):
     env=os.environ
     require(env.get("GITHUB_REPOSITORY")=="ILayZ/gpu-lab" and env.get("GITHUB_REF")=="refs/heads/main" and env.get("GITHUB_WORKFLOW_REF")=="ILayZ/gpu-lab/.github/workflows/model-cache-stage.yml@refs/heads/main","protected main workflow only")
     require(env.get("GITHUB_EVENT_NAME")=="workflow_dispatch" and env.get("GITHUB_ACTOR")=="ILayZ" and env.get("GITHUB_TRIGGERING_ACTOR")=="ILayZ" and env.get("GITHUB_RUN_ATTEMPT")=="1","first owner dispatch only")
-    expected=CONFIRM_STAGE if action in ("stage","cleanup-failed") else f"delete Qwen4 cache {vid} source run {source_run}"
-    require(env.get("CONFIRM")==expected,"explicit confirmation required")
+    expected={"stage":(CONFIRM_STAGE,),"probe":(CONFIRM_PROBE,),"cleanup-failed":(CONFIRM_STAGE,CONFIRM_PROBE)}.get(action,(f"delete Qwen4 cache {vid} source run {source_run}",))
+    require(env.get("CONFIRM") in expected,"explicit confirmation required")
     run=env.get("GITHUB_RUN_ID","");require(re.fullmatch(r"[0-9]+",run) is not None,"invalid run")
     require(not any(env.get(name) for name in {RENTAL_SECRET,*SECRETS.values()}-{SECRETS[role] for role in NEEDS[action]}),"unexpected credential for this action")
     keys=[Key(role,env.get(SECRETS[role])) for role in NEEDS[action]]
     require(len({k.secret for k in keys})==len(keys),"credentials must be separate")
     return *keys,run
 if __name__=="__main__":
-    p=argparse.ArgumentParser();p.add_argument("action",choices=("stage","cleanup-failed","purge"));p.add_argument("--volume-id");p.add_argument("--source-run");a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument("action",choices=("stage","probe","cleanup-failed","purge"));p.add_argument("--volume-id");p.add_argument("--source-run");a=p.parse_args()
     try:
         vid=canonical_uuid(a.volume_id) if a.action=="purge" else None
         first,second,run=checked_context(a.action,vid,a.source_run)
         if a.action=="stage":r=stage(first,second,run);print(f"Cache ready: {r['volume_id']}, {r['total_bytes']} bytes, expires {r['expires_at']}")
+        elif a.action=="probe":r=stage(first,second,run,weights=False);print(f"Probe of {r['stored_bytes']} bytes uploaded and listed; the cleanup job deletes the volume")
         elif a.action=="cleanup-failed":print(cleanup_failed(first,second,run)["cleanup"])
         else:print(purge(first,second,vid,a.source_run)["cleanup"])
     except Exception as e:

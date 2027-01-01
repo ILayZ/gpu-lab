@@ -28,6 +28,15 @@ class StageTests(unittest.TestCase):
             self.assertEqual((up.role,up.secret,read.role,read.secret,run),("upload","a","read","b","123"));self.assertNotIn("a",repr(up).replace("upload",""))
         for k,bad in (("GITHUB_REF","refs/heads/dev"),("GITHUB_RUN_ATTEMPT","2"),("CONFIRM","wrong"),("GITHUB_ACTOR","not-owner"),("LIUM_CACHE_ACCOUNT_READ_KEY",""),("LIUM_CACHE_ACCOUNT_READ_KEY","a"),("LIUM_CACHE_MANAGE_KEY",""),("LIUM_API_KEY","c")):
             with patch.dict(os.environ,env|{k:bad},clear=True),self.assertRaises(ValueError):s.checked_context("stage")
+    def test_probe_and_stage_need_their_own_sentence(self):
+        for say,allowed in ((s.CONFIRM_STAGE,"stage"),(s.CONFIRM_PROBE,"probe")):
+            with patch.dict(os.environ,self.env()|{"CONFIRM":say},clear=True):
+                s.checked_context("cleanup-failed")
+                for action in ("stage","probe"):
+                    if action==allowed:s.checked_context(action)
+                    else:
+                        with self.assertRaises(ValueError):s.checked_context(action)
+        self.assertIn(f"{len(s.PROBE)} bytes",s.CONFIRM_PROBE)
     def test_find_owned_no_prefix_only(self):
         row=record();rec={"description":row["description"],"requested_at":row["created_at"],"volume_id":VID}
         with patch.object(s,"listing",return_value=[row]):self.assertEqual(s.find_owned("key",rec),row)
@@ -77,7 +86,8 @@ class StageTests(unittest.TestCase):
         self.assertEqual(uses,{"free-transport-tests":[],"stage":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"],"cleanup":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"],"purge":["LIUM_CACHE_ACCOUNT_READ_KEY","LIUM_CACHE_MANAGE_KEY"]})
         for n in ("stage","cleanup","purge"):self.assertIn("environment: lium-cache-management\n",jobs[n])
         self.assertNotIn("secrets.LIUM_API_KEY",text)
-        self.assertIn("needs.stage.result != 'success' && needs.stage.result != 'skipped'",jobs["cleanup"])
+        self.assertIn("always() && needs.stage.result != 'skipped' && (needs.stage.result != 'success' || inputs.action == 'probe') && ",jobs["cleanup"])
+        for sentence in (s.CONFIRM_STAGE,s.CONFIRM_PROBE):self.assertIn(f"inputs.confirmation == '{sentence}'",jobs["stage"])
         gates=lambda n:next(l for l in jobs[n].splitlines() if l.startswith("    if: "))[8:]
         self.assertIn("github.ref == 'refs/heads/main' && github.actor == github.repository_owner",gates("stage"));self.assertTrue(gates("cleanup").endswith(" && "+gates("stage")))
         self.assertEqual(text.count("concurrency:"),1);self.assertIn("'madrona-grenoble-rental'",text[:text.index("\njobs:")])
@@ -210,7 +220,7 @@ class StageTests(unittest.TestCase):
             if isinstance(reply,tuple):raise urllib.error.HTTPError(req.full_url,reply[0],"",{},io.BytesIO(reply[1]))
             r=io.BytesIO(json.dumps(reply).encode());r.status=200;return r
         return calls,open_
-    def run_stage(self,files=None,delete=None,volumes=None,error=s.HTTPFailure,uploads=None,put=None,fails=True,pods=lambda state:[]):
+    def run_stage(self,files=None,delete=None,volumes=None,error=s.HTTPFailure,uploads=None,put=None,fails=True,pods=lambda state:[],weights=True):
         """stage() then cleanup_failed() against a fake Lium with a fake clock.
 
         Like the real one, it answers 404 for a folder without files. files
@@ -253,6 +263,8 @@ class StageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d,contextlib.redirect_stderr(io.StringIO()) as err,contextlib.redirect_stdout(io.StringIO()):
             p=Path(d)/"r.json"
             with patch.object(s,"RECEIPT",p),patch.object(s,"scoped_pins",return_value=(objs,manifest(objs))),patch.object(s,"verify_tariff",return_value=.000014),patch.object(s.API_OPENER,"open",side_effect=provider),patch.object(s,"RangeReader",side_effect=lambda o,*a:io.BytesIO(source[o.path])),patch.object(s.time,"sleep",side_effect=sleep),patch.object(s.time,"monotonic",side_effect=lambda:state["t"]):
+                if not weights:
+                    s.stage(UP,READ,"123",weights=False);self.stored=state["stored"];probed=json.loads(p.read_text());s.cleanup_failed(READ,MANAGE,"123");return probed,calls,self.cleaned()
                 if not fails:s.stage(UP,READ,"123");self.stored=state["stored"];return json.loads(p.read_text()),calls,""
                 with self.assertRaises(error):s.stage(UP,READ,"123")
                 try:s.cleanup_failed(READ,MANAGE,"123")
@@ -272,6 +284,14 @@ class StageTests(unittest.TestCase):
         self.assertEqual({k for k,m,p in self.keys if p=="/volumes/ID/files"},{"read-secret"});self.assertEqual({k for k,m,p in self.keys if m=="POST"},{"upload-secret"});self.assertNotIn("DELETE",{m for _,m,_ in self.keys})
         # The probe is neither in the manifest nor in the size the consumer compares.
         self.assertNotIn("probe",self.stored[names[-1]].decode());self.assertEqual(rec["total_bytes"],s.TOTAL+len(self.stored[names[-1]]));self.assertEqual(rec["stored_bytes"],rec["total_bytes"]+len(s.PROBE));self.assertLessEqual(rec["stored_bytes"],rec["max_bytes"])
+    def test_probe_run_writes_60_bytes_and_its_volume_is_deleted_once(self):
+        rec,calls,cleaned=self.run_stage(weights=False)
+        self.assertEqual((rec["state"],rec["stored_bytes"],rec["max_bytes"],rec["max_cost_usd"],rec["objects"]),("probed",60,60,.01,[]));self.assertEqual(list(self.stored.values()),[s.PROBE])
+        self.assertEqual([c for c in calls if c[0]!="GET"],[("POST","/volumes"),("POST","/volumes/ID/uploads"),("PUT",next(iter(self.stored)).replace(s.REV,"REV")),("DELETE","/volumes/ID")]);self.assertEqual(cleaned["cleanup"],"verified_absent")
+        # No consumer and no purge takes it for a finished cache.
+        self.save(rec)
+        with patch.object(s,"api") as api,contextlib.redirect_stderr(io.StringIO()),self.assertRaisesRegex(s.ManualDeletion,"no ready staging receipt"):s.purge(READ,MANAGE,VID,"123")
+        api.assert_not_called()
     def test_failed_probe_upload_stops_before_the_weights(self):
         for name,args,error in [("refused",{"uploads":(404,b'{"detail":"Volume not found"}')},"volume API POST /volumes/{id}/uploads: HTTP 404 (volume_not_found)"),("no balance",{"uploads":(402,b'{"detail":"SECRET"}')},"HTTP 402"),
                                 ("wrong path",{"uploads":{"path":"other"}},"ValueError"),("two parts",{"uploads":{"part_urls":["https://a.example/1","https://a.example/2"]}},"ValueError"),("no expiry",{"uploads":{"expires_at":None}},"ValueError"),
