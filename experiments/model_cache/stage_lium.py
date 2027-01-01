@@ -93,9 +93,8 @@ class Key:
         self.role=role;self.secret=secret
     def __repr__(self):return f"Key({self.role})"
 # Every request this program may send, by role. No rent, no pod change, no
-# payment, no keys. Lium's volume page asks for a key with account-wide pod
-# visibility to list files, and also for Rent or Manage to upload. The rental
-# key sees only its own pods, the likely reason for the 404 of three runs.
+# payment, no keys. Listing files needs Read and account-wide pod visibility,
+# an upload needs Rent or Manage on top of both.
 ROLES={"upload":{"POST /volumes","POST /volumes/{id}/uploads"},
        "read":{"GET /volumes","GET /pods","GET /volumes/{id}/files"},
        "manage":{"DELETE /volumes/{id}"}}
@@ -450,13 +449,16 @@ def purge(read,manage,vid,source_run):
     return recorded({"source_run":source_run,"volume_id":vid},work)
 
 # Which secrets each action gets. Any other Lium secret in the environment is
-# refused, so a wrong workflow cannot quietly widen a job. Upload and deletion
-# share one key, but a job gets only the role it needs and never both. The fill
+# refused, so a wrong workflow cannot quietly widen a job. Upload has
+# its own key with Read and Manage: Lium support confirmed on 2027-01-01 that a
+# file request needs Read and account-wide pod visibility, which explains the
+# 404 of four runs. Deletion keeps the Manage key without Read. The fill
 # creates its volume with the rental key it has anyway, so that the job with a
 # rented pod never holds the key that can delete.
 RENTAL_KEY="LIUM_API_KEY";READ_KEY="LIUM_CACHE_ACCOUNT_READ_KEY";MANAGE_KEY="LIUM_CACHE_MANAGE_KEY"
-SECRETS=(RENTAL_KEY,READ_KEY,MANAGE_KEY)
-NEEDS={"stage":(("upload",MANAGE_KEY),("read",READ_KEY)),"probe":(("upload",MANAGE_KEY),("read",READ_KEY)),
+UPLOAD_KEY="LIUM_CACHE_UPLOAD_READ_MANAGE_KEY"
+SECRETS=(RENTAL_KEY,READ_KEY,MANAGE_KEY,UPLOAD_KEY)
+NEEDS={"stage":(("upload",UPLOAD_KEY),("read",READ_KEY)),"probe":(("upload",UPLOAD_KEY),("read",READ_KEY)),
        "create":(("upload",RENTAL_KEY),("read",READ_KEY)),"seal":(("read",READ_KEY),),
        "cleanup-failed":(("read",READ_KEY),("manage",MANAGE_KEY)),"purge":(("read",READ_KEY),("manage",MANAGE_KEY))}
 def checked_context(action,vid=None,source_run=None):

@@ -87,20 +87,20 @@ else fails at once. Uploads start once, after that 200. The receipt records
 one of `route_missing`, `volume_not_found`, `unclassified`; provider text is
 never copied.
 
-**Two keys, three roles.** `ROLES` in `stage_lium.py` lists every
+**Three keys, three roles.** `ROLES` in `stage_lium.py` lists every
 request the program can send:
 
 | Role | Secret | Requests | Where |
 |---|---|---|---|
-| upload | `LIUM_CACHE_MANAGE_KEY` (Manage, whole account) | create a volume, start an upload | job `stage` |
+| upload | `LIUM_CACHE_UPLOAD_READ_MANAGE_KEY` (Read and Manage, whole account) | create a volume, start an upload | job `stage` |
 | read | `LIUM_CACHE_ACCOUNT_READ_KEY` (Read, whole account) | list volumes, their files and pods | all three jobs |
 | manage | `LIUM_CACHE_MANAGE_KEY` (Manage) | DELETE one volume | jobs `cleanup`, `purge` |
 
-Lium's Manage scope can also change or delete other pods of the account, so that
-key exists only in the protected environment `lium-cache-management`. In job
-`stage` the code can only create a volume and start uploads with it, in
-`cleanup` and `purge` only send `DELETE /volumes/{id}`. A job that finds a Lium
-secret it does not need, the rental key included, stops. The code cannot check that the read key
+Lium's Manage scope can also change or delete other pods of the account, so both
+keys with it exist only in the protected environment `lium-cache-management`. In
+job `stage` the code can only create a volume and start uploads, in `cleanup` and
+`purge` only send `DELETE /volumes/{id}`. A job that finds a Lium secret it does
+not need, the rental key included, stops. The code cannot check that the read key
 really sees the whole account; that was checked once in the dashboard.
 
 `cleanup` runs after every `probe` and after a failed or cancelled `stage`. It gets the receipt without
@@ -114,12 +114,12 @@ records `unconfirmed` with the reason in `cache-cleanup.json` and asks the owner
 to look in the dashboard. Run 53035080283 used both keys: the failed volume was
 deleted and the owner's dashboard showed nothing left.
 
-**Key visibility is not the reason for the 404.** Lium's volume page asks for
-account-wide pod visibility, and runs 52963457725, 53035080283 and 53107491973
-used the rental key that sees only its own pods. Probe run 53113852692 used the
-Manage key with account-wide visibility for creation and upload and got the same
-404 "volume not found". The volume was deleted. Waiting longer before the upload
-and the listing with the Read key are untested.
+**Why four runs got 404.** Lium support, 2027-01-01: file requests need the Read
+scope and account-wide pod visibility, an upload also Rent or Manage. The rental
+key has Read but sees only its own pods (runs 52963457725, 53035080283 and
+53107491973); the Manage key sees the whole account but has no Read (53113852692).
+A new volume needs no pod and no waiting, and new volumes have no charge per GB
+transferred. Not confirmed by a run with the new key yet.
 
 **Probe run.** Action `probe` with the sentence `probe Lium volume upload 60
 bytes max $0.01 then delete` does only the first part of `stage`: one new volume,
@@ -145,8 +145,9 @@ with field names and words from fixed lists.
 ## Filling the volume from a rented pod
 
 Four runs could not use Lium's file API for a listed volume: 404 "Volume not
-found" (last one 53113852692). The documented way is a pod with the volume at
-`/mnt`, so action `fill` does that:
+found" (last one 53113852692). The cause was the keys, so
+this is only the fallback if the upload still fails. Action `fill` uses a pod
+with the volume at `/mnt`:
 
 1. A free quote. Without a usable pod nothing is created.
 2. `stage_lium.py create` makes the empty volume, with the rental key.
