@@ -32,10 +32,14 @@ RUNTIME_ROOT = WEIGHT_ROOT + "runtime/" + ASSET_SHA + "/"
 ASSET_PATH = RUNTIME_ROOT + ASSET_NAME
 MANIFEST_PATH = RUNTIME_ROOT + "runtime-manifest.json"
 URL = "https://github.com/ggml-org/llama.cpp/releases/download/b13816/" + ASSET_NAME
+CONFIRM_PREFLIGHT = f"preflight Qwen4 runtime {VOLUME_ID} source run {SOURCE_RUN} read only no GPU"
 CONFIRM_APPEND = f"append Qwen4 runtime {VOLUME_ID} source run {SOURCE_RUN} within $0.08 7d no GPU"
 
+class ValidationFailure(ValueError):
+    """Fixed local reason, never provider text."""
+
 def require(ok, msg):
-    if not ok: raise ValueError(msg)
+    if not ok: raise ValidationFailure(msg)
 
 def exact(d, fields):
     require(isinstance(d, dict) and all(type(d.get(k)) is type(v) and d[k] == v for k,v in fields.items()),
