@@ -74,6 +74,7 @@ IMAGE_EXCEPTIONS = {"birefnet": "one BiRefNet rental, owner 2027-01-01", "qwen4"
 QWEN_NODES = 10  # free questions, three requests each
 SEARCH_S = 90  # all questions together: shorter than IMAGE_EVIDENCE_S and the quote step
 CALL_S = 10
+QWEN_CONTAINER_GB = 10  # Qwen4 writes to the local volume, hardly anything to the container itself
 IMAGE_EVIDENCE_S = 180  # from the provider's answer to the rent request
 QWEN_RESULTS = {"install.log", "versions.txt", "gpu.csv", "events.jsonl", "resources.json", "transfer.json", "qwen-report.json", "server.log"}
 ALOMA_RESULTS = {"install.log", "versions.txt", "gpu.csv", "aloma-report.json", "aloma-report.log"}
@@ -735,7 +736,7 @@ def allocation_answer(allocation, gpu_count):
     """The offered share of a node against what we need: our numbers and its numbers."""
     allocation=allocation if isinstance(allocation,dict) else {}
     number=lambda k:allocation[k] if type(allocation.get(k)) in (int,float) and 0<=allocation[k]<=10**9 else None
-    need={"ram_gb":MIN_ALLOC_RAM,"local_volume_gb":MIN_DISK,"storage_gb":MIN_DISK}
+    need={"ram_gb":MIN_ALLOC_RAM,"local_volume_gb":MIN_DISK,"storage_gb":QWEN_CONTAINER_GB if WORKLOAD=="qwen4" else MIN_DISK}
     got={k:number(k) for k in (*need,"share")}
     short=[k for k,least in need.items() if not at_least(got[k],least)]
     # storage_gb is the limit of the container's own filesystem, null when the
@@ -2189,7 +2190,7 @@ def configure_qwen():
     HERE = HERE.parent / "qwen4"
     # /root is the local volume, whose size the quote states; /tmp is not.
     RESULTS, REMOTE = HERE / "results", "/root/qwen4-bench"
-    MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN = .35, 55, 54, 100, 300
+    MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN = .35, 30, 30, 40, 300
     TARGET_MINUTES, TARGET_TIER, MAX_RENT_ATTEMPTS = int(minutes), tier, 1
     CONFIRM = f"rent Qwen4 RTX4090 {tier} {minutes}m target 1h max $0.35"
     QUOTE_CONFIRM = f"quote only Qwen4 RTX4090 {tier} {minutes}m target max $0.35"
