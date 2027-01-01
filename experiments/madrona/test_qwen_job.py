@@ -54,7 +54,7 @@ def image(*without):
     return reply
 
 
-def node_quote(price=.35,**changes):
+def node_quote(price=.40,**changes):
     """Fake GET /executors/{id}/quote with a complete allocation."""
     def reply(path,**kwargs):
         return {'executor_id':path.split('/')[2],'gpu_count':1,'hours':1,'price_per_hour':price,'total_usd':price,
@@ -93,7 +93,7 @@ class QwenSelection(unittest.TestCase):
             with patch.object(job,'HERE',self.home): return real(plan)
         reader=patch.object(job,'staging_receipt',proof); reader.start(); self.addCleanup(reader.stop)
         write_proof(self.home)
-        self.node=test_job.SafetyTests().node()|{'tier':'secure','price_per_gpu_hour':.35,'ram_gb':55,'disk_free_gb':100,'network_download_mbps':300,'gpu_count':1,'gpu_driver':'595.58.03'}
+        self.node=test_job.SafetyTests().node()|{'tier':'secure','price_per_gpu_hour':.40,'ram_gb':55,'disk_free_gb':100,'network_download_mbps':300,'gpu_count':1,'gpu_driver':'595.58.03'}
 
     def test_price_tier_resources_and_quote(self):
         self.assertEqual(job.MAX_RENT_ATTEMPTS,1);self.assertEqual(job.TARGET_MINUTES,60)
@@ -101,11 +101,11 @@ class QwenSelection(unittest.TestCase):
         self.assertTrue(all((job.HERE/p).is_file() for p in job.PACKAGE_FILES))
         def offers(node): return job.candidate_offers({'count':1,'nodes':[node]})
         offer=offers(self.node)[0]
-        for field,value in [('tier','spot'),('price_per_gpu_hour',.351),('ram_gb',29.9),('disk_free_gb',39),('network_download_mbps',None),('network_download_mbps',299)]:
+        for field,value in [('tier','spot'),('price_per_gpu_hour',.401),('ram_gb',29.9),('disk_free_gb',39),('network_download_mbps',None),('network_download_mbps',299)]:
             self.assertEqual(offers(self.node|{field:value}),[])
-        payload=job.dryrun_payload('pub','123');self.assertTrue(payload['dry_run']);self.assertEqual(payload['min_ram_gb'],30);self.assertEqual(job.MIN_RAM,30);self.assertEqual(job.MIN_ALLOC_RAM,30);self.assertEqual(payload['min_disk_gb'],40);self.assertEqual(payload['min_download_mbps'],300);self.assertEqual(payload['max_price_per_gpu_hour'],.35)
-        paid=job.provision_payload('pub','123',offer);self.assertEqual(paid['expected_price_per_gpu_hour'],.34);self.assertEqual(paid['termination_hours'],1);self.assertFalse(paid['move_on_failed_start'])
-        self.assertFalse(job.valid_price(.351))
+        payload=job.dryrun_payload('pub','123');self.assertTrue(payload['dry_run']);self.assertEqual(payload['min_ram_gb'],30);self.assertEqual(job.MIN_RAM,30);self.assertEqual(job.MIN_ALLOC_RAM,30);self.assertEqual(payload['min_disk_gb'],40);self.assertEqual(payload['min_download_mbps'],300);self.assertEqual(payload['max_price_per_gpu_hour'],.40)
+        paid=job.provision_payload('pub','123',offer);self.assertEqual(paid['expected_price_per_gpu_hour'],.39);self.assertEqual(paid['termination_hours'],1);self.assertFalse(paid['move_on_failed_start'])
+        self.assertFalse(job.valid_price(.401))
 
     def test_cache_volume_is_required_and_requested(self):
         offer=job.candidate_offers({'count':1,'nodes':[self.node]})[0]
@@ -173,12 +173,12 @@ class QwenSelection(unittest.TestCase):
         # Fresh interpreter: Madrona defaults and ALoMa keep the old cap.
         code='import lium_job as j; assert j.MAX_PRICE == .30; j.configure_aloma(); assert j.MAX_PRICE == .30 and j.CONFIRM.endswith("max $0.30")'
         subprocess.run([sys.executable,'-B','-c',code],cwd=Path(job.__file__).parent,check=True)
-        self.assertEqual(job.MAX_PRICE,.35)
+        self.assertEqual(job.MAX_PRICE,.40)
         text=(Path(job.__file__).parents[2]/'.github/workflows/qwen4-gpu.yml').read_text()
         for phrase in (job.QUOTE_CONFIRM,job.CONFIRM):
-            self.assertTrue(phrase.endswith('max $0.35'))
+            self.assertTrue(phrase.endswith('max $0.40'))
             self.assertEqual(text.count("format('"+phrase.replace('secure 60m','{0} {1}m')+"{2}'"),1)
-        self.assertNotIn('$0.30',text)
+        self.assertNotIn('$0.30',text); self.assertNotIn('$0.35',text)
 
     def test_pod_output_is_echoed_once_and_inert(self):
         with tempfile.TemporaryDirectory() as d,patch.object(job,'RESULTS',Path(d)),patch('builtins.print') as out:
@@ -199,7 +199,7 @@ class QwenSelection(unittest.TestCase):
     def test_catalogue_summary_counts_and_sole_blockers(self):
         ids=(f'00000000-0000-4000-8000-{i:012d}' for i in range(99))
         def node(**change): return self.node|{'id':next(ids)}|change
-        nodes=[node(price_per_gpu_hour=.41),node(price_per_gpu_hour=.36),node(price_per_gpu_hour=None),
+        nodes=[node(price_per_gpu_hour=.46),node(price_per_gpu_hour=.41),node(price_per_gpu_hour=None),
                node(tier='spot',price_per_gpu_hour=.22),node(network_download_mbps=221),
                node(available_now=False,disk_free_gb=10,price_per_gpu_hour=.10),
                node(id='PRIVATE'),node(gpu_model='RTX 3090')]
@@ -207,10 +207,10 @@ class QwenSelection(unittest.TestCase):
         self.assertEqual((got['rtx4090_nodes'],got['qualifying']),(7,0))
         self.assertEqual(got['rejected_by'],{'busy':1,'disk':1,'identity':1,'network':1,'price':3,'tier':1})
         # The node failing two conditions is not offered as an easy win.
-        self.assertEqual(got['only_blocker'],{'identity':{'nodes':1,'cheapest_usd_per_hour':.35},
-            'network':{'nodes':1,'cheapest_usd_per_hour':.35},'price':{'nodes':3,'cheapest_usd_per_hour':.36},
+        self.assertEqual(got['only_blocker'],{'identity':{'nodes':1,'cheapest_usd_per_hour':.40},
+            'network':{'nodes':1,'cheapest_usd_per_hour':.40},'price':{'nodes':3,'cheapest_usd_per_hour':.41},
             'tier':{'nodes':1,'cheapest_usd_per_hour':.22}})
-        self.assertEqual(got['limits'],{'tier':'secure','max_usd_per_hour':.35,'min_download_mbps':300,'min_disk_gb':40,'min_ram_gb':30})
+        self.assertEqual(got['limits'],{'tier':'secure','max_usd_per_hour':.40,'min_download_mbps':300,'min_disk_gb':40,'min_ram_gb':30})
         self.assertNotIn('PRIVATE',json.dumps(got))
 
     def test_one_gpu_share_of_a_whole_node(self):
@@ -273,7 +273,7 @@ class QwenSelection(unittest.TestCase):
         self.assertEqual(select(quotes=priced)[0],ids[0])
         with patch.object(job,'MIN_DOWN',10): chosen,receipt,_,_=select(quotes=priced,speed={ids[0]:20}); self.assertEqual((chosen,receipt['image_preflight']['node']),(ids[1],ids[1]))
         with patch.object(job,'TARGET_MINUTES',30): self.assertRegex(select(quotes=priced)[0],'^cold transfer gate refused: .*; no rent$')
-        for change in ({'allocation':{'share':1.0,'ram_gb':29,'local_volume_gb':100,'storage_gb':100}},{'total_usd':.36},{'executor_id':VOLUME},{'lines':[]}):
+        for change in ({'allocation':{'share':1.0,'ram_gb':29,'local_volume_gb':100,'storage_gb':100}},{'total_usd':.41},{'executor_id':VOLUME},{'lines':[]}):
             with self.subTest(change=change): self.assertIn('no exact secure GPU quote',select(quotes=node_quote(**change))[0])
 
     def test_slow_answers_stop_the_search_not_the_job(self):
@@ -485,7 +485,7 @@ class QwenSelection(unittest.TestCase):
     def test_summary_agrees_with_selection(self):
         variants=[{},{'gpu_memory_gb':48},{'available_now':False},{'available_gpu_count':0},{'min_rentable_gpu_count':2},
                   {'min_rentable_gpu_count':True},{'disk_free_gb':39},{'ram_gb':29},{'cuda_driver':'12.7'},{'network_upload_mbps':99},
-                  {'network_download_mbps':299},{'tier':'spot'},{'tier':[]},{'price_per_gpu_hour':.351},{'price_per_gpu_hour':float('nan')},
+                  {'network_download_mbps':299},{'tier':'spot'},{'tier':[]},{'price_per_gpu_hour':.401},{'price_per_gpu_hour':float('nan')},
                   {'gpu_count':2,'disk_free_gb':80},{'gpu_count':2,'ram_gb':60,'disk_free_gb':78}]
         for change in variants:
             feed={'count':1,'nodes':[self.node|change]}
@@ -508,9 +508,9 @@ class QwenSelection(unittest.TestCase):
             return json.loads((Path(d)/'quote-only.json').read_text()),' '.join(str(a) for c in out.call_args_list for a in c.args)
 
     def test_empty_quote_explains_itself_and_stays_free(self):
-        feed={'count':1,'nodes':[self.node|{'price_per_gpu_hour':.36}]}
+        feed={'count':1,'nodes':[self.node|{'price_per_gpu_hour':.41}]}
         receipt,log=self.quote(feed)
-        self.assertEqual(receipt['catalogue_summary']['only_blocker'],{'price':{'nodes':1,'cheapest_usd_per_hour':.36}})
+        self.assertEqual(receipt['catalogue_summary']['only_blocker'],{'price':{'nodes':1,'cheapest_usd_per_hour':.41}})
         self.assertIn('Catalogue summary:',log)
         self.assertEqual((receipt['state'],receipt['paid_rental'],receipt['named_rent_requests']),('quote_failed_no_named_rent',False,0))
         def broken(feed): raise ValueError('PRIVATE')
@@ -531,12 +531,12 @@ class QwenSelection(unittest.TestCase):
 
     def test_forward_price_guard_before_boot_ready_and_full_ttl(self):
         now=dt.datetime.now(dt.timezone.utc); hard_end=now+dt.timedelta(hours=1)
-        row={'status':'PENDING','price':None,'pending_price':.36,'price_change_effective_at':(now+dt.timedelta(minutes=40)).isoformat()}
+        row={'status':'PENDING','price':None,'pending_price':.41,'price_change_effective_at':(now+dt.timedelta(minutes=40)).isoformat()}
         with self.assertRaisesRegex(RuntimeError,'price increase overlaps rental'):job.check_price(row,hard_end)
-        with self.assertRaisesRegex(RuntimeError,'price increase overlaps rental'):job.check_price({'status':'PENDING','price':None,'intro_normal_price':.36,'intro_ends_at':now.isoformat()},hard_end)
+        with self.assertRaisesRegex(RuntimeError,'price increase overlaps rental'):job.check_price({'status':'PENDING','price':None,'intro_normal_price':.41,'intro_ends_at':now.isoformat()},hard_end)
         with self.assertRaisesRegex(RuntimeError,'invalid future billed hourly rate'):job.check_price(row|{'pending_price':float('nan')},hard_end)
         self.assertIsNone(job.check_price(row|{'price_change_effective_at':(hard_end+dt.timedelta(seconds=1)).isoformat()},hard_end))
-        self.assertIsNone(job.check_price({'status':'PENDING','price':None,'pending_price':.35},hard_end))
+        self.assertIsNone(job.check_price({'status':'PENDING','price':None,'pending_price':.40},hard_end))
 
 
     def test_tier_pending_is_narrow_and_never_runnable(self):
@@ -571,7 +571,7 @@ class QwenSelection(unittest.TestCase):
     def test_paid_context_mock_full_lifecycle(self):
         pod="123e4567-e89b-12d3-a456-426614174000"
         name=job.pod_name("123")
-        row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status="RUNNING",rental_tier="secure",price=.35,volume={'id':VOLUME},
+        row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status="RUNNING",rental_tier="secure",price=.40,volume={'id':VOLUME},
                  ssh_connect_cmd="ssh -p 40100 root@85.247.15.144",removal_scheduled_at=dt.datetime.now(dt.timezone.utc).isoformat())
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
         pending=row|{"status":"PENDING","rental_tier":" ","price":None}
@@ -592,8 +592,8 @@ class QwenSelection(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
             with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=with_cache(replies)) as api,patch.object(job.subprocess,'run',side_effect=fake_run),patch.object(job.subprocess,'Popen',side_effect=fake_popen),patch.object(job,'validate_qwen_results') as validate,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'):
                 job.main();validate.assert_called_once_with(Path(d))
-                receipt=json.loads((Path(d)/'controller.json').read_text());self.assertEqual(receipt['state'],'finished');self.assertEqual(receipt['cleanup'],'verified_absent');self.assertEqual(receipt['target_minutes'],60);self.assertEqual(receipt['price_cap_usd_per_hour'],.35);self.assertEqual(receipt['max_requested_hours'],1);self.assertLessEqual(receipt['price_cap_usd_per_hour']*receipt['max_requested_hours'],.35)
-                rents=[c for c in api.call_args_list if c.args[0].endswith('/rent')];self.assertEqual(len(rents),1);self.assertEqual(rents[0].args[2]['expected_price_per_gpu_hour'],.34)
+                receipt=json.loads((Path(d)/'controller.json').read_text());self.assertEqual(receipt['state'],'finished');self.assertEqual(receipt['cleanup'],'verified_absent');self.assertEqual(receipt['target_minutes'],60);self.assertEqual(receipt['price_cap_usd_per_hour'],.40);self.assertEqual(receipt['max_requested_hours'],1);self.assertLessEqual(receipt['price_cap_usd_per_hour']*receipt['max_requested_hours'],.40)
+                rents=[c for c in api.call_args_list if c.args[0].endswith('/rent')];self.assertEqual(len(rents),1);self.assertEqual(rents[0].args[2]['expected_price_per_gpu_hour'],.39)
                 schedule=[c for c in api.call_args_list if c.args[0].endswith('/schedule-removal')];self.assertEqual(len(schedule),1)
                 self.assertAlmostEqual((job.utc(schedule[0].args[2]['removal_scheduled_at'])-job.utc(receipt['request_utc'])).total_seconds(),54*60)
                 self.assertTrue(any(c.args[:2]==(f'/pods/{pod}?expected_name={name}','DELETE') for c in api.call_args_list))
@@ -601,7 +601,7 @@ class QwenSelection(unittest.TestCase):
 
     def test_pending_price_after_target_before_ttl_deletes_without_ssh(self):
         pod="123e4567-e89b-12d3-a456-426614174000"; name=job.pod_name("123"); now=dt.datetime.now(dt.timezone.utc)
-        row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status="PENDING",rental_tier=" ",price=None,pending_price=.36,price_change_effective_at=(now+dt.timedelta(minutes=40)).isoformat(),removal_scheduled_at=now.isoformat())
+        row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status="PENDING",rental_tier=" ",price=None,pending_price=.41,price_change_effective_at=(now+dt.timedelta(minutes=40)).isoformat(),removal_scheduled_at=now.isoformat())
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
         replies=[[template],[],{"count":1,"nodes":[self.node]},[],{"success":True,"pod_id":pod},row,{},row,{},[],{"pod_id":pod,"removed":True}]
         env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_CACHE_ACCOUNT_READ_KEY':'account-read','LIUM_API_KEY':'fake'}
@@ -617,7 +617,7 @@ class QwenSelection(unittest.TestCase):
     def test_empty_tier_boot_expiry_and_missing_running_abort_without_ssh(self):
         pod="123e4567-e89b-12d3-a456-426614174000"; name=job.pod_name("123"); now=dt.datetime.now(dt.timezone.utc)
         template=dict(id=job.TEMPLATE,docker_image="daturaai/pytorch",docker_image_tag=job.TAG)
-        for state,value,price,error in [("PENDING"," ",.35,"boot failed or exceeded"),("RUNNING",None,.35,"rental_tier_mismatch"),("PENDING","unknown",.35,"rental_tier_mismatch"),("RUNNING","secure",None,"unexpected billed hourly rate")]:
+        for state,value,price,error in [("PENDING"," ",.40,"boot failed or exceeded"),("RUNNING",None,.40,"rental_tier_mismatch"),("PENDING","unknown",.40,"rental_tier_mismatch"),("RUNNING","secure",None,"unexpected billed hourly rate")]:
             row=dict(id=pod,pod_name=name,executor_id=test_job.NODE,gpu_count="1",status=state,rental_tier=value,price=price,removal_scheduled_at=now.isoformat())
             replies=[[template],[],{"count":1,"nodes":[self.node]},[],{"success":True,"pod_id":pod},row,{},row,{},[],{"pod_id":pod,"removed":True}]
             env={'CONFIRM':job.CONFIRM,'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ','LIUM_CACHE_ACCOUNT_READ_KEY':'account-read','LIUM_API_KEY':'fake'}
@@ -698,8 +698,8 @@ class RuntimePilot(unittest.TestCase):
                 "image_preflight":NODE_IMAGE|{"node":offer["id"],"template":job.TEMPLATE,"tag":job.TAG,
                                               "checked_utc":dt.datetime.now(dt.timezone.utc).isoformat()}}
     def offer(self):
-        return test_job.SafetyTests().node()|{"tier":"secure","selected_tier":"secure","selected_price":.35,
-                                               "price_per_gpu_hour":.35,"ram_gb":55,"disk_free_gb":100,
+        return test_job.SafetyTests().node()|{"tier":"secure","selected_tier":"secure","selected_price":.40,
+                                               "price_per_gpu_hour":.40,"ram_gb":55,"disk_free_gb":100,
                                                "network_download_mbps":300,"gpu_count":1,"gpu_driver":"595.58.03"}
     def test_runtime_volume_gate_exact_bytes_and_full_copy_reserve(self):
         with patch.dict(os.environ,self.env(),clear=True):job.configure_qwen()
