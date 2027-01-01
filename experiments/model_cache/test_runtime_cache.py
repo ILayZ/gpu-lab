@@ -54,25 +54,54 @@ class Contract(unittest.TestCase):
         self.assertTrue(rt.release_url("https://release-assets.githubusercontent.com/obj?id=opaque"))
     def test_complete_inventory_and_no_unknown_prefix(self):
         wanted=rc.expected_weight_files(PINS,cache)
-        def page(read,prefix):
+        def page(read,prefix,_deadline):
             direct=[{"name":p,"size":n} for p,n in wanted.items() if p.rsplit("/",1)[0]+"/"==prefix]
             children=sorted({prefix+p[len(prefix):].split("/")[0]+"/" for p in wanted if p.startswith(prefix) and "/" in p[len(prefix):]})
             return {"files":direct+([{"name":prefix,"size":0}] if prefix else []),"folders":children}
         with patch.object(rt,"list_page",side_effect=page):
             rt.verify_inventory("read",wanted)
-        def unknown(read,prefix):
-            x=page(read,prefix)
+        def relative(read,prefix,deadline):
+            p=page(read,prefix,deadline)
+            p["folders"]=[name[len(prefix):].removesuffix("/") for name in p["folders"]]
+            return p
+        with patch.object(rt,"list_page",side_effect=relative):
+            rt.verify_inventory("read",wanted)
+        def malformed(read,prefix,deadline):
+            p=page(read,prefix,deadline)
+            if not prefix:p["folders"].append("foreign/")
+            return p
+        with patch.object(rt,"list_page",side_effect=malformed),self.assertRaises(ValueError):
+            rt.verify_inventory("read",wanted)
+        def missing_folder(read,prefix,deadline):
+            p=page(read,prefix,deadline)
+            if not prefix:p["folders"]=[]
+            return p
+        with patch.object(rt,"list_page",side_effect=missing_folder),self.assertRaises(rt.InventoryPending):
+            rt.verify_inventory("read",wanted)
+        def unknown(read,prefix,deadline):
+            x=page(read,prefix,deadline)
             if prefix==rc.WEIGHT_ROOT:x["folders"].append(rc.WEIGHT_ROOT+"runtime/")
             return x
         with patch.object(rt,"list_page",side_effect=unknown),self.assertRaises(ValueError):
             rt.verify_inventory("read",wanted)
-        def wrong_size(read,prefix):
-            x=page(read,prefix)
+        def wrong_size(read,prefix,deadline):
+            x=page(read,prefix,deadline)
             for entry in x["files"]:
                 if entry["name"]==rc.WEIGHT_MANIFEST:entry["size"]+=1
             return x
         with patch.object(rt,"list_page",side_effect=wrong_size),self.assertRaises(ValueError):
             rt.verify_inventory("read",wanted)
+    def test_listing_schema_and_deadline(self):
+        deadline=time.monotonic()+1
+        for bad in ({"files":[],"folders":[],"next_cursor":"more"},{"files":[],"folders":{}}, {"files":[],"folders":[],"next_cursor":False}):
+            with patch.object(s,"api",return_value=bad),self.assertRaises(ValueError):
+                rt.list_page("reader","",deadline)
+        with patch.object(s,"api",return_value={"files":[],"folders":[],"next_cursor":None}) as api:
+            rt.list_page("reader","",deadline)
+            api.assert_called_once_with("reader",f"/volumes/{rc.VOLUME_ID}/files?prefix=&limit=1000",until=deadline)
+        with patch.object(rt,"list_page") as page,self.assertRaises(ValueError):
+            rt.verify_inventory("reader",rc.expected_weight_files(PINS,cache),time.monotonic()-1)
+        page.assert_not_called()
     def test_append_order_failure_never_deletes_or_retries(self):
         up=Mock();read=Mock()
         original=proof()
