@@ -95,8 +95,10 @@ def normalize_folder(raw,prefix,wanted):
     # Full relative paths are official. Accept an immediate child basename
     # (with or without slash) only if it resolves unambiguously to our tree.
     if "/" not in base:candidates.add(prefix+base+"/")
-    matches={p for p in candidates if permitted_directory(p,wanted) and
-             (p.startswith(prefix) or prefix.startswith(p))}
+    # folders is a one-level list, unlike optional zero-byte entries in files.
+    # Never normalize an unknown same-named child into a known ancestor.
+    matches={p for p in candidates if permitted_directory(p,wanted) and p.startswith(prefix)
+             and p!=prefix and "/" not in p[len(prefix):].removesuffix("/")}
     require(len(matches)==1,"unknown or ambiguous inventory folder")
     return matches.pop()
 
