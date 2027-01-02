@@ -65,6 +65,7 @@ COPY_LIMIT_S=600  # first use measures the volume; a slow one must not eat the h
 MODES=('free','schema','think')
 REPEATS=2
 THINK_PASSES=3  # at most; passes() says how many a set gets
+SEED=17  # pass n of the reasoning uses SEED+n: with one seed every pass would be the same sample
 
 
 def require(flag, message):
@@ -557,7 +558,7 @@ def render(task, mode):
 def stream(body, max_bytes, seconds):
     """One generation: text, time to the first text, duration and the final record."""
     start=time.monotonic(); first=None; chunks=[]; terminal=None; n=0
-    with call('/completion',{'seed':17,'cache_prompt':False,'stream':True,'timings_per_token':True}|body,timeout=CALL_LIMIT_S) as resp:
+    with call('/completion',{'seed':SEED,'cache_prompt':False,'stream':True,'timings_per_token':True}|body,timeout=CALL_LIMIT_S) as resp:
         for line in resp:
             n+=len(line); require(n<=max_bytes,'oversized stream')
             require(time.monotonic()-start<=seconds,'generation exceeded its time limit')
@@ -575,23 +576,23 @@ def stream(body, max_bytes, seconds):
     return ''.join(chunks),first,elapsed,terminal
 
 
-def think(task, prompt):
+def think(task, prompt, seed):
     """Reasoning up to its end marker; the marker itself is not part of the text."""
     # The marker is a control token. Unless it is listed here, the server drops
     # it from the text and the stop word never matches.
-    body={'prompt':prompt,'n_predict':THINK_TOKENS,**THINK_SAMPLING,'stop':[THINK_END],'preserved_tokens':[THINK_END]}
+    body={'prompt':prompt,'seed':seed,'n_predict':THINK_TOKENS,**THINK_SAMPLING,'stop':[THINK_END],'preserved_tokens':[THINK_END]}
     text,_,elapsed,end=stream(body,MAX_THINK_STREAM,THINK_LIMIT_S)
     closed=end['stop_type']=='word'
     with (RESULTS/'thinking.jsonl').open('a') as f:
-        f.write(json.dumps({'id':task['id'],'closed':closed,'stop_type':end['stop_type'],'text':text})+'\n')
-    return text,{'thinking_closed':closed,'thinking_stop':end['stop_type'],'thinking_tokens':end['timings']['predicted_n'],'thinking_s':elapsed}
+        f.write(json.dumps({'id':task['id'],'seed':seed,'closed':closed,'stop_type':end['stop_type'],'text':text})+'\n')
+    return text,{'thinking_seed':seed,'thinking_closed':closed,'thinking_stop':end['stop_type'],'thinking_tokens':end['timings']['predicted_n'],'thinking_s':elapsed}
 
 
 def complete(task, mode, repeat):
     """Mode think: reason freely, then give the answer under the same schema as mode schema."""
-    prompt,evidence=render(task,mode); thought={'thinking_closed':True,'thinking_stop':None,'thinking_tokens':0,'thinking_s':0.0}
+    prompt,evidence=render(task,mode); thought={'thinking_seed':None,'thinking_closed':True,'thinking_stop':None,'thinking_tokens':0,'thinking_s':0.0}
     if mode=='think':
-        text,thought=think(task,prompt)
+        text,thought=think(task,prompt,SEED+repeat)
         if not thought['thinking_closed']:  # measured as no answer, never forced into one
             return {'id':task['id'],'mode':mode,'repeat':repeat,'response':'',**grade(task,''),'stop_type':None,'token_limited':thought['thinking_stop']=='limit','template':evidence,**thought}
         prompt+=text+THINK_END
@@ -608,6 +609,7 @@ def check_thinking(row):
     tokens,seconds,stop=row.get('thinking_tokens'),row.get('thinking_s'),row.get('thinking_stop')
     require(type(tokens) is int and type(seconds) in (int,float) and math.isfinite(seconds) and type(row.get('thinking_closed')) is bool,'invalid reasoning evidence')
     require((row['template']['thinking_marker_state']=='open')==(row['mode']=='think'),'reasoning switch mismatch')
+    require('thinking_seed' in row and row['thinking_seed']==(SEED+row['repeat'] if row['mode']=='think' else None),'reasoning seed mismatch')
     if row['mode']!='think': require((tokens,seconds,stop,row['thinking_closed'])==(0,0,None,True),'unexpected reasoning'); return
     require(stop in ('eos','word','limit') and row['thinking_closed']==(stop=='word') and 1<=tokens<=THINK_TOKENS and seconds>0,'invalid reasoning evidence')
     if stop=='limit': require(tokens==THINK_TOKENS,'limit token count mismatch')
@@ -618,8 +620,8 @@ def check_thoughts(path, rows):
     """The file with the reasoning texts belongs to exactly these rows."""
     require(path.is_file() and path.stat().st_size<=MAX_THINK_FILE,'reasoning file missing or too large')
     saved=[json.loads(x) for x in path.read_text().splitlines()]
-    require(all(isinstance(t.get('text'),str) for t in saved) and [(t.get('id'),t.get('closed'),t.get('stop_type')) for t in saved]==
-            [(r['id'],r['thinking_closed'],r['thinking_stop']) for r in rows if r['mode']=='think'],'reasoning file does not match the report')
+    require(all(isinstance(t.get('text'),str) for t in saved) and [(t.get('id'),t.get('seed'),t.get('closed'),t.get('stop_type')) for t in saved]==
+            [(r['id'],r['thinking_seed'],r['thinking_closed'],r['thinking_stop']) for r in rows if r['mode']=='think'],'reasoning file does not match the report')
 
 
 def validate_report(raw):
