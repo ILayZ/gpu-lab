@@ -148,13 +148,21 @@ def local_volume(table=None):
     return free
 
 
+# Generations the controller rents (QWEN_GPU in lium_job.py), as nvidia-smi names them.
+GPU_NAME=re.compile(r'NVIDIA (?:GeForce RTX [345]0[6-9]0(?: Ti)?(?: SUPER)?|RTX (?:A[0-9]{4}|PRO [0-9]{4}[A-Za-z0-9 -]{0,30}|[0-9]{4} Ada(?: Generation)?))')
+
+
+def gpu_fits(name, total, free):
+    return GPU_NAME.fullmatch(name) is not None and total>=24000 and 22500<=free<=total
+
+
 def resources():
     gpu=subprocess.run(['nvidia-smi','--query-gpu=name,memory.total,memory.free,driver_version','--format=csv,noheader,nounits'],capture_output=True,text=True,check=True,timeout=15).stdout.strip()
     rows=list(csv.reader(gpu.splitlines(),skipinitialspace=True))
     require(len(rows)==1 and len(rows[0])==4,'exactly one GPU expected')
     name,total,free,driver=rows[0]; total,free=int(total),int(free)
     event('gpu',name=name,vram_mib=total,vram_free_mib=free,driver=driver)
-    require(name=='NVIDIA GeForce RTX 4090' and 24000<=total<=25000 and free>=22500,'unexpected GPU or insufficient free VRAM')
+    require(gpu_fits(name,total,free),'unexpected GPU or insufficient free VRAM')
     meminfo={r.split(':')[0]:int(r.split()[1])*1024 for r in Path('/proc/meminfo').read_text().splitlines() if r.startswith(('MemTotal:','MemAvailable:'))}
     # Provider rows are decimal GB; kernel values are bytes. Respect cgroup cap.
     ram=meminfo['MemTotal']; avail=meminfo['MemAvailable']
@@ -597,7 +605,7 @@ def validate_directory(dest):
         require(item['bytes']==size and item['sha256']==digest,'weight receipt mismatch')
     require(transfer['source']=='volume' and transfer['copy_bytes_per_s']==report['copy_bytes_per_s'],'transfer rate receipt mismatch')
     res=json.loads((dest/'resources.json').read_text())
-    require(res['gpu']=='NVIDIA GeForce RTX 4090' and 24000<=res['vram_mib']<=25000 and res['vram_free_mib']>=22500 and res['ram_bytes']>=MIN_RAM_BYTES and res['available_bytes']>=MIN_FREE_RAM_BYTES and res['disk_bytes']>=MIN_FREE_DISK_BYTES,'resource receipt mismatch')
+    require(gpu_fits(res['gpu'],res['vram_mib'],res['vram_free_mib']) and res['ram_bytes']>=MIN_RAM_BYTES and res['available_bytes']>=MIN_FREE_RAM_BYTES and res['disk_bytes']>=MIN_FREE_DISK_BYTES,'resource receipt mismatch')
     version=(dest/'versions.txt').read_text();require(PINS['llama_commit'][:7] in version and PINS['model_revision'] in version and sha(HERE/'pins.json') in version,'version receipt mismatch')
     with (dest/'gpu.csv').open() as f:
         rows=list(csv.DictReader(f))
@@ -694,7 +702,7 @@ def run(seconds,runtime_cached=False):
     else:exe,env,version=install_binary('cuda',runtime_limit)
     (RESULTS/'versions.txt').write_text(version+'\n'+PINS['model_revision']+'\n'+sha(HERE/'pins.json')+'\n')
     devices=subprocess.run([str(exe),'--list-devices'],env=env,capture_output=True,text=True,check=True,timeout=20)
-    require('CUDA0' in devices.stdout+devices.stderr and '4090' in devices.stdout+devices.stderr,'llama CUDA backend unavailable')
+    require('CUDA0' in devices.stdout+devices.stderr and hardware['gpu'].removeprefix('NVIDIA ') in devices.stdout+devices.stderr,'llama CUDA backend unavailable')
     stage('copy',mounted=os.path.ismount(VOLUME))
     weights_limit=min(COPY_LIMIT_S,deadline-time.monotonic()-LOAD_LIMIT_S-INFERENCE_MIN_S)
     if runtime_cached:copy_s,files=copy_weights(weights_limit,strict=True)

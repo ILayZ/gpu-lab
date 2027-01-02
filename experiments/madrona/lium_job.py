@@ -57,6 +57,16 @@ WORKLOAD = "madrona"
 STANDALONE = {"aloma", "qwen4", "birefnet", "cachefill"}  # own workflow, strict result files
 TIERED = {"qwen4", "birefnet", "cachefill"}  # exact tier and target time from the dispatch
 PICKED_GPU = {"birefnet", "cachefill"}
+# Secure Qwen4 takes any card the model fits on (20.7 GB used in run 53203653135):
+# 24 GB or more, GeForce 30 series / RTX A or newer. Older 24 GB cards are slow
+# and an unknown name may be one, so both are refused.
+MIN_VRAM = 24
+SETTINGS = None  # what this launch chose, for the receipt
+# name: default, least, most. The pod itself still needs 22.5 GB free video
+# memory, 28 GiB RAM and 36 GB free disk, so the floors stay where they are.
+QWEN_LIMITS = {"max_price": (.40, .05, .50, 2), "min_vram_gb": (24, 24, 96), "min_ram_gb": (30, 30, 256),
+               "min_disk_gb": (40, 40, 500), "min_download_mbps": (300, 100, 5000)}
+QWEN_GPU = re.compile(r"RTX (?:[345]0[6-9]0(?: Ti)?(?: SUPER)?|A[0-9]{4}|PRO [0-9]{4}[A-Za-z0-9 -]{0,30}|[0-9]{4} Ada(?: Generation)?)")
 POD_PREFIX = "madrona-bench-"
 PACKAGE_FILES = ("run.sh", "bench.py", "nvrtc_probe.py")
 RUN_MODE = "gpu"
@@ -327,15 +337,26 @@ def pod_share(n, field):
     return value / total
 
 
+def any_gpu():
+    """Secure Qwen4 picks by memory; its spot dry run has to name one model."""
+    return WORKLOAD == "qwen4" and TARGET_TIER == "secure"
+
+
+def wanted_model(model):
+    if any_gpu():
+        return isinstance(model, str) and QWEN_GPU.fullmatch(model) is not None
+    return model == (TARGET_GPU if WORKLOAD in PICKED_GPU else "RTX 4090")
+
+
 def rejections(n):
     """Yield every unmet rental condition; an eligible node yields nothing.
 
     The only definition of eligibility: selection stops at the first reason,
     the quote summary counts them all, so the two cannot disagree.
     """
-    if n.get("gpu_model") != (TARGET_GPU if WORKLOAD in PICKED_GPU else "RTX 4090"):
+    if not wanted_model(n.get("gpu_model")):
         yield "model"
-    if (not at_least(n.get("gpu_memory_gb"), 12) if WORKLOAD in PICKED_GPU else n.get("gpu_memory_gb") != 24):
+    if (not at_least(n.get("gpu_memory_gb"), MIN_VRAM if any_gpu() else 12) if WORKLOAD in PICKED_GPU or any_gpu() else n.get("gpu_memory_gb") != 24):
         yield "gpu_memory"
     if n.get("available_now") is not True or not at_least(n.get("available_gpu_count"), 1):
         yield "busy"
@@ -371,14 +392,14 @@ def rejections(n):
 
 
 def catalogue_summary(feed):
-    """Why RTX 4090 nodes were rejected: fixed labels and numbers only.
+    """Why nodes were rejected: fixed labels, checked model names and numbers only.
 
     A node counts under every reason it fails. `only_blocker` holds nodes that
     fail exactly one, i.e. what relaxing that single condition would add.
     """
-    rejected, blockers, total, qualifying = {}, {}, 0, 0
+    rejected, blockers, total, qualifying, models = {}, {}, 0, 0, {}
     for n in feed["nodes"]:
-        if n.get("gpu_model") != (TARGET_GPU if WORKLOAD in PICKED_GPU else "RTX 4090"):
+        if not wanted_model(n.get("gpu_model")) or any_gpu() and not at_least(n.get("gpu_memory_gb"), MIN_VRAM):
             continue
         total += 1
         reasons = list(rejections(n))
@@ -389,6 +410,13 @@ def catalogue_summary(feed):
         for reason in reasons:
             rejected[reason] = rejected.get(reason, 0) + 1
         qualifying += not reasons
+        if any_gpu():
+            row = models.setdefault(n["gpu_model"], {"nodes": 0, "qualifying": 0, "cheapest_single_usd_per_hour": None})
+            row["nodes"] += 1
+            row["qualifying"] += not reasons
+            price, known = n.get("price_per_gpu_hour"), row["cheapest_single_usd_per_hour"]
+            if not {"busy", "no_single_gpu"} & set(reasons) and finite_number(price) and price > 0:
+                row["cheapest_single_usd_per_hour"] = price if known is None else min(known, price)
         if len(reasons) == 1:
             row = blockers.setdefault(reasons[0], {"nodes": 0, "cheapest_usd_per_hour": None})
             row["nodes"] += 1
@@ -396,9 +424,10 @@ def catalogue_summary(feed):
             if finite_number(price) and price > 0:
                 known = row["cheapest_usd_per_hour"]
                 row["cheapest_usd_per_hour"] = price if known is None else min(known, price)
-    return {("matching_model_nodes" if WORKLOAD in PICKED_GPU else "rtx4090_nodes"): total, "qualifying": qualifying,
+    label = "matching_memory_nodes" if any_gpu() else "matching_model_nodes" if WORKLOAD in PICKED_GPU else "rtx4090_nodes"
+    return {label: total, "qualifying": qualifying, **({"models": dict(sorted(models.items()))} if any_gpu() else {}),
             "limits": {"tier": TARGET_TIER or "any", "max_usd_per_hour": MAX_PRICE, "min_download_mbps": MIN_DOWN,
-                       "min_disk_gb": MIN_DISK, "min_ram_gb": MIN_RAM},
+                       "min_disk_gb": MIN_DISK, "min_ram_gb": MIN_RAM} | ({"min_vram_gb": MIN_VRAM} if any_gpu() else {}),
             "rejected_by": dict(sorted(rejected.items())), "only_blocker": dict(sorted(blockers.items()))}
 
 
@@ -758,7 +787,7 @@ def verify_cached_image(offer, key, receipt, end=None):
     guarantee; actual boot remains bounded.
     """
     gpu=offer["gpu_model"]
-    full=("NVIDIA GeForce " if gpu.startswith("RTX ") and not gpu.startswith("RTX A") else "NVIDIA ")+gpu
+    full=("NVIDIA GeForce " if re.match(r"RTX [0-9]{4}(?! Ada)",gpu) else "NVIDIA ")+gpu
     driver=offer.get("gpu_driver")
     if not isinstance(driver,str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.?[0-9]*",driver):
         raise RuntimeError("unknown driver for default image check")
@@ -1785,7 +1814,7 @@ def quote_only():
     receipt = {"state": "not_rented", "pod_name": name, "named_rent_requests": 0,
                "workload": WORKLOAD,
                "paid_rental": None, "quote_validated": False,
-               "cleanup": "not_needed", "price_cap_usd_per_hour": MAX_PRICE}
+               "cleanup": "not_needed", "price_cap_usd_per_hour": MAX_PRICE, **({"settings": SETTINGS} if SETTINGS else {})}
     if WORKLOAD in TIERED:
         receipt.update(target_minutes=TARGET_MINUTES, target_tier=TARGET_TIER)
         if WORKLOAD in PICKED_GPU:receipt["target_gpu"]=TARGET_GPU
@@ -1850,7 +1879,7 @@ def main():
     name = pod_name(run_id)
     if any(p.get("pod_name") == name for p in list_pods(key)):
         raise RuntimeError("experiment name already exists; refusing new rent")
-    receipt = {"template": TEMPLATE, "template_tag": TAG, "price_cap_usd_per_hour": MAX_PRICE,
+    receipt = {"template": TEMPLATE, "template_tag": TAG, "price_cap_usd_per_hour": MAX_PRICE, **({"settings": SETTINGS} if SETTINGS else {}),
                "workload": WORKLOAD,
                "max_requested_hours": 1, "state": "not_rented", "cleanup": "not_needed",
                "attempts": []}
@@ -2019,7 +2048,7 @@ def main():
             if telemetry.info["status"] != "complete":
                 raise RuntimeError("results not fully copied; inspect artifacts")
             if WORKLOAD == "qwen4":
-                validate_qwen_results(RESULTS)
+                validate_qwen_results(RESULTS, receipt["selected_model"])
             elif WORKLOAD == "aloma":
                 validate_aloma_results(RESULTS)
             elif WORKLOAD == "birefnet":
@@ -2144,10 +2173,12 @@ def configure_aloma():
     MAX_RENT_ATTEMPTS = 1
 
 
-def validate_qwen_results(dest):
+def validate_qwen_results(dest, model=None):
     # Fixed local code only, never remote-provided executable.
     validator=load_module("qwen_validator", HERE/"bench.py")
     report=validator.validate_directory(dest)
+    if model is not None and not re.fullmatch("NVIDIA (?:GeForce )?"+re.escape(model),json.loads((dest/"resources.json").read_text())["gpu"]):
+        raise RuntimeError("the pod had another GPU than the one we rented")
     if RUNTIME_SOURCE_RUN:validator.validate_runtime_result(dest,report)
 
 
@@ -2159,9 +2190,20 @@ def load_module(name, path):
     return mod
 
 
+def read_settings(limits):
+    """The launch's own choice inside the limits of the code; anything else is no rent."""
+    mod = load_module("settings", Path(__file__).resolve().parent.parent / "gpulab" / "settings.py")
+    text = os.getenv("JOB_SETTINGS", "")
+    price = os.getenv("JOB_MAX_PRICE", "")
+    try:
+        return mod.read({k: mod.Setting(*v) for k, v in limits.items()}, f"max_price={price} {text}" if price else text)
+    except ValueError as err:
+        raise SystemExit(f"{err}; no rent") from None
+
+
 def configure_qwen():
     global WORKLOAD, POD_PREFIX, PACKAGE_FILES, RUN_MODE, HERE, RESULTS, REMOTE, CONFIRM, QUOTE_CONFIRM, MAX_RENT_ATTEMPTS
-    global MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN, TARGET_MINUTES, TARGET_TIER, VOLUME_ID, SOURCE_RUN, RUNTIME_SOURCE_RUN
+    global MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN, TARGET_MINUTES, TARGET_TIER, VOLUME_ID, SOURCE_RUN, RUNTIME_SOURCE_RUN, MIN_VRAM, SETTINGS
     if WORKLOAD != "madrona":
         raise RuntimeError("workload already configured")
     tier, minutes = os.getenv("QWEN_TIER"), os.getenv("QWEN_MINUTES")
@@ -2190,10 +2232,14 @@ def configure_qwen():
     HERE = HERE.parent / "qwen4"
     # /root is the local volume, whose size the quote states; /tmp is not.
     RESULTS, REMOTE = HERE / "results", "/root/qwen4-bench"
-    MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN = .40, 30, 30, 40, 300
+    SETTINGS = read_settings(QWEN_LIMITS)
+    MAX_PRICE, MIN_VRAM, MIN_DISK, MIN_DOWN = (SETTINGS[k] for k in ("max_price", "min_vram_gb", "min_disk_gb", "min_download_mbps"))
+    MIN_RAM = MIN_ALLOC_RAM = SETTINGS["min_ram_gb"]
+    if tier == "spot" and MIN_VRAM != 24:
+        raise SystemExit("min_vram_gb is for secure only; no rent")
     TARGET_MINUTES, TARGET_TIER, MAX_RENT_ATTEMPTS = int(minutes), tier, 1
-    CONFIRM = f"rent Qwen4 RTX4090 {tier} {minutes}m target 1h max $0.40"
-    QUOTE_CONFIRM = f"quote only Qwen4 RTX4090 {tier} {minutes}m target max $0.40"
+    CONFIRM = f"rent Qwen4 {tier} {minutes}m target 1h max ${MAX_PRICE:.2f}"
+    QUOTE_CONFIRM = f"quote only Qwen4 {tier} {minutes}m target max ${MAX_PRICE:.2f}"
     if RUNTIME_SOURCE_RUN:
         suffix=f" runtime cache run {RUNTIME_SOURCE_RUN}"
         CONFIRM+=suffix;QUOTE_CONFIRM+=suffix

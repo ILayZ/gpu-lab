@@ -5,6 +5,7 @@ on:
       - 'experiments/qwen4/**'
       - 'experiments/model_cache/cache.py'
       - 'experiments/gpulab/cold_gate.py'
+      - 'experiments/gpulab/settings.py'
       - 'experiments/madrona/lium_job.py'
       - 'experiments/madrona/test_qwen_job.py'
       - '.github/workflows/qwen4-gpu.yml'
@@ -36,6 +37,16 @@ on:
         default: ''
       runtime_source_run:
         description: 'Exact successful runtime append run (required for current Qwen4 pilot)'
+        type: string
+        required: false
+        default: ''
+      max_price:
+        description: 'Most to pay per hour in USD, 0.05 to 0.50; also part of the confirmation'
+        type: string
+        required: false
+        default: '0.40'
+      settings:
+        description: 'Empty = defaults. min_vram_gb=24 min_ram_gb=30 min_disk_gb=40 min_download_mbps=300'
         type: string
         required: false
         default: ''
@@ -90,7 +101,7 @@ jobs:
           docker pull "$IMAGE"
           docker run --rm --entrypoint /bin/bash -v "$PWD/experiments/qwen4:/src:ro" "$IMAGE" -c 'set -e; mkdir -p /tmp/qwen-preflight; cp /src/bench.py /src/pins.json /src/tasks.json /tmp/qwen-preflight/; python3 -I /tmp/qwen-preflight/bench.py --cuda-runtime-preflight'
   quote-only:
-    if: github.event_name == 'workflow_dispatch' && (inputs.runtime_source_run == '' && inputs.confirmation == format('quote only Qwen4 RTX4090 {0} {1}m target max $0.40{2}', inputs.tier, inputs.minutes, inputs.image_start == 'owner exception 120s' && ' image exception 120s' || '') || inputs.runtime_source_run != '' && inputs.confirmation == format('quote only Qwen4 RTX4090 {0} {1}m target max $0.40 runtime cache run {2}{3}', inputs.tier, inputs.minutes, inputs.runtime_source_run, inputs.image_start == 'owner exception 120s' && ' image exception 120s' || '')) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    if: github.event_name == 'workflow_dispatch' && (inputs.runtime_source_run == '' && inputs.confirmation == format('quote only Qwen4 {0} {1}m target max ${2}{3}', inputs.tier, inputs.minutes, inputs.max_price, inputs.image_start == 'owner exception 120s' && ' image exception 120s' || '') || inputs.runtime_source_run != '' && inputs.confirmation == format('quote only Qwen4 {0} {1}m target max ${2} runtime cache run {3}{4}', inputs.tier, inputs.minutes, inputs.max_price, inputs.runtime_source_run, inputs.image_start == 'owner exception 120s' && ' image exception 120s' || '')) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
     environment: lium-lumine2
     env:
       QWEN_TIER: ${{ inputs.tier }}
@@ -98,6 +109,8 @@ jobs:
       QWEN_VOLUME: ${{ inputs.volume_id }}
       QWEN_SOURCE_RUN: ${{ inputs.source_run }}
       QWEN_RUNTIME_SOURCE_RUN: ${{ inputs.runtime_source_run }}
+      JOB_MAX_PRICE: ${{ inputs.max_price }}
+      JOB_SETTINGS: ${{ inputs.settings }}
       IMAGE_START: ${{ inputs.image_start }}
     permissions:
       contents: read
@@ -152,7 +165,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
   single-gpu:
-    if: github.event_name == 'workflow_dispatch' && (inputs.runtime_source_run == '' && inputs.confirmation == format('rent Qwen4 RTX4090 {0} {1}m target 1h max $0.40{2}', inputs.tier, inputs.minutes, inputs.image_start == 'owner exception 120s' && ' image exception 120s' || '') || inputs.runtime_source_run != '' && inputs.confirmation == format('rent Qwen4 RTX4090 {0} {1}m target 1h max $0.40 runtime cache run {2}{3}', inputs.tier, inputs.minutes, inputs.runtime_source_run, inputs.image_start == 'owner exception 120s' && ' image exception 120s' || '')) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    if: github.event_name == 'workflow_dispatch' && (inputs.runtime_source_run == '' && inputs.confirmation == format('rent Qwen4 {0} {1}m target 1h max ${2}{3}', inputs.tier, inputs.minutes, inputs.max_price, inputs.image_start == 'owner exception 120s' && ' image exception 120s' || '') || inputs.runtime_source_run != '' && inputs.confirmation == format('rent Qwen4 {0} {1}m target 1h max ${2} runtime cache run {3}{4}', inputs.tier, inputs.minutes, inputs.max_price, inputs.runtime_source_run, inputs.image_start == 'owner exception 120s' && ' image exception 120s' || '')) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
     environment: lium-lumine2
     env:
       QWEN_TIER: ${{ inputs.tier }}
@@ -160,6 +173,8 @@ jobs:
       QWEN_VOLUME: ${{ inputs.volume_id }}
       QWEN_SOURCE_RUN: ${{ inputs.source_run }}
       QWEN_RUNTIME_SOURCE_RUN: ${{ inputs.runtime_source_run }}
+      JOB_MAX_PRICE: ${{ inputs.max_price }}
+      JOB_SETTINGS: ${{ inputs.settings }}
       IMAGE_START: ${{ inputs.image_start }}
     permissions:
       contents: read

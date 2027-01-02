@@ -304,6 +304,13 @@ class Telemetry(unittest.TestCase):
             samples=self.events()[-2]['stages']['copy']
             self.assertEqual((samples['gpu_memory_mib'],samples['gpu_util_percent']),(20000,90))
 
+    def test_gpu_fits_by_memory_and_generation(self):
+        for name,total,free in (('GeForce RTX 4090',24564,24120),('GeForce RTX 3090',24576,24200),('RTX A5000',24564,24100),('RTX 4500 Ada Generation',24570,24000),('GeForce RTX 5090',32607,32000)):
+            with self.subTest(name=name):
+                self.assertTrue(bench.gpu_fits('NVIDIA '+name,total,free)); self.assertFalse(bench.gpu_fits('NVIDIA '+name,20475,20400)); self.assertFalse(bench.gpu_fits('NVIDIA '+name,total,22499))
+        for name in ('Tesla P40','NVIDIA TITAN RTX','Quadro RTX 6000','NVIDIA GeForce RTX 2080 Ti','RTX 4090',''):
+            with self.subTest(name=name): self.assertFalse(bench.gpu_fits(name,24576,24200))
+
     def complete_run(self,metrics,before=lambda:None):
         gb=1024**3
         hardware={'gpu':'NVIDIA GeForce RTX 4090','vram_mib':24564,'vram_free_mib':24100,'driver':'580.1','ram_bytes':58*gb,'available_bytes':55*gb,'disk_bytes':200*10**9,'cpus':16}
@@ -321,7 +328,7 @@ class Telemetry(unittest.TestCase):
         with patch.multiple(bench,resources=lambda:before() or hardware,install_binary=lambda mode,s:('llama',{},bench.PINS['llama_commit']),copy_weights=copied,
                             wait_ready=lambda proc,end:time.sleep(.05),gpu_offload=lambda text:(40,20000.0),complete=answer,
                             gpu_metrics=metrics),\
-                patch.object(bench.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'CUDA0: RTX 4090','')),patch.object(bench.subprocess,'Popen',return_value=Server()):
+                patch.object(bench.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'CUDA0: NVIDIA GeForce RTX 4090','')),patch.object(bench.subprocess,'Popen',return_value=Server()):
             with bench.recorded(): bench.run(3000)
 
     def volume(self,root,data=b'weights'*1000,manifest=True):

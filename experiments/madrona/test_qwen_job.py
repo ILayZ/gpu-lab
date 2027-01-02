@@ -82,7 +82,7 @@ def with_cache(replies):
 
 class QwenSelection(unittest.TestCase):
     def setUp(self):
-        names=('IMAGE_EXCEPTION','WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN','RUNTIME_SOURCE_RUN')
+        names=('IMAGE_EXCEPTION','WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','MIN_VRAM','SETTINGS','VOLUME_ID','SOURCE_RUN','RUNTIME_SOURCE_RUN')
         restore=patch.multiple(job,**{n:getattr(job,n) for n in names});restore.start();self.addCleanup(restore.stop)
         with patch.dict(os.environ,{'QWEN_TIER':'secure','QWEN_MINUTES':'60','QWEN_VOLUME':VOLUME,'QWEN_SOURCE_RUN':'123'},clear=True):job.configure_qwen()
         # A receipt outside the repository; everything else keeps the real folder.
@@ -177,8 +177,8 @@ class QwenSelection(unittest.TestCase):
         text=(Path(job.__file__).parents[2]/'.github/workflows/qwen4-gpu.yml').read_text()
         for phrase in (job.QUOTE_CONFIRM,job.CONFIRM):
             self.assertTrue(phrase.endswith('max $0.40'))
-            self.assertEqual(text.count("format('"+phrase.replace('secure 60m','{0} {1}m')+"{2}'"),1)
-        self.assertNotIn('$0.30',text); self.assertNotIn('$0.35',text)
+            self.assertEqual(text.count("format('"+phrase.replace('secure 60m','{0} {1}m').replace('0.40','{2}')+"{3}'"),1)
+        self.assertNotRegex(text,r'\$0\.'); self.assertIn("default: '0.40'",text); self.assertEqual(text.count('JOB_MAX_PRICE: ${{ inputs.max_price }}'),2); self.assertEqual(text.count('JOB_SETTINGS: ${{ inputs.settings }}'),2)
 
     def test_pod_output_is_echoed_once_and_inert(self):
         with tempfile.TemporaryDirectory() as d,patch.object(job,'RESULTS',Path(d)),patch('builtins.print') as out:
@@ -204,14 +204,64 @@ class QwenSelection(unittest.TestCase):
                node(available_now=False,disk_free_gb=10,price_per_gpu_hour=.10),
                node(id='PRIVATE'),node(gpu_model='RTX 3090')]
         got=job.catalogue_summary({'count':len(nodes),'nodes':nodes})
-        self.assertEqual((got['rtx4090_nodes'],got['qualifying']),(7,0))
+        self.assertEqual((got['matching_memory_nodes'],got['qualifying']),(8,1))
         self.assertEqual(got['rejected_by'],{'busy':1,'disk':1,'identity':1,'network':1,'price':3,'tier':1})
         # The node failing two conditions is not offered as an easy win.
         self.assertEqual(got['only_blocker'],{'identity':{'nodes':1,'cheapest_usd_per_hour':.40},
             'network':{'nodes':1,'cheapest_usd_per_hour':.40},'price':{'nodes':3,'cheapest_usd_per_hour':.41},
             'tier':{'nodes':1,'cheapest_usd_per_hour':.22}})
-        self.assertEqual(got['limits'],{'tier':'secure','max_usd_per_hour':.40,'min_download_mbps':300,'min_disk_gb':40,'min_ram_gb':30})
+        self.assertEqual(got['limits'],{'tier':'secure','max_usd_per_hour':.40,'min_download_mbps':300,'min_disk_gb':40,'min_ram_gb':30,'min_vram_gb':24})
+        self.assertEqual(got['models'],{'RTX 3090':{'nodes':1,'qualifying':1,'cheapest_single_usd_per_hour':.40},
+            'RTX 4090':{'nodes':7,'qualifying':0,'cheapest_single_usd_per_hour':.22}})
         self.assertNotIn('PRIVATE',json.dumps(got))
+
+    def configured(self,**env):
+        base={'QWEN_TIER':'secure','QWEN_MINUTES':'60','QWEN_VOLUME':VOLUME,'QWEN_SOURCE_RUN':'123'}
+        with patch.object(job,'WORKLOAD','madrona'),patch.object(job,'HERE',Path(job.__file__).parent),patch.dict(os.environ,base|env,clear=True):
+            job.configure_qwen(); return job.MAX_PRICE,job.MIN_VRAM,job.MIN_RAM,job.MIN_ALLOC_RAM,job.MIN_DISK,job.MIN_DOWN,job.CONFIRM,job.SETTINGS
+
+    def test_a_launch_chooses_settings_inside_the_limits(self):
+        self.assertEqual(self.configured()[:6],(.40,24,30,30,40,300))
+        got=self.configured(JOB_MAX_PRICE='0.45',JOB_SETTINGS='min_vram_gb=32 min_ram_gb=64 min_disk_gb=100 min_download_mbps=500')
+        self.assertEqual(got[:6],(.45,32,64,64,100,500)); self.assertEqual(got[6],'rent Qwen4 secure 60m target 1h max $0.45')
+        self.assertEqual(got[7],{'max_price':.45,'min_vram_gb':32,'min_ram_gb':64,'min_disk_gb':100,'min_download_mbps':500})
+        for env in ({'JOB_MAX_PRICE':'0.51'},{'JOB_MAX_PRICE':'0.4'},{'JOB_SETTINGS':'min_vram_gb=20'},{'JOB_SETTINGS':'min_ram_gb=16'},{'JOB_SETTINGS':'hours=5'},
+                    {'JOB_MAX_PRICE':'0.40','JOB_SETTINGS':'max_price=0.50'},{'QWEN_TIER':'spot','JOB_SETTINGS':'min_vram_gb=32'}):
+            with self.subTest(env=env),self.assertRaisesRegex(SystemExit,'no rent'): self.configured(**env)
+
+    def test_settings_reach_selection(self):
+        with patch.object(job,'MIN_VRAM',32):
+            self.assertEqual(job.candidate_offers({'count':1,'nodes':[self.node]}),[])
+            self.assertEqual(len(job.candidate_offers({'count':1,'nodes':[self.node|{'gpu_model':'RTX 5090','gpu_memory_gb':32}]})),1)
+
+    def test_secure_picks_by_memory_not_by_model(self):
+        def taken(**change):
+            node=self.node|change; offers=job.candidate_offers({'count':1,'nodes':[node]})
+            self.assertEqual(job.catalogue_summary({'count':1,'nodes':[node]})['qualifying'],len(offers)); return bool(offers)
+        for model,gb in (('RTX 4090',24),('RTX 3090',24),('RTX 3090 Ti',24),('RTX A5000',24),('RTX A6000',48),('RTX 5090',32),('RTX 4500 Ada Generation',24),('RTX PRO 6000 Blackwell',96)):
+            with self.subTest(model=model):
+                self.assertTrue(taken(gpu_model=model,gpu_memory_gb=gb)); self.assertFalse(taken(gpu_model=model,gpu_memory_gb=20))
+        for model in ('Tesla P40','Tesla M40','TITAN RTX','Quadro RTX 6000','RTX 2080 Ti','RX 7900 XTX','PRIVATE RTX 3090','RTX 3090 x','',None,7):
+            with self.subTest(model=model): self.assertFalse(taken(gpu_model=model))
+        with patch.object(job,'TARGET_TIER','spot'):
+            self.assertTrue(taken(tier='spot')); self.assertFalse(taken(tier='spot',gpu_model='RTX 3090'))
+            self.assertEqual(job.dryrun_payload('pub','1')['gpu_type'],'RTX 4090')
+
+    def test_another_card_in_the_pod_is_refused(self):
+        class Fake:
+            validate_directory=validate_runtime_result=staticmethod(lambda *a:{})
+        with tempfile.TemporaryDirectory() as d,patch.object(job,'load_module',return_value=Fake):
+            for name,ok in (('NVIDIA GeForce RTX 3090',True),('NVIDIA GeForce RTX 3090 Ti',False),('NVIDIA GeForce RTX 4090',False)):
+                (Path(d)/'resources.json').write_text(json.dumps({'gpu':name}))
+                with self.subTest(name=name):
+                    if ok: job.validate_qwen_results(Path(d),'RTX 3090')
+                    else: self.assertRaisesRegex(RuntimeError,'another GPU',job.validate_qwen_results,Path(d),'RTX 3090')
+
+    def test_full_gpu_name_for_the_image_question(self):
+        for model,full in (('RTX 3090','NVIDIA GeForce RTX 3090'),('RTX A5000','NVIDIA RTX A5000'),('RTX 4500 Ada Generation','NVIDIA RTX 4500 Ada Generation'),('RTX PRO 6000 Blackwell','NVIDIA RTX PRO 6000 Blackwell')):
+            with self.subTest(model=model),patch.object(job,'api',return_value=[]) as api:
+                with self.assertRaisesRegex(RuntimeError,'default image unverified'): job.verify_cached_image(self.node|{'gpu_model':model},'key',{})
+                self.assertIn(job.urllib.parse.urlencode({'gpu_model':full})+'&',api.call_args.args[0])
 
     def test_one_gpu_share_of_a_whole_node(self):
         def ids(**change):
@@ -483,7 +533,7 @@ class QwenSelection(unittest.TestCase):
         self.assertIn('deployment-estimate',asked[rent[0]-1]); self.assertEqual(receipt['cold_gate']['image_start_exception']['paid_transfer_bytes'],6491891139)
 
     def test_summary_agrees_with_selection(self):
-        variants=[{},{'gpu_memory_gb':48},{'available_now':False},{'available_gpu_count':0},{'min_rentable_gpu_count':2},
+        variants=[{},{'available_gpu_count':0},{'available_now':False},{'available_gpu_count':0},{'min_rentable_gpu_count':2},
                   {'min_rentable_gpu_count':True},{'disk_free_gb':39},{'ram_gb':29},{'cuda_driver':'12.7'},{'network_upload_mbps':99},
                   {'network_download_mbps':299},{'tier':'spot'},{'tier':[]},{'price_per_gpu_hour':.401},{'price_per_gpu_hour':float('nan')},
                   {'gpu_count':2,'disk_free_gb':80},{'gpu_count':2,'ram_gb':60,'disk_free_gb':78}]
@@ -591,7 +641,7 @@ class QwenSelection(unittest.TestCase):
             self.assertRegex(cmd[-1],r'run.sh cuda [0-9]+$');return test_job.FakeRun(0)
         with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,env,clear=True):
             with patch.object(job,'RESULTS',Path(d)),patch.object(job,'api',side_effect=with_cache(replies)) as api,patch.object(job.subprocess,'run',side_effect=fake_run),patch.object(job.subprocess,'Popen',side_effect=fake_popen),patch.object(job,'validate_qwen_results') as validate,patch.object(job.signal,'signal'),patch.object(job.time,'sleep'):
-                job.main();validate.assert_called_once_with(Path(d))
+                job.main();validate.assert_called_once_with(Path(d),'RTX 4090')
                 receipt=json.loads((Path(d)/'controller.json').read_text());self.assertEqual(receipt['state'],'finished');self.assertEqual(receipt['cleanup'],'verified_absent');self.assertEqual(receipt['target_minutes'],60);self.assertEqual(receipt['price_cap_usd_per_hour'],.40);self.assertEqual(receipt['max_requested_hours'],1);self.assertLessEqual(receipt['price_cap_usd_per_hour']*receipt['max_requested_hours'],.40)
                 rents=[c for c in api.call_args_list if c.args[0].endswith('/rent')];self.assertEqual(len(rents),1);self.assertEqual(rents[0].args[2]['expected_price_per_gpu_hour'],.39)
                 schedule=[c for c in api.call_args_list if c.args[0].endswith('/schedule-removal')];self.assertEqual(len(schedule),1)
@@ -634,7 +684,7 @@ class QwenSelection(unittest.TestCase):
 
 class RuntimePilot(unittest.TestCase):
     def setUp(self):
-        names=('IMAGE_EXCEPTION','WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN','RUNTIME_SOURCE_RUN')
+        names=('IMAGE_EXCEPTION','WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','MIN_VRAM','SETTINGS','VOLUME_ID','SOURCE_RUN','RUNTIME_SOURCE_RUN')
         restore=patch.multiple(job,**{n:getattr(job,n) for n in names});restore.start();self.addCleanup(restore.stop)
         self.rc=job.load_module("rt_contract",job.HERE.parent/"model_cache/runtime_cache.py")
         self.cache=job.load_module("model_cache",job.HERE.parent/"model_cache/cache.py")
