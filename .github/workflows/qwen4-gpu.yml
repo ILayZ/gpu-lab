@@ -44,11 +44,6 @@ on:
         type: string
         required: false
         default: ''
-      image_start:
-        description: 'cached only = the image must be on the node; the exception also accepts a start the provider estimates within 120 s'
-        type: choice
-        options: ['cached only', 'owner exception 120s']
-        default: 'cached only'
 permissions:
   contents: read
 jobs:
@@ -95,7 +90,7 @@ jobs:
           docker pull "$IMAGE"
           docker run --rm --entrypoint /bin/bash -v "$PWD/experiments/qwen4:/src:ro" "$IMAGE" -c 'set -e; mkdir -p /tmp/qwen-preflight; cp /src/bench.py /src/pins.json /src/tasks.json /tmp/qwen-preflight/; python3 -I /tmp/qwen-preflight/bench.py --cuda-runtime-preflight'
   quote-only:
-    if: github.event_name == 'workflow_dispatch' && (inputs.runtime_source_run == '' && inputs.confirmation == format('quote only Qwen4 RTX4090 {0} {1}m target max $0.40{2}', inputs.tier, inputs.minutes, inputs.image_start == 'owner exception 120s' && ' image exception 120s' || '') || inputs.runtime_source_run != '' && inputs.confirmation == format('quote only Qwen4 RTX4090 {0} {1}m target max $0.40 runtime cache run {2}{3}', inputs.tier, inputs.minutes, inputs.runtime_source_run, inputs.image_start == 'owner exception 120s' && ' image exception 120s' || '')) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    if: github.event_name == 'workflow_dispatch' && (inputs.runtime_source_run == '' && inputs.confirmation == format('quote only Qwen4 RTX4090 {0} {1}m target max $0.40', inputs.tier, inputs.minutes) || inputs.runtime_source_run != '' && inputs.confirmation == format('quote only Qwen4 RTX4090 {0} {1}m target max $0.40 runtime cache run {2}', inputs.tier, inputs.minutes, inputs.runtime_source_run)) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
     environment: lium-lumine2
     env:
       QWEN_TIER: ${{ inputs.tier }}
@@ -104,7 +99,6 @@ jobs:
       QWEN_SOURCE_RUN: ${{ inputs.source_run }}
       QWEN_RUNTIME_SOURCE_RUN: ${{ inputs.runtime_source_run }}
       QWEN_SKIP_NODES: ${{ inputs.skip_nodes }}
-      IMAGE_START: ${{ inputs.image_start }}
     permissions:
       contents: read
       actions: read
@@ -158,7 +152,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
   single-gpu:
-    if: github.event_name == 'workflow_dispatch' && (inputs.runtime_source_run == '' && inputs.confirmation == format('rent Qwen4 RTX4090 {0} {1}m target 1h max $0.40{2}', inputs.tier, inputs.minutes, inputs.image_start == 'owner exception 120s' && ' image exception 120s' || '') || inputs.runtime_source_run != '' && inputs.confirmation == format('rent Qwen4 RTX4090 {0} {1}m target 1h max $0.40 runtime cache run {2}{3}', inputs.tier, inputs.minutes, inputs.runtime_source_run, inputs.image_start == 'owner exception 120s' && ' image exception 120s' || '')) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
+    if: github.event_name == 'workflow_dispatch' && (inputs.runtime_source_run == '' && inputs.confirmation == format('rent Qwen4 RTX4090 {0} {1}m target 1h max $0.40', inputs.tier, inputs.minutes) || inputs.runtime_source_run != '' && inputs.confirmation == format('rent Qwen4 RTX4090 {0} {1}m target 1h max $0.40 runtime cache run {2}', inputs.tier, inputs.minutes, inputs.runtime_source_run)) && github.repository == 'ILayZ/gpu-lab' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1
     environment: lium-lumine2
     env:
       QWEN_TIER: ${{ inputs.tier }}
@@ -167,7 +161,6 @@ jobs:
       QWEN_SOURCE_RUN: ${{ inputs.source_run }}
       QWEN_RUNTIME_SOURCE_RUN: ${{ inputs.runtime_source_run }}
       QWEN_SKIP_NODES: ${{ inputs.skip_nodes }}
-      IMAGE_START: ${{ inputs.image_start }}
     permissions:
       contents: read
       actions: read

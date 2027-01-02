@@ -6,7 +6,7 @@ import test_job
 
 class BiRefNetSelection(unittest.TestCase):
     def setUp(self):
-        names=("IMAGE_EXCEPTION","WORKLOAD","POD_PREFIX","PACKAGE_FILES","RUN_MODE","HERE","RESULTS","REMOTE","CONFIRM","QUOTE_CONFIRM","MAX_RENT_ATTEMPTS","MAX_PRICE","MIN_RAM","MIN_ALLOC_RAM","MIN_DISK","MIN_DOWN","TARGET_MINUTES","TARGET_TIER","TARGET_GPU")
+        names=("WORKLOAD","POD_PREFIX","PACKAGE_FILES","RUN_MODE","HERE","RESULTS","REMOTE","CONFIRM","QUOTE_CONFIRM","MAX_RENT_ATTEMPTS","MAX_PRICE","MIN_RAM","MIN_ALLOC_RAM","MIN_DISK","MIN_DOWN","TARGET_MINUTES","TARGET_TIER","TARGET_GPU")
         restore=patch.multiple(job,**{n:getattr(job,n) for n in names})
         restore.start();self.addCleanup(restore.stop)
         with patch.dict(os.environ,{"BIREFNET_GPU":"RTX 3060","BIREFNET_TIER":"secure"},clear=True):job.configure_birefnet()
@@ -80,42 +80,38 @@ exit 0
             self.assertEqual(api.call_count,2)
         with patch.object(job,"api",side_effect=[feed,q,default,good|{"is_cached_template":False,"estimated_seconds":121}]),self.assertRaisesRegex(RuntimeError,"no exact secure GPU quote"):
             job.select_live_offer("pub","123",1,set(),"key",{})
-    def test_exception_must_be_named_in_this_launch(self):
-        self.assertFalse(job.IMAGE_EXCEPTION);plain=(job.CONFIRM,job.QUOTE_CONFIRM)
-        for value in ("","cached only"):
-            with patch.dict(os.environ,{"IMAGE_START":value}):job.allow_image_exception()
-            self.assertFalse(job.IMAGE_EXCEPTION);self.assertEqual((job.CONFIRM,job.QUOTE_CONFIRM),plain)
-        with patch.dict(os.environ,{"IMAGE_START":"yes"}),self.assertRaisesRegex(SystemExit,"no rent"):job.allow_image_exception()
-        with patch.dict(os.environ,{"IMAGE_START":"owner exception 120s"}),patch.object(job,"TARGET_TIER","spot"),self.assertRaisesRegex(SystemExit,"no rent"):job.allow_image_exception()
+    def test_image_rule_is_standing_and_secure_only(self):
+        self.assertTrue(job.missing_image_allowed())
+        for field,value in (("TARGET_TIER","spot"),("WORKLOAD","cachefill"),("WORKLOAD","madrona")):
+            with patch.object(job,field,value):self.assertFalse(job.missing_image_allowed())
         text=(Path(job.__file__).resolve().parents[2]/".github/workflows/birefnet-gpu.yml").read_text()
-        self.assertIn("default: 'cached only'",text);self.assertEqual(text.count("IMAGE_START: ${{ inputs.image_start }}"),2)
-        self.assertEqual(text.count("inputs.image_start == 'owner exception 120s' && ' image exception 120s' || ''"),2)
-    def test_image_exception_and_allocation_diagnostics(self):
+        self.assertNotIn("image_start",text)
+        for sentence in (job.CONFIRM,job.QUOTE_CONFIRM):
+            self.assertIn("format('"+sentence.replace("RTX 3060 secure","{0} {1}")+"', inputs.gpu, inputs.tier)",text)
+    def test_image_rule_and_allocation_diagnostics(self):
         node="00000000-0000-4000-8000-000000000001"
         feed={"count":1,"nodes":[self.node|{"id":node,"gpu_driver":"615.71.09"}]}
         full={"share":1.0,"ram_gb":24,"local_volume_gb":40,"storage_gb":40}
         q={"executor_id":node,"gpu_count":1,"hours":1,"price_per_hour":.15,"total_usd":.15,"lines":[{"item":"compute","unit":"hour","rate_usd":.15,"quantity":1,"amount_usd":.15}],"allocation":full}
         default=[{"docker_image":"daturaai/pytorch","docker_image_tag":job.TAG,"pre_pull":False}]
         missing={"is_cached_template":False,"docker_image_size":6491891139,"estimated_seconds":60,"is_slow_machine":False}
-        # Strict by default, accepted only when this launch names the exception.
-        with patch.object(job,"api",side_effect=[feed,q,default,missing]),self.assertRaisesRegex(RuntimeError,"no exact secure GPU quote"):
+        # Refused wherever the rule does not apply.
+        with patch.object(job,"IMAGE_RULE",{}),patch.object(job,"api",side_effect=[feed,q,default,missing]),self.assertRaisesRegex(RuntimeError,"no exact secure GPU quote"):
             job.select_live_offer("pub","123",1,set(),"key",{})
-        with patch.dict(os.environ,{"BIREFNET_GPU":"RTX 3060","BIREFNET_TIER":"secure","IMAGE_START":"owner exception 120s"},clear=True):job.allow_image_exception()
-        self.assertTrue(job.CONFIRM.endswith("max $0.30 image exception 120s"))
         receipt={}
         with patch.object(job,"api",side_effect=[feed,q,default,missing,[]]):offer=job.select_live_offer("pub","123",1,set(),"key",receipt)
-        row=receipt["image_preflight"]["exception"]
+        row=receipt["image_preflight"]["rule"]
         self.assertEqual(offer["id"],node);self.assertIn("BiRefNet",row["name"]);self.assertIs(row["image_cached"],False)
         self.assertEqual((row["paid_transfer_bytes"],row["estimated_seconds"],row["boot_limit_seconds"],row["max_start_usd"]),(6491891139,60,300,.0125))
-        gate=receipt["cold_gate"];self.assertTrue(gate["allow_paid_pod"]);self.assertEqual(gate["image_start_exception"]["image_cached"],False)
+        gate=receipt["cold_gate"];self.assertTrue(gate["allow_paid_pod"]);self.assertEqual(gate["image_start_rule"]["image_cached"],False)
         self.assertEqual((gate["bytes_by_source"]["cold"],gate["reserve_seconds"]),(job.BIREFNET_COLD_BYTES,720))
         self.assertLessEqual(gate["paid_transfer_budget_seconds"]+720,900)
-        # The same evidence is worth nothing when strict, for another node or when old.
+        # The same evidence is worth nothing without the rule, for another node or when old.
         self.assertIsNotNone(job.image_evidence(offer,receipt));self.assertIsNone(job.image_evidence(offer|{"id":"00000000-0000-4000-8000-000000000002"},receipt))
         old=(job.dt.datetime.now(job.dt.timezone.utc)-job.dt.timedelta(seconds=job.IMAGE_EVIDENCE_S+5)).isoformat()
         for bad in (receipt["image_preflight"]|{"checked_utc":old},None):
             with self.assertRaisesRegex(RuntimeError,"cold transfer gate refused"):job.cold_gate(offer,{"image_preflight":bad})
-        with patch.object(job,"IMAGE_EXCEPTION",False),self.assertRaisesRegex(RuntimeError,"cold transfer gate refused"):job.cold_gate(offer,receipt)
+        with patch.object(job,"IMAGE_RULE",{}),self.assertRaisesRegex(RuntimeError,"cold transfer gate refused"):job.cold_gate(offer,receipt)
         for change in ({"estimated_seconds":121},{"estimated_seconds":None},{"is_slow_machine":True},{"is_slow_machine":None},{"docker_image_size":1},{"is_cached_template":None}):
             with patch.object(job,"api",side_effect=[feed,q,default,missing|change]),self.assertRaisesRegex(RuntimeError,"no exact secure GPU quote"):
                 job.select_live_offer("pub","123",1,set(),"key",{})
@@ -141,7 +137,7 @@ exit 0
                 if path.endswith("/rent"):raise RuntimeError("stop at the paid request")
                 return []
             keygen=lambda cmd,**kwargs:Path(cmd[-1]+".pub").write_text("ssh-ed25519 fake")
-            with tempfile.TemporaryDirectory() as d,patch.object(job,"RESULTS",Path(d)),patch.object(job,"checked_context",return_value=("123","key")),patch.object(job,"IMAGE_EXCEPTION",True),\
+            with tempfile.TemporaryDirectory() as d,patch.object(job,"RESULTS",Path(d)),patch.object(job,"checked_context",return_value=("123","key")),\
                  patch.object(job,"api",side_effect=reply),patch.object(job.subprocess,"run",side_effect=keygen),patch.object(job.signal,"signal"),patch.object(job.time,"sleep"),patch("builtins.print"):
                 with self.assertRaises(RuntimeError) as stop:job.main()
                 return str(stop.exception),asked,json.loads((Path(d)/"controller.json").read_text())
@@ -151,7 +147,7 @@ exit 0
         error,asked,receipt=run({},{})
         rent=[i for i,x in enumerate(asked) if x.endswith("/rent")];self.assertEqual(len(rent),1,error)
         self.assertTrue(asked[rent[0]-1].startswith("/executors/deployment-estimate"))
-        self.assertTrue(receipt["cold_gate"]["allow_paid_pod"]);self.assertEqual(receipt["cold_gate"]["image_start_exception"]["paid_transfer_bytes"],6491891139)
+        self.assertTrue(receipt["cold_gate"]["allow_paid_pod"]);self.assertEqual(receipt["cold_gate"]["image_start_rule"]["paid_transfer_bytes"],6491891139)
     def test_direct_quote_redacted_failure_diagnostics(self):
         a,b="00000000-0000-4000-8000-000000000001","00000000-0000-4000-8000-000000000002"
         feed={"count":2,"nodes":[self.node|{"id":a,"gpu_driver":"615.71.09"},self.node|{"id":b,"gpu_driver":"615.71.09"}]}
