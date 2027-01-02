@@ -50,6 +50,11 @@ on:
         type: string
         required: false
         default: ''
+      skip_nodes:
+        description: 'Node UUIDs to leave out, separated by spaces, e.g. one with a slow volume'
+        type: string
+        required: false
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -107,6 +112,7 @@ jobs:
       JOB_MAX_PRICE: ${{ inputs.max_price }}
       JOB_SETTINGS: ${{ inputs.settings }}
       JOB_PRICE_LIMIT: ${{ vars.QWEN4_PRICE_LIMIT }}
+      QWEN_SKIP_NODES: ${{ inputs.skip_nodes }}
     permissions:
       contents: read
       actions: read
@@ -171,6 +177,7 @@ jobs:
       JOB_MAX_PRICE: ${{ inputs.max_price }}
       JOB_SETTINGS: ${{ inputs.settings }}
       JOB_PRICE_LIMIT: ${{ vars.QWEN4_PRICE_LIMIT }}
+      QWEN_SKIP_NODES: ${{ inputs.skip_nodes }}
     permissions:
       contents: read
       actions: read
