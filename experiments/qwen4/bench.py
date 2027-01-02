@@ -715,14 +715,17 @@ def validate_runtime_result(dest,report):
             'runtime cold fetch observed')
 
 
-def too_slow(copied,total,elapsed,limit,streams=1):
+def too_slow(copied,total,elapsed,limit,still=0):
     """Whether the speed so far cannot finish the copy inside its limit.
 
     Run 53219733062 had 2.2 of 32.9 GB after 90 s and lost ten paid minutes;
-    run 53203653135 had 12.3 GB by then. The size on disk grows in steps of
-    about 2 GB, so one step per stream is always granted.
+    run 53203653135 had 12.3 GB by then. The mount may deliver in steps
+    of about 2 GB, so one step is granted, however many streams read: more would
+    only be a hope, and a hung volume would cost more with more streams.
+    still: seconds without a single new byte, for a mount that hangs later on.
     """
-    return elapsed>=SPEED_CHECK_S and (copied+COPY_STEP*streams)*limit<total*elapsed
+    if elapsed<SPEED_CHECK_S or copied>=total: return False
+    return still>=SPEED_CHECK_S or (copied+COPY_STEP)*limit<total*elapsed
 
 
 def tell_blocks(progress,told):
@@ -738,7 +741,7 @@ def copy_weights(limit,strict=False,streams=1):
     thread and this one keeps the time limit.
     """
     cache=model_cache(); done=[]; failed=[]; start=time.monotonic(); total=sum(v[0] for v in PINS['weights'].values())
-    progress={'bytes':0,'blocks':[]}; told=0
+    progress={'bytes':0,'blocks':[]}; told=0; last,moved=0,start
     # Historic mode retained its 15s hung-mount watchdog grace. Runtime-ready
     # mode has a strict combined transfer budget; do not extend its copy cap.
     if strict:require(limit>0,'no weight copy budget')
@@ -754,8 +757,9 @@ def copy_weights(limit,strict=False,streams=1):
             copied=progress['bytes']
             event('copying',bytes=copied,total_bytes=total,seconds=round(time.monotonic()-start,1))
             require(time.monotonic()<watchdog,'volume copy exceeded its time limit')
-            spent=time.monotonic()-start
-            require(not too_slow(copied,total,spent,limit,streams),f'volume too slow: {copied/1e9:.1f} of {total/1e9:.1f} GB in {spent:.0f} s')
+            now=time.monotonic(); spent=now-start
+            if copied>last: last,moved=copied,now
+            require(not too_slow(copied,total,spent,limit,now-moved),f'volume too slow: {copied/1e9:.1f} of {total/1e9:.1f} GB in {spent:.0f} s, nothing new for {now-moved:.0f} s')
     tell_blocks(progress,told)
     if failed: raise failed[0]
     elapsed=time.monotonic()-start

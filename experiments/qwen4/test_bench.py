@@ -422,15 +422,39 @@ class Telemetry(unittest.TestCase):
             self.assertEqual((work/'a.gguf').read_bytes(),path.read_bytes())
             blocks=[e for e in self.events() if e['event']=='block']; size=path.stat().st_size
             self.assertEqual((sorted(b['block'] for b in blocks),sum(b['bytes'] for b in blocks)),(list(range((size+999)//1000)),size))
-        gb=10**9
-        self.assertTrue(bench.too_slow(2.2*gb,32.9*gb,91,600,1)); self.assertFalse(bench.too_slow(2.2*gb,32.9*gb,91,600,4)); self.assertTrue(bench.too_slow(0,32.9*gb,165,600,4))
+
+    def stopped_at(self,written,total=32_897_838_496):
+        """written(t): bytes after t seconds. When does the check, run every 15 s, end the copy?"""
+        last,moved=0,0
+        for t in range(15,601,15):
+            copied=min(total,written(t))
+            if copied>last: last,moved=copied,t
+            if copied==total: return None
+            if bench.too_slow(copied,total,t,600,t-moved): return t
+        return 600
+
+    def test_more_streams_never_pay_longer_for_a_slow_volume(self):
+        block=2*1024**3; mb=10**6
+        steady=lambda speed: lambda t: int(speed*mb*t)
+        together=lambda speed,streams: lambda t: int(speed*mb*t/(block*streams))*block*streams  # all streams finish their blocks at once
+        self.assertEqual(self.stopped_at(lambda t:0),90)
+        self.assertEqual(self.stopped_at(steady(29)),90)
+        for streams in (1,4,8):
+            with self.subTest(streams=streams): self.assertEqual(self.stopped_at(together(29,streams)),90)
+        # The measured fast machine: 134 and 114 MB/s, also with blocks out of order.
+        for speed in (134,114):
+            self.assertIsNone(self.stopped_at(steady(speed)))
+            for streams in (1,4): self.assertIsNone(self.stopped_at(together(speed,streams)),(speed,streams))
+        # A mount that hangs after a good start is given 90 s, not the average's grace.
+        self.assertEqual(self.stopped_at(lambda t: 134*mb*min(t,150)),240)
+        self.assertFalse(bench.too_slow(100,100,500,600,400))  # all bytes are here, the hash is still running
 
     def test_slow_copy_ends_the_run_early(self):
         bench.RESULTS.mkdir(parents=True,exist_ok=True);bench.WORK.mkdir(parents=True,exist_ok=True);free=threading.Event();self.addCleanup(free.set)
         class Stuck:
             def stage_local(*a):free.wait(30);return []
         start=time.monotonic()
-        with patch.multiple(bench,model_cache=lambda:Stuck,SPEED_CHECK_S=0,COPY_STEP=0),patch.object(threading.Thread,'join',lambda s,t=None:time.sleep(.01)),self.assertRaisesRegex(RuntimeError,'volume too slow: 0.0 of 32.9 GB'):
+        with patch.multiple(bench,model_cache=lambda:Stuck,SPEED_CHECK_S=0,COPY_STEP=0),patch.object(threading.Thread,'join',lambda s,t=None:time.sleep(.01)),self.assertRaisesRegex(RuntimeError,'volume too slow: 0.0 of 32.9 GB in .* nothing new for'):
             bench.copy_weights(600,strict=True)
         self.assertLess(time.monotonic()-start,5)
 

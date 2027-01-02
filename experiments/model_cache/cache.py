@@ -192,10 +192,12 @@ def copy_parallel(obj, root, dest, deadline, streams, progress):
         while at<end:
             require(not failed,"another block failed"); require(time.monotonic()<deadline,"materialization deadline")
             b=os.pread(r,min(CHUNK,end-at),at); require(b,"cache file is shorter than its pin")
+            # The read may have hung for minutes: write only if the copy is still wanted.
+            require(not failed,"another block failed"); require(time.monotonic()<deadline,"materialization deadline")
             if first is None:first=time.monotonic()-begin
             view=memoryview(b)
             while view:
-                n=os.pwrite(w,view,at); view=view[n:]; at+=n
+                n=os.pwrite(w,view,at); require(n>0,"local write made no progress"); view=view[n:]; at+=n
                 with lock:progress["bytes"]+=n
         with lock:progress["blocks"].append({"file":obj.name,"block":index,"bytes":end-start,"first_byte_s":round(first,3),"seconds":round(time.monotonic()-begin,3)})
         ready[index].set()
