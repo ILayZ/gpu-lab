@@ -69,8 +69,7 @@ before.ppm/after.ppm and report.json are local and bounded.
 Only after a **separate owner-approved quote and reviewed live runner**:
 choose a single Lium GPU with provider graphics support; prepare the
 dependencies in a pinned user-space image before rental. A provider may
-offer no working X11/GLX even when CUDA works. Headless Vulkan does not require
-X11 libraries or display. No secrets/Steam login or new storage on an
+offer no working X11/GLX even when CUDA works. Headless Vulkan does not require an active display. The installed NVIDIA ICD can still have X11/GLX library dependencies; verify the exact cached image and its loader dependencies before renting. No secrets/Steam login or new storage on an
 untrusted host. For the optional window test only, use an existing isolated
 local X11 display; the probe does not set one up, elevate privileges, change
 permissions, load kernel modules, modify a host driver, expose any port,
@@ -97,3 +96,76 @@ test requires no commercial game or Steam interaction. A future real-game
 experiment would require independent publisher/platform authorization
 and licensing, plus the owner's own approval. Never bypass DRM, session
 or idle restrictions.
+
+## Stage 1: prepared headless artifact (no compiler downloads on rented GPUs)
+
+The free CPU workflow builds and validates a tiny native bundle (maximum
+2 MiB of executables/shaders, plus a bounded manifest). The bundle is
+available in its `graphics-smoke-cpu` artifact under `prepared-bundle/`;
+`prepared-manifest-sha256.txt` records the separately trusted manifest pin.
+A controller must verify the workflow's exact reviewed commit/run/artifact
+and retain the trusted pin before provisioning, not read a pin from the pod
+and treat that as independent integrity evidence. Use the actual reviewed
+CI artifact (including its ZIP digest and expiry); a local rebuild can
+have different bytes and is not a substitute for its pinned manifest.
+
+Build on the free Ubuntu 24.04 x86_64 CPU worker:
+
+```sh
+cd experiments/graphics_smoke
+pin=$(python3 prepared.py build --out /tmp/graphics-bundle)
+python3 prepared.py run --software-ci --bundle /tmp/graphics-bundle \
+  --manifest-sha256 "$pin" --out /tmp/graphics-prepared-cpu
+```
+
+For a future separately approved GPU run, send only the reviewed checkout
+(`run.py` and `prepared.py`) and three native files plus manifest. No
+compiler, shaders compiler, Mesa, package downloads, model weights, Steam,
+or display is needed on the paid node. The image must already contain
+Python 3.10+ and the userspace Vulkan loader (`libvulkan.so.1`); its
+Ubuntu release, architecture and libc identity must match the free build.
+The NVIDIA ICD may dynamically load libGLX_nvidia and libX11/libXext even
+for a headless draw; include their verified dependencies in the prebuilt
+runtime image, not an apt install on the paid node. Confirm the loader/ICD
+can resolve all runtime libraries; an image on which this has not been
+verified is not ready to rent.
+Missing or mismatched dependencies/ABI fail closed instead of downloading
+an environment. The provider must confirm NVIDIA Vulkan ICD/graphics
+runtime mounts and a single GPU device prior to any rent (NVIDIA container
+driver capabilities `graphics,utility,compute` at container creation;
+`display` is needed for a separate X11 test). Ordinary compute-only
+containers are not sufficient. See
+[NVIDIA driver capabilities](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/docker-specialized.html)
+and [Lium templates](https://docs.lium.io/pod-users/templates).
+
+Future hardware command, NOT a rental/quote or authorization:
+
+```sh
+python3 prepared.py run --bundle /tmp/graphics-bundle \
+  --manifest-sha256 "$TRUSTED_CPU_MANIFEST_SHA256" \
+  --gpu-uuid "$EXPECTED_VULKAN_UUID" --out /tmp/graphics-prepared-gpu
+```
+
+The expected UUID must be independently bound to the exact allocation
+by the reviewed controller (not inferred from a renderer name or from the
+experiment's own result). For a single allocation, independently bind the
+provider-assigned GPU to exactly one NVML/nvidia-smi UUID. Normalize only
+an exact GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx value: strip the GPU-
+prefix and hyphens, lowercase, and require 32 nonzero hex digits. Reject
+missing, ambiguous, MIG or unrecognized UUIDs. Check that the corresponding
+Vulkan device UUID matches; cross-API mapping is still unverified on Lium.
+An absent or invalid report is always a failed run, even if a process exits. The probe rejects ambiguity, wrong UUID, wrong
+mode and wrong pixels; successfully rendering proves only headless
+graphics. A GPU may still lack an isolated NVIDIA X11 display, an
+interactive game or platform authorization. Do not mount an existing
+desktop or try to install Steam on this stage.
+
+Suggested quote gate for a later review: single cheapest compatible
+secure NVIDIA GPU, fixed maximum actual rate $0.30/h, total paid lifetime
+at most 10 minutes ($0.05 compute before other charges), no volumes/no
+weights; provider-confirmed exact graphics-capable cached image, bounded
+startup/SSH/transfer/30s native timeout, upload small allowlisted receipts
+then positively verify deletion and billing. Any unknown charge, cache
+status, runtime capability, UUID mapping or ownership/TTL guard blocks
+rent. No retry. This free PR deliberately does not implement a provider
+controller or dispatch a paid workflow.
