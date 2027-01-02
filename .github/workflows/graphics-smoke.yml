@@ -26,7 +26,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libx11-dev libgl-dev libglx-dev libvulkan-dev mesa-vulkan-drivers libgl1-mesa-dri xvfb xauth glslang-tools
       - name: Unit tests and partial receipt preservation
         working-directory: experiments/graphics_smoke
-        run: python3 -m unittest -v test_smoke
+        run: python3 -m unittest -v test_smoke test_prepared
       - name: Real headless Vulkan, optional X11 and rejected hardware mode
         working-directory: experiments/graphics_smoke
         run: |
@@ -99,6 +99,24 @@ jobs:
           assert inv["matched"] == 0 and inv["devices"]
           assert all(x["name"] and x["device_type"] == 4 and type(x["vendor_id"]) is int and not x["eligible"] for x in inv["devices"])
           assert not Path("results/wrong-mode/vulkan.ppm").exists()
+          PY
+      - name: Build tiny runtime bundle and run prepared entry point on CPU
+        working-directory: experiments/graphics_smoke
+        run: |
+          set -euo pipefail
+          pin=$(python3 prepared.py build --out results/prepared-bundle)
+          [[ "$pin" =~ ^[0-9a-f]{64}$ ]]
+          # The manifest digest must be obtained from trusted free CI, not a pod.
+          printf '%s\n' "$pin" > results/prepared-manifest-sha256.txt
+          env -u DISPLAY -u XAUTHORITY python3 prepared.py run --software-ci \
+            --bundle results/prepared-bundle --manifest-sha256 "$pin" --out results/prepared-cpu
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          r = json.loads(Path("results/prepared-cpu/report.json").read_text())
+          assert r["status"] == "complete" and not r["hardware_verified"]
+          assert r["vulkan"]["vulkan_triangle_verified"] and r["window"]["status"] == "skipped"
+          assert 0 < r["prepared_bytes"] <= 2 * 1024 * 1024
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
