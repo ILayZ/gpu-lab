@@ -2257,7 +2257,7 @@ def configure_qwen():
     elif RUNTIME_SOURCE_RUN:
         raise SystemExit("runtime receipt only supports the authorized pilot; no rent")
     WORKLOAD, POD_PREFIX = "qwen4", "qwen4-bench-"
-    PACKAGE_FILES, RUN_MODE = ("run.sh", "bench.py", "pins.json", "tasks.json", "gp_tasks.json", "hardware.json", "../model_cache/cache.py"), "cuda"
+    PACKAGE_FILES, RUN_MODE = ("run.sh", "bench.py", "pins.json", "tasks.json", "gp_tasks.json", "gp_review.json", "hardware.json", "../model_cache/cache.py"), "cuda"
     if RUNTIME_SOURCE_RUN:
         PACKAGE_FILES+=("../model_cache/runtime_cache.py",);RUN_MODE="cuda-cache"
     HERE = HERE.parent / "qwen4"

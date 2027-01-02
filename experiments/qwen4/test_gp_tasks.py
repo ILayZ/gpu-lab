@@ -5,6 +5,7 @@ import json
 import re
 import unittest
 import bench
+import make_gp_review as single
 import make_gp_tasks as m
 
 DATA=json.loads((m.HERE/'gp_tasks.json').read_text()); TASKS=DATA['tasks']
@@ -55,6 +56,15 @@ class GamePilotTasks(unittest.TestCase):
         for need,versions in seen.items(): self.assertEqual(len(versions),2,need); self.assertNotEqual(versions[True],versions[False])
         self.assertEqual([(r['fix'],r['commit'],r['test'],r['before'],r['after']) for r in DATA['receipts']],[(f.id,f.commit,f.test,False,True) for f in m.FIXES])
         for t in self.of('gp_review'): self.assertNotIn('#',re.sub(r'^### Fragment \d+$','',t['prompt'],flags=re.M))  # a comment would give the fix away
+
+    def test_single_reviews_are_the_same_fragments(self):
+        data=json.loads((m.HERE/'gp_review.json').read_text()); self.assertEqual((m.HERE/'gp_review.json').read_text(),single.dump(single.build()))
+        known={f'{t["id"]}, fragment {n}':(text,good) for t in self.of('gp_review') for n,(text,good) in enumerate(zip(single.fragments(t),t['expected']),1)}
+        self.assertEqual((len(data['tasks']),sorted(data['origin'].values())),(24,sorted(known)))
+        for t in data['tasks']:
+            text,good=known[data['origin'][t['id']]]; self.assertEqual(t['expected'],[good]); self.assertEqual(t['prompt'],f'{single.HEAD}\n\n{text}\n\n{single.TAIL}')
+            self.assertEqual((text.count('Requirement: '),text.count('```')),(1,2)); self.assertTrue(text.endswith('```')); self.assertTrue(bench.grade(t,json.dumps(t['expected']))['pass'])
+        self.assertEqual(sum(t['expected'][0] for t in data['tasks']),12)
 
     def test_notes_answers_are_the_written_ones(self):
         for t,(_,claims) in zip(self.of('gp_notes'),m.NOTES):

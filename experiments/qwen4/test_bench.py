@@ -19,7 +19,7 @@ class Response(io.BytesIO):
     pass
 
 
-PLAIN={'thinking_closed':True,'thinking_stop':None,'thinking_tokens':0,'thinking_s':0.0}
+PLAIN={'thinking_seed':None,'thinking_closed':True,'thinking_stop':None,'thinking_tokens':0,'thinking_s':0.0}
 
 
 def generated(text,stop='eos',tokens=9):
@@ -28,7 +28,7 @@ def generated(text,stop='eos',tokens=9):
 
 def row_of(task,mode,repeat,text):
     """A complete report row as the pod writes it."""
-    thought={'thinking_closed':True,'thinking_stop':'word','thinking_tokens':900,'thinking_s':6.0} if mode=='think' else PLAIN
+    thought={'thinking_seed':17+repeat,'thinking_closed':True,'thinking_stop':'word','thinking_tokens':900,'thinking_s':6.0} if mode=='think' else PLAIN
     return dict(id=task['id'],mode=mode,repeat=repeat,response=text,**bench.grade(task,text),ttft_s=.1,elapsed_s=1,prompt_tokens=100,cache_tokens=0,output_tokens=20,decode_tps=40,prompt_tps=300,
                 stop_type='eos',token_limited=False,**thought,template=bench.template_evidence(task['prompt']+('<think>' if mode=='think' else ''),task))
 
@@ -148,7 +148,7 @@ class ContractSmoke(unittest.TestCase):
         self.assertEqual((sent[1]['n_predict'],sent[1]['stop'],sent[1]['preserved_tokens'],sent[1]['temperature']),(12288,['</think>'],['</think>'],1.0))
         self.assertNotIn('json_schema',sent[1])  # a schema would forbid the reasoning itself
         self.assertEqual((sent[2]['n_predict'],sent[2]['json_schema']),(512,bench.answer_schema(task))); self.assertTrue(sent[2]['prompt'].endswith('<think>view 2 differs</think>'))
-        self.assertEqual(saved,[{'id':task['id'],'closed':True,'stop_type':'word','text':'view 2 differs'}])
+        self.assertEqual(saved,[{'id':task['id'],'seed':17,'closed':True,'stop_type':'word','text':'view 2 differs'}])
         _,row,sent,_=self.think(generated('',stop='word',tokens=1),generated(right)); self.assertTrue(row['pass']); self.assertTrue(sent[2]['prompt'].endswith('<think></think>'))
 
     def test_unfinished_reasoning_gets_no_answer(self):
@@ -158,16 +158,25 @@ class ContractSmoke(unittest.TestCase):
             self.assertEqual((len(sent),row['response'],row['pass'],row['answer_found'],row['correct'],row['token_limited'],saved[0]['closed']),(2,'',False,False,0,stop=='limit',False))
 
     def test_reasoning_file_must_match_the_report(self):
-        rows=[row_of(t,m,r,json.dumps(t['expected'])) for t,m,r in bench.plan()]; good=[{'id':r['id'],'closed':True,'stop_type':'word','text':'so'} for r in rows if r['mode']=='think']
+        rows=[row_of(t,m,r,json.dumps(t['expected'])) for t,m,r in bench.plan()]; good=[{'id':r['id'],'seed':r['thinking_seed'],'closed':True,'stop_type':'word','text':'so'} for r in rows if r['mode']=='think']
         with tempfile.TemporaryDirectory() as d:
             path=Path(d)/'thinking.jsonl'
             with self.assertRaisesRegex(RuntimeError,'missing'): bench.check_thoughts(path,rows)
             def check(saved): path.write_text(''.join(json.dumps(x)+'\n' for x in saved)); bench.check_thoughts(path,rows)
             check(good)
-            for bad in (good[:-1],good+good[:1],good[::-1],[good[0]|{'closed':False}]+good[1:],[good[0]|{'stop_type':'limit'}]+good[1:],[good[0]|{'text':None}]+good[1:]):
+            for bad in (good[:-1],good+good[:1],good[::-1],[good[0]|{'closed':False}]+good[1:],[good[0]|{'seed':18}]+good[1:],[good[0]|{'stop_type':'limit'}]+good[1:],[good[0]|{'text':None}]+good[1:]):
                 with self.assertRaisesRegex(RuntimeError,'does not match'): check(bad)
             check(good)
             with patch.object(bench,'MAX_THINK_FILE',9),self.assertRaisesRegex(RuntimeError,'too large'): bench.check_thoughts(path,rows)
+
+    def test_each_pass_reasons_with_its_own_seed(self):
+        bench.select_tasks('review'); self.addCleanup(bench.select_tasks,'rules'); task=bench.TASKS[0]; bodies=[]; rows=[]
+        for repeat in range(3):
+            with tempfile.TemporaryDirectory() as d,patch.object(bench,'RESULTS',Path(d)),patch.object(bench,'call',side_effect=[rendered(task,'<think>'),generated('so',stop='word',tokens=7),generated('[true]')]) as call:
+                rows.append(bench.complete(task,'think',repeat)); bodies.append([c.args[1] for c in call.call_args_list[1:]])
+        self.assertEqual([(r['repeat'],r['thinking_seed']) for r in rows],[(0,17),(1,18),(2,19)]); self.assertEqual([b[0]['seed'] for b in bodies],[17,18,19])
+        self.assertEqual(len({json.dumps(b[0]|{'seed':0},sort_keys=True) for b in bodies}),1)  # nothing else differs
+        self.assertEqual([(b[1]['seed'],b[1]['temperature']) for b in bodies],[(17,0)]*3)
 
     def test_template_must_obey_the_reasoning_switch(self):
         with self.assertRaisesRegex(RuntimeError,'ignored the reasoning switch'): self.think(tail='<think></think>')
@@ -249,11 +258,11 @@ class ContractSmoke(unittest.TestCase):
             with self.assertRaises(RuntimeError): bench.validate_report(json.dumps(r|{field:value}).encode())
         last=len(rows)-1; self.assertEqual(rows[last]['mode'],'think')
         def changed(i,**fields): return r|{'rows':[row|fields if n==i else row for n,row in enumerate(rows)]}
-        for i,fields in ((0,{'thinking_tokens':5}),(last,{'thinking_tokens':0}),(last,{'thinking_tokens':bench.THINK_TOKENS+1}),(last,{'thinking_closed':False}),(last,{'thinking_stop':'limit'}),
+        for i,fields in ((0,{'thinking_tokens':5}),(last,{'thinking_tokens':0}),(last,{'thinking_tokens':bench.THINK_TOKENS+1}),(last,{'thinking_closed':False}),(last,{'thinking_seed':18}),(last,{'thinking_seed':None}),(0,{'thinking_seed':17}),(last,{'thinking_stop':'limit'}),
                          (last,{'template':rows[0]['template']}),(0,{'template':rows[last]['template']}),(last,{'mode':'schema'})):
             with self.subTest(i=i,fields=fields),self.assertRaises(RuntimeError): bench.validate_report(json.dumps(changed(i,**fields)).encode())
         # A reasoning cut at its cap is a measured failure, not a broken run.
-        cut={k:v for k,v in rows[last].items() if k in ('id','mode','repeat','template','thinking_s')}|{'response':'','stop_type':None,'token_limited':True,'thinking_closed':False,'thinking_stop':'limit','thinking_tokens':bench.THINK_TOKENS}|bench.grade(bench.TASKS[-1],'')
+        cut={k:v for k,v in rows[last].items() if k in ('id','mode','repeat','template','thinking_s','thinking_seed')}|{'response':'','stop_type':None,'token_limited':True,'thinking_closed':False,'thinking_stop':'limit','thinking_tokens':bench.THINK_TOKENS}|bench.grade(bench.TASKS[-1],'')
         short=rows[:-1]+[cut]; fixed=r|{'rows':short,'passed':len(rows)-1,'summary':bench.summarize(short)}
         bench.validate_report(json.dumps(fixed).encode()); last_rule=fixed['summary'][-1]; self.assertEqual((last_rule['mode'],last_rule['answers'],last_rule['thinking_unfinished'],last_rule['completed_answers'],last_rule['limit_answers']),('think',4,1,3,1))
         ended=bench.summarize(rows[:-1]+[cut|{'thinking_stop':'eos','token_limited':False,'thinking_tokens':300}])[-1]; self.assertEqual((ended['completed_answers'],ended['limit_answers'],ended['thinking_unfinished']),(3,0,1))
@@ -317,7 +326,7 @@ class Telemetry(unittest.TestCase):
         def answer(task,mode,repeat):
             time.sleep(.002); text=json.dumps(task['expected'])
             if mode=='think':
-                with (bench.RESULTS/'thinking.jsonl').open('a') as f: f.write(json.dumps({'id':task['id'],'closed':True,'stop_type':'word','text':'so'})+'\n')
+                with (bench.RESULTS/'thinking.jsonl').open('a') as f: f.write(json.dumps({'id':task['id'],'seed':17+repeat,'closed':True,'stop_type':'word','text':'so'})+'\n')
             return row_of(task,mode,repeat,text)
         class Server:
             pid=os.getpid()
@@ -398,6 +407,9 @@ class Telemetry(unittest.TestCase):
         self.assertEqual(json.loads((bench.HERE/'hardware.json').read_text())['tasks']['task_set'],{'default':'rules','options':list(bench.TASK_FILES)})
         rules=bench.plan(); bench.select_tasks('gamepilot'); own=bench.plan()
         self.assertEqual(({t['set'] for t,_,_ in own},len(own),sum(mode=='think' for _,mode,_ in own)),({'gp'},100,20)); self.assertEqual(bench.TASK_FILE.name,'gp_tasks.json')
+        bench.select_tasks('review'); steps=bench.plan(); thoughts=[(t['id'],n) for t,m,n in steps if m=='think']
+        self.assertEqual((len(steps),len(thoughts),len(set(thoughts))),(168,72,72)); self.assertEqual([n for _,n in thoughts],[0]*24+[1]*24+[2]*24)  # whole passes first
+        self.assertEqual([x['planned'] for x in bench.summarize([])],[48,48,72])
         bench.select_tasks('rules'); self.assertEqual(bench.plan(),rules); self.assertEqual(len(rules),136)
         with self.assertRaisesRegex(RuntimeError,'unknown'): bench.select_tasks('../tasks')
 

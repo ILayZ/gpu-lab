@@ -71,7 +71,7 @@ jobs:
           python3 -m unittest -v test_job test_aloma_job test_qwen_job
           bash -n ../qwen4/run.sh
           cd ../qwen4
-          python3 -m unittest -v test_bench test_tasks
+          python3 -m unittest -v test_bench test_tasks test_gp_tasks
   cpu-preflight:
     if: github.event_name == 'pull_request' || inputs.confirmation == ''
     runs-on: ubuntu-24.04
