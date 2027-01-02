@@ -1,5 +1,5 @@
 import unittest
-from settings import Setting, read
+from settings import Choice, Setting, read
 
 TABLE = {"max_price": Setting(.40, .05, .50, 2), "min_ram_gb": Setting(30, 30, 256)}
 
@@ -16,6 +16,14 @@ class Settings(unittest.TestCase):
                      "max_price=0.40 max_price=0.41", "max_price = 0.40", "min_ram_gb=30;x"):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 read(TABLE, text)
+
+    def test_choice_of_a_name(self):
+        table = TABLE | {"task_set": Choice("rules", ("rules", "gamepilot"))}
+        self.assertEqual(read(table, "")["task_set"], "rules")
+        self.assertEqual(read(table, "task_set=gamepilot min_ram_gb=64"), {"max_price": .40, "min_ram_gb": 64, "task_set": "gamepilot"})
+        for text in ("task_set=", "task_set=Rules", "task_set=../tasks", "task_set=rules,gamepilot", "task_set=rules task_set=gamepilot"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                read(table, text)
 
 
 if __name__ == "__main__":

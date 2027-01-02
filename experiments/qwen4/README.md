@@ -15,7 +15,7 @@ Paid run [52941643376](https://github.com/ILayZ/gpu-lab/actions/runs/52941643376
 
 ### Tasks from Game Pilot
 
-`gp_tasks.json` has 20 tasks (96 answers) from the public repository `ILayZ/game-pilot`. **No model has run on it yet, and `bench.py` does not read it yet.**
+`gp_tasks.json` has 20 tasks (96 answers) from the public repository `ILayZ/game-pilot`. A launch picks it with the setting `task_set=gamepilot`. **No model has run on it yet.**
 
 | Kind | Tasks | What the model does | Where the answers come from |
 |---|---|---|---|
@@ -62,6 +62,7 @@ New `Qwen4 standalone contract smoke` workflow, PR checks without any provider k
 | `min_download_mbps` | 300 | 100 to 5000 |
 | `min_volume_mb_s`, speed of the first small file from the volume | 45 | 10 to 200 |
 | `copy_streams`, 2 GiB blocks read at once | 4 | 1 to 8 |
+| `task_set`, which questions the model gets | rules | rules, gamepilot |
 
 - **Price limit.** The owner sets the repository variable `QWEN4_PRICE_LIMIT` (GitHub: Settings, Secrets and variables, Actions, Variables), for example `0.70`. Empty means 0.50. Anything above 1.00 or not written like `0.70` stops the launch. The ceiling of 1.00 is in `lium_job.py` and moves only by pull request.
 - **Hardware.** The limits and the pod's own minimum are in `hardware.json`, next to the model's files, because they depend on the model. They move only by pull request.
