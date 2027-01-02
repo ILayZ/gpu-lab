@@ -2182,7 +2182,8 @@ def configure_aloma():
 
 def launch_choice(offer):
     """What this launch paid for; the pod compares itself with it before the copy."""
-    return {"gpu_model": offer["gpu_model"], "min_vram_gb": MIN_VRAM, "min_ram_gb": MIN_RAM, "min_disk_gb": MIN_DISK}
+    return {"gpu_model": offer["gpu_model"], "min_vram_gb": MIN_VRAM, "min_ram_gb": MIN_RAM, "min_disk_gb": MIN_DISK,
+            "min_volume_mb_s": SETTINGS["min_volume_mb_s"], "copy_streams": SETTINGS["copy_streams"]}
 
 
 def validate_qwen_results(dest, model=None):
@@ -2216,7 +2217,7 @@ def read_settings(hardware):
     mod = load_module("settings", Path(__file__).resolve().parent.parent / "gpulab" / "settings.py")
     limit = price_limit(mod)
     table = {"max_price": mod.Setting(min(PRICE_DEFAULT, limit), PRICE_LEAST, limit, 2)}
-    table |= {k: mod.Setting(**v) for k, v in json.loads(hardware.read_text())["request"].items()}
+    table |= {k: mod.Setting(**v) for k, v in (lambda d: d["request"] | d["copy"])(json.loads(hardware.read_text())).items()}
     text, price = os.getenv("JOB_SETTINGS", ""), os.getenv("JOB_MAX_PRICE", "")
     if text != " ".join(text.split()):
         raise SystemExit("settings: one space between them, none around; no rent")

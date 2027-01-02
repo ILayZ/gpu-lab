@@ -5,12 +5,13 @@ injected by a future, independently reviewed and separately approved adapter.
 """
 from __future__ import annotations
 from dataclasses import dataclass
-import argparse, datetime as dt, hashlib, json, math, os, re, tempfile, time
+import argparse, datetime as dt, hashlib, json, math, os, re, tempfile, threading, time
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 
 CHUNK=4*1024*1024
+BLOCK=2*1024**3  # Lium's mount delivered run 53219733062 in steps of exactly this size
 MAX_PART=512*1024*1024
 MAX_OBJECT=1<<40
 MAX_PILOT_BYTES=33_000_000_000
@@ -170,6 +171,69 @@ def copy_verified(obj, root, dest, deadline):
         partial.unlink(missing_ok=True)
     return {"name":obj.name,"bytes":n,"sha256":obj.digest,"copy_hash_s":time.monotonic()-t}
 
+def copy_parallel(obj, root, dest, deadline, streams, progress):
+    """copy_verified() for one large file, several blocks at a time.
+
+    Blocks arrive in any order, so the hash follows behind and reads the local
+    copy in file order: it covers the bytes that were written, too. Workers are
+    daemon threads with their own descriptors, because a read from a hung mount
+    never returns and must not keep the process or write anywhere else.
+    """
+    src=contained(Path(root),obj.path); dst=contained(Path(dest),obj.name)
+    require(type(streams) is int and 1<=streams<=8,"invalid stream count")
+    require(src.is_file() and src.stat().st_size==obj.size,"cache missing or size mismatch")
+    require(not dst.exists(),"destination exists; refuse overwrite")
+    tmp_fd,tmp_path=tempfile.mkstemp(prefix="."+dst.name+".",suffix=".partial",dir=dst.parent)
+    partial=Path(tmp_path); os.close(tmp_fd)
+    t=time.monotonic(); starts=list(range(0,obj.size,BLOCK)); ready=[threading.Event() for _ in starts]
+    todo=iter(enumerate(starts)); lock=threading.Lock(); failed=[]
+    def fetch(r,w,index,at):
+        begin=time.monotonic(); first=None; end=min(at+BLOCK,obj.size); start=at
+        while at<end:
+            require(not failed,"another block failed"); require(time.monotonic()<deadline,"materialization deadline")
+            b=os.pread(r,min(CHUNK,end-at),at); require(b,"cache file is shorter than its pin")
+            if first is None:first=time.monotonic()-begin
+            view=memoryview(b)
+            while view:
+                n=os.pwrite(w,view,at); view=view[n:]; at+=n
+                with lock:progress["bytes"]+=n
+        with lock:progress["blocks"].append({"file":obj.name,"block":index,"bytes":end-start,"first_byte_s":round(first,3),"seconds":round(time.monotonic()-begin,3)})
+        ready[index].set()
+    def work():
+        r=w=None
+        try:
+            r=os.open(src,os.O_RDONLY|os.O_NOFOLLOW); w=os.open(partial,os.O_WRONLY|os.O_NOFOLLOW)
+            require(os.fstat(r).st_size==obj.size,"cache missing or size mismatch")
+            while True:
+                with lock:job=next(todo,None)
+                if job is None:return
+                fetch(r,w,*job)
+        except BaseException as err:failed.append(err)
+        finally:
+            for fd in (r,w):
+                if fd is not None:os.close(fd)
+    h=hashlib.sha256();n=0
+    try:
+        # Unbuffered: a read-ahead would take bytes of a block that is not there yet.
+        with partial.open("rb",buffering=0) as local:
+            for _ in range(min(streams,len(starts))):threading.Thread(target=work,daemon=True).start()
+            for index,at in enumerate(starts):
+                while not ready[index].wait(.05):
+                    if failed:raise failed[0]
+                    require(time.monotonic()<deadline,"materialization deadline")
+                end=min(at+BLOCK,obj.size)
+                while n<end:
+                    require(time.monotonic()<deadline,"materialization deadline")
+                    b=local.read(min(CHUNK,end-n));require(b,"local copy is short");n+=len(b);h.update(b)
+            require(n==obj.size==partial.stat().st_size and h.hexdigest()==obj.digest,"cache hash/size mismatch")
+        os.link(partial,dst) # atomic no-replace publication on local filesystem
+    except BaseException as err:
+        failed.append(err)  # tells the other workers to stop
+        raise
+    finally:
+        partial.unlink(missing_ok=True)
+    return {"name":obj.name,"bytes":n,"sha256":obj.digest,"copy_hash_s":time.monotonic()-t}
+
 def unique_pairs(items):
     d={}
     for key,value in items:
@@ -177,12 +241,13 @@ def unique_pairs(items):
         d[key]=value
     return d
 
-def stage_local(pins,root,dest,deadline):
+def stage_local(pins,root,dest,deadline,streams=1,progress=None):
     rows=read_plan(pins); expected=manifest(rows)
     mpath=contained(Path(root),f"models/{rows[0].repo}/{rows[0].revision}/manifest.json")
     require(mpath.is_file() and mpath.stat().st_size<=65536,"committed manifest missing")
     require(json.loads(mpath.read_text(),object_pairs_hook=unique_pairs)==expected,"manifest differs from pins")
-    return [copy_verified(o,root,dest,deadline) for o in rows]
+    progress={"bytes":0,"blocks":[]} if progress is None else progress
+    return [copy_parallel(o,root,dest,deadline,streams,progress) for o in rows]
 
 if __name__=="__main__":
     p=argparse.ArgumentParser()
