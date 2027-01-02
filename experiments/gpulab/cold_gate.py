@@ -6,6 +6,7 @@ from fractions import Fraction
 
 MAX_COLD_BYTES = 2_000_000_000
 MAX_COLD_SECONDS = 120
+MAX_IMAGE_START_SECONDS = 240  # no launch may allow a longer estimate for a missing image
 KINDS = {"weight", "dependency", "image"}
 SOURCES = {"cold", "volume", "local", "provider_free"}
 CATEGORIES = {"weight", "dependency", "image"}
@@ -31,7 +32,7 @@ def image_start_cost(row, scope, reserve):
     estimate = row.get("estimated_seconds") if isinstance(row, dict) else None
     limit = row.get("limit_seconds") if isinstance(row, dict) else None
     boot = row.get("boot_limit_seconds") if isinstance(row, dict) else None
-    return (positive_int(limit) and limit <= MAX_COLD_SECONDS and positive_int(boot) and boot >= limit
+    return (positive_int(limit) and limit <= MAX_IMAGE_START_SECONDS and positive_int(boot) and boot >= limit
             and type(estimate) in (int, float) and 0 <= estimate <= limit
             and nonempty(row.get("name")) and nonempty(scope) and row.get("scope") == scope
             and row.get("image_cached") is False and row.get("slow_node") is False

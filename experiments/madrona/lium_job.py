@@ -73,7 +73,7 @@ RUN_MODE = "gpu"
 FILL_RESULTS = {"fill-report.json", "events.jsonl"}
 QWEN_BOOT_MINUTES = 8  # hard limit, with or without the image on the node
 BIREFNET_BOOT_MINUTES, BIREFNET_WORK_S, BIREFNET_CLEANUP_S = 5, 240, 180
-IMAGE_START_S = 120  # longest start the provider may estimate
+IMAGE_START_S = 120  # longest start the provider may estimate; a Qwen4 launch may set max_image_start_s
 IMAGE_BYTES = 6491891139
 # Owner's standing rule: these two, on a secure node, may start without the image
 # on the node if the provider promises the start within IMAGE_START_S. The pull
@@ -2220,7 +2220,7 @@ def read_settings(hardware):
     limit = price_limit(mod)
     table = {"max_price": mod.Setting(min(PRICE_DEFAULT, limit), PRICE_LEAST, limit, 2)}
     own = json.loads(hardware.read_text())
-    table |= {k: mod.Setting(**v) for k, v in (own["request"] | own["copy"]).items()}
+    table |= {k: mod.Setting(**v) for k, v in (own["request"] | own["image"] | own["copy"]).items()}
     table |= {k: mod.Choice(v["default"], tuple(v["options"])) for k, v in own["tasks"].items()}
     text, price = os.getenv("JOB_SETTINGS", ""), os.getenv("JOB_MAX_PRICE", "")
     if text != " ".join(text.split()):
@@ -2233,7 +2233,7 @@ def read_settings(hardware):
 
 def configure_qwen():
     global WORKLOAD, POD_PREFIX, PACKAGE_FILES, RUN_MODE, HERE, RESULTS, REMOTE, CONFIRM, QUOTE_CONFIRM, MAX_RENT_ATTEMPTS
-    global MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN, TARGET_MINUTES, TARGET_TIER, VOLUME_ID, SOURCE_RUN, RUNTIME_SOURCE_RUN, MIN_VRAM, SETTINGS, SKIP_NODES
+    global MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN, TARGET_MINUTES, TARGET_TIER, VOLUME_ID, SOURCE_RUN, RUNTIME_SOURCE_RUN, MIN_VRAM, SETTINGS, SKIP_NODES, IMAGE_START_S
     if WORKLOAD != "madrona":
         raise RuntimeError("workload already configured")
     SKIP_NODES = skipped_nodes()
@@ -2266,6 +2266,7 @@ def configure_qwen():
     SETTINGS = read_settings(HERE / "hardware.json")
     MAX_PRICE, MIN_VRAM, MIN_DISK, MIN_DOWN = (SETTINGS[k] for k in ("max_price", "min_vram_gb", "min_disk_gb", "min_download_mbps"))
     MIN_RAM = MIN_ALLOC_RAM = SETTINGS["min_ram_gb"]
+    IMAGE_START_S = SETTINGS["max_image_start_s"]
     if tier == "spot" and MIN_VRAM != 24:
         raise SystemExit("min_vram_gb is for secure only; no rent")
     TARGET_MINUTES, TARGET_TIER, MAX_RENT_ATTEMPTS = int(minutes), tier, 1
