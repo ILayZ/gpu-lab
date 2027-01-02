@@ -1,4 +1,6 @@
 import json
+import stat
+from types import SimpleNamespace
 from pathlib import Path
 import tempfile
 import unittest
@@ -89,6 +91,68 @@ class PreparedTests(unittest.TestCase):
             step.assert_not_called()
         report = json.loads((out/"report.json").read_text())
         self.assertEqual(report["status"], "blocked")
+
+    def fake_hardware(self, out, *, expected="12"*16, devices=1, control=True):
+        """Only /dev enumeration is simulated; real receipt and pixel validators run."""
+        orig_stat, orig_glob = Path.stat, Path.glob
+
+        def fake_stat(path, *args, **kwargs):
+            if path == Path("/dev/nvidiactl"):
+                if not control:
+                    raise FileNotFoundError(path)
+                return SimpleNamespace(st_mode=stat.S_IFCHR)
+            if path.parent == Path("/dev") and path.name in {
+                f"nvidia{i}" for i in range(devices)
+            }:
+                return SimpleNamespace(st_mode=stat.S_IFCHR)
+            return orig_stat(path, *args, **kwargs)
+
+        def fake_glob(path, pattern):
+            if path == Path("/dev") and pattern == "nvidia*":
+                return iter(Path(f"/dev/nvidia{i}") for i in range(devices))
+            return orig_glob(path, pattern)
+
+        def fake_step(command, cwd, env, receipt, stage, **kw):
+            self.assertEqual(stage, "native_vulkan")
+            self.assertNotIn("DISPLAY", env)
+            receipt["events"] = vk_receipt("hardware")
+            make_ppm(cwd/"vulkan.ppm")
+
+        with patch.object(Path, "stat", new=fake_stat), \
+             patch.object(Path, "glob", new=fake_glob), \
+             patch("prepared.run_step", side_effect=fake_step) as step:
+            code = execute(self.bundle, self.pin, out, gpu_uuid=expected)
+        return code, json.loads((out/"report.json").read_text()), step.call_count
+
+    def test_hardware_matches_independent_uuid(self):
+        code, report, calls = self.fake_hardware(self.root/"matched")
+        self.assertEqual((code, calls), (0, 1))
+        self.assertTrue(report["hardware_verified"])
+        self.assertEqual(report["vulkan"]["device_uuid"], "12"*16)
+
+    def test_hardware_refuses_wrong_controller_uuid(self):
+        code, report, calls = self.fake_hardware(self.root/"wrong", expected="34"*16)
+        self.assertEqual((code, calls), (2, 1))
+        self.assertFalse(report["hardware_verified"])
+        self.assertIn("differs from controller", report["vulkan"]["error"])
+
+    def test_hardware_refuses_missing_or_ambiguous_device_before_native(self):
+        for devices, control in ((0, True), (2, True), (1, False)):
+            with self.subTest(devices=devices, control=control):
+                code, report, calls = self.fake_hardware(
+                    self.root/f"device-{devices}-{control}", devices=devices, control=control
+                )
+                self.assertEqual((code, calls), (2, 0))
+                self.assertEqual(report["status"], "blocked")
+                self.assertFalse(report["hardware_verified"])
+                self.assertIn("exactly one NVIDIA GPU", report["vulkan"]["error"])
+
+    def test_software_ci_cannot_claim_controller_uuid(self):
+        with patch("prepared.run_step") as step:
+            with self.assertRaisesRegex(ValueError, "CPU diagnostic cannot claim"):
+                execute(self.bundle, self.pin, self.root/"invalid",
+                        software=True, gpu_uuid="12"*16)
+            step.assert_not_called()
 
     def test_hardware_without_expected_uuid_refused(self):
         with self.assertRaisesRegex(ValueError, "expected Vulkan GPU UUID"):
