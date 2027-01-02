@@ -2183,12 +2183,14 @@ def configure_aloma():
 def launch_choice(offer):
     """What this launch paid for; the pod compares itself with it before the copy."""
     return {"gpu_model": offer["gpu_model"], "min_vram_gb": MIN_VRAM, "min_ram_gb": MIN_RAM, "min_disk_gb": MIN_DISK,
-            "min_volume_mb_s": SETTINGS["min_volume_mb_s"], "copy_streams": SETTINGS["copy_streams"]}
+            "min_volume_mb_s": SETTINGS["min_volume_mb_s"], "copy_streams": SETTINGS["copy_streams"], "task_set": SETTINGS["task_set"]}
 
 
 def validate_qwen_results(dest, model=None):
     # Fixed local code only, never remote-provided executable.
     validator=load_module("qwen_validator", HERE/"bench.py")
+    if SETTINGS:  # otherwise only a report on the default set is accepted
+        validator.select_tasks(SETTINGS["task_set"])
     report=validator.validate_directory(dest)
     if model is not None and not re.fullmatch("NVIDIA (?:GeForce )?"+re.escape(model),json.loads((dest/"resources.json").read_text())["gpu"]):
         raise RuntimeError("the pod had another GPU than the one we rented")
@@ -2217,7 +2219,9 @@ def read_settings(hardware):
     mod = load_module("settings", Path(__file__).resolve().parent.parent / "gpulab" / "settings.py")
     limit = price_limit(mod)
     table = {"max_price": mod.Setting(min(PRICE_DEFAULT, limit), PRICE_LEAST, limit, 2)}
-    table |= {k: mod.Setting(**v) for k, v in (lambda d: d["request"] | d["copy"])(json.loads(hardware.read_text())).items()}
+    own = json.loads(hardware.read_text())
+    table |= {k: mod.Setting(**v) for k, v in (own["request"] | own["copy"]).items()}
+    table |= {k: mod.Choice(v["default"], tuple(v["options"])) for k, v in own["tasks"].items()}
     text, price = os.getenv("JOB_SETTINGS", ""), os.getenv("JOB_MAX_PRICE", "")
     if text != " ".join(text.split()):
         raise SystemExit("settings: one space between them, none around; no rent")
@@ -2253,7 +2257,7 @@ def configure_qwen():
     elif RUNTIME_SOURCE_RUN:
         raise SystemExit("runtime receipt only supports the authorized pilot; no rent")
     WORKLOAD, POD_PREFIX = "qwen4", "qwen4-bench-"
-    PACKAGE_FILES, RUN_MODE = ("run.sh", "bench.py", "pins.json", "tasks.json", "hardware.json", "../model_cache/cache.py"), "cuda"
+    PACKAGE_FILES, RUN_MODE = ("run.sh", "bench.py", "pins.json", "tasks.json", "gp_tasks.json", "hardware.json", "../model_cache/cache.py"), "cuda"
     if RUNTIME_SOURCE_RUN:
         PACKAGE_FILES+=("../model_cache/runtime_cache.py",);RUN_MODE="cuda-cache"
     HERE = HERE.parent / "qwen4"

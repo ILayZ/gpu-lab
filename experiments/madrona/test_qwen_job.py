@@ -249,16 +249,16 @@ class QwenSelection(unittest.TestCase):
         self.assertEqual(self.configured()[:6],(.40,24,30,30,40,300))
         got=self.configured(JOB_MAX_PRICE='0.45',JOB_SETTINGS='min_vram_gb=32 min_ram_gb=64 min_disk_gb=100 min_download_mbps=500')
         self.assertEqual(got[:6],(.45,32,64,64,100,500)); self.assertEqual(got[6],'rent Qwen4 secure 60m target 1h max $0.45 with min_vram_gb=32 min_ram_gb=64 min_disk_gb=100 min_download_mbps=500')
-        self.assertEqual(got[7],{'max_price':.45,'min_vram_gb':32,'min_ram_gb':64,'min_disk_gb':100,'min_download_mbps':500,'min_volume_mb_s':45,'copy_streams':4,'price_limit':.50})
-        for env in ({'JOB_MAX_PRICE':'0.51'},{'JOB_MAX_PRICE':'0.4'},{'JOB_SETTINGS':'min_vram_gb=20'},{'JOB_SETTINGS':'min_ram_gb=16'},{'JOB_SETTINGS':'hours=5'},{'JOB_SETTINGS':'min_ram_gb=30  min_disk_gb=50'},{'JOB_SETTINGS':' min_ram_gb=30'},
+        self.assertEqual(got[7],{'max_price':.45,'min_vram_gb':32,'min_ram_gb':64,'min_disk_gb':100,'min_download_mbps':500,'min_volume_mb_s':45,'copy_streams':4,'task_set':'rules','price_limit':.50})
+        for env in ({'JOB_MAX_PRICE':'0.51'},{'JOB_MAX_PRICE':'0.4'},{'JOB_SETTINGS':'min_vram_gb=20'},{'JOB_SETTINGS':'min_ram_gb=16'},{'JOB_SETTINGS':'hours=5'},{'JOB_SETTINGS':'task_set=other'},{'JOB_SETTINGS':'min_ram_gb=30  min_disk_gb=50'},{'JOB_SETTINGS':' min_ram_gb=30'},
                     {'JOB_MAX_PRICE':'0.40','JOB_SETTINGS':'max_price=0.50'},{'QWEN_TIER':'spot','JOB_SETTINGS':'min_vram_gb=32'}):
             with self.subTest(env=env),self.assertRaisesRegex(SystemExit,'no rent'): self.configured(**env)
 
     def test_an_approval_holds_for_its_settings_only(self):
         env={'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','LIUM_API_KEY':'k','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ',
              'QWEN_TIER':'secure','QWEN_MINUTES':'60','QWEN_VOLUME':VOLUME,'QWEN_SOURCE_RUN':'123'}
-        choices=['','min_download_mbps=100','min_vram_gb=32','min_ram_gb=64','min_disk_gb=100','min_volume_mb_s=10','copy_streams=1']; phrases={c:self.configured(JOB_SETTINGS=c)[6] for c in choices}
-        self.assertEqual(len(set(phrases.values())),7)
+        choices=['','min_download_mbps=100','min_vram_gb=32','min_ram_gb=64','min_disk_gb=100','min_volume_mb_s=10','copy_streams=1','task_set=gamepilot']; phrases={c:self.configured(JOB_SETTINGS=c)[6] for c in choices}
+        self.assertEqual(len(set(phrases.values())),8)
         for asked in choices:
             for approved in choices:
                 with patch.object(job,'WORKLOAD','madrona'),patch.object(job,'HERE',Path(job.__file__).parent),patch.dict(os.environ,env|{'JOB_SETTINGS':asked,'CONFIRM':phrases[approved]},clear=True),patch.object(job,'api') as api:
@@ -303,13 +303,20 @@ class QwenSelection(unittest.TestCase):
 
     def test_another_card_in_the_pod_is_refused(self):
         class Fake:
-            validate_directory=validate_runtime_result=staticmethod(lambda *a:{})
+            select_tasks=validate_directory=validate_runtime_result=staticmethod(lambda *a:{})
         with tempfile.TemporaryDirectory() as d,patch.object(job,'load_module',return_value=Fake):
             for name,ok in (('NVIDIA GeForce RTX 3090',True),('NVIDIA GeForce RTX 3090 Ti',False),('NVIDIA GeForce RTX 4090',False)):
                 (Path(d)/'resources.json').write_text(json.dumps({'gpu':name}))
                 with self.subTest(name=name):
                     if ok: job.validate_qwen_results(Path(d),'RTX 3090')
                     else: self.assertRaisesRegex(RuntimeError,'another GPU',job.validate_qwen_results,Path(d),'RTX 3090')
+
+    def test_the_controller_expects_the_set_it_launched(self):
+        asked=[]
+        class Fake:
+            select_tasks=staticmethod(asked.append); validate_directory=validate_runtime_result=staticmethod(lambda *a:asked.append('checked'))
+        with patch.object(job,'load_module',return_value=Fake),patch.object(job,'SETTINGS',{'task_set':'gamepilot'}),patch.object(job,'RUNTIME_SOURCE_RUN',None): job.validate_qwen_results(Path('.'))
+        self.assertEqual(asked,['gamepilot','checked'])
 
     def test_full_gpu_name_for_the_image_question(self):
         for model,full in (('RTX 3090','NVIDIA GeForce RTX 3090'),('RTX A5000','NVIDIA RTX A5000'),('RTX 4500 Ada Generation','NVIDIA RTX 4500 Ada Generation'),('RTX PRO 6000 Blackwell','NVIDIA RTX PRO 6000 Blackwell')):
@@ -685,7 +692,7 @@ class QwenSelection(unittest.TestCase):
             if cmd[0]=='ssh-keygen':Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
             elif 'mkdir -p' in cmd[-1]:
                 self.assertEqual(json.loads((Path(d)/'controller.json').read_text())['identity_check']['observed_tier'],'secure')
-                with tarfile.open(fileobj=io.BytesIO(kwargs['input']),mode='r:gz') as t:self.assertEqual(t.getnames(),[Path(f).name for f in job.PACKAGE_FILES]+['launch.json']);self.assertEqual(json.load(t.extractfile('launch.json')),{'gpu_model':'RTX 4090','min_vram_gb':24,'min_ram_gb':30,'min_disk_gb':40,'min_volume_mb_s':45,'copy_streams':4})
+                with tarfile.open(fileobj=io.BytesIO(kwargs['input']),mode='r:gz') as t:self.assertEqual(t.getnames(),[Path(f).name for f in job.PACKAGE_FILES]+['launch.json']);self.assertEqual(json.load(t.extractfile('launch.json')),{'gpu_model':'RTX 4090','min_vram_gb':24,'min_ram_gb':30,'min_disk_gb':40,'min_volume_mb_s':45,'copy_streams':4,'task_set':'rules'})
             elif 'tar -czf' in cmd[-1]:kwargs['stdout'].write(test_job.results_archive({'qwen-report.json':b'{}'}))
             return type('Result',(),{'returncode':0})()
         def fake_popen(cmd,**kwargs):

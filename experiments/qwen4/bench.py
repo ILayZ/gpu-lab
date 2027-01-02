@@ -21,7 +21,9 @@ import urllib.request
 
 HERE=Path(__file__).resolve().parent
 PINS=json.loads((HERE/'pins.json').read_text())
-TASKS=json.loads((HERE/'tasks.json').read_text())
+TASK_FILES={'rules':'tasks.json','gamepilot':'gp_tasks.json'}  # a launch picks one: task_set
+TASK_FILE=HERE/TASK_FILES['rules']
+TASKS=json.loads(TASK_FILE.read_text())
 RESULTS=HERE/'results'
 WORK=HERE/'work'
 LAUNCH_FLOORS={'min_vram_gb':{'vram_mib':'vram_mib','vram_free_mib':'free_vram_mib'},'min_ram_gb':{'ram_bytes':'ram','available_bytes':'free_ram'},'min_disk_gb':{'disk_bytes':'free_disk'}}
@@ -167,6 +169,14 @@ def gpu_fits(name, total, free):
     return GPU_NAME.fullmatch(name) is not None and total>=need['vram_mib'] and need['free_vram_mib']<=free<=total
 
 
+def select_tasks(name):
+    """The task set of this launch. The report carries the hash of its file, so sets cannot be mixed up."""
+    global TASK_FILE,TASKS
+    require(name in TASK_FILES,'task_set: unknown')
+    TASK_FILE=HERE/TASK_FILES[name]; data=json.loads(TASK_FILE.read_text())
+    TASKS=data['tasks'] if isinstance(data,dict) else data
+
+
 def copy_settings(launch=None):
     """How this launch reads the volume; without a choice, the defaults."""
     table=json.loads((HERE/'hardware.json').read_text())['copy']
@@ -188,8 +198,8 @@ def check_launch(hardware,launch):
     A catalogue GB is not what the pod measures, so hardware.json holds the
     pod's own minimum. A launch that asks for more raises it in proportion.
     """
-    require(isinstance(launch,dict) and set(launch)=={'gpu_model','min_volume_mb_s','copy_streams',*LAUNCH_FLOORS},'launch choice incomplete')
-    copy_settings(launch)
+    require(isinstance(launch,dict) and set(launch)=={'gpu_model','min_volume_mb_s','copy_streams','task_set',*LAUNCH_FLOORS},'launch choice incomplete')
+    copy_settings(launch); require(launch['task_set'] in list(TASK_FILES),'task_set: unknown')
     require(isinstance(launch['gpu_model'],str) and re.fullmatch('NVIDIA (?:GeForce )?'+re.escape(launch['gpu_model']),hardware['gpu']),'the pod has another GPU than the one we rented')
     request=json.loads((HERE/'hardware.json').read_text())['request']; need=pod_needs()
     for name,fields in LAUNCH_FLOORS.items():
@@ -451,8 +461,8 @@ def grade(task, text):
 
 
 def passes(task, mode):
-    """Reasoning is slow and sampled: one pass over the v2 tasks, after everything else."""
-    return REPEATS if mode!='think' else 1 if task['set']=='v2' else 0
+    """Reasoning is slow and sampled: one pass over every set but v1, after everything else."""
+    return REPEATS if mode!='think' else 1 if task['set']!='v1' else 0
 
 
 def plan():
@@ -612,7 +622,7 @@ def check_thoughts(path, rows):
 
 def validate_report(raw):
     require(len(raw)<=MAX_REPORT,'oversized report')
-    r=json.loads(raw); required={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':CONTEXT,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume','benchmark_protocol':BENCH_PROTOCOL,'output_token_cap':OUT_TOKENS,'thinking_token_cap':THINK_TOKENS}
+    r=json.loads(raw); required={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(TASK_FILE),'device':'cuda','context':CONTEXT,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume','benchmark_protocol':BENCH_PROTOCOL,'output_token_cap':OUT_TOKENS,'thinking_token_cap':THINK_TOKENS}
     require(all(r.get(k)==v for k,v in required.items()),'report identity mismatch')
     rows=r['rows']; wanted=plan(); short=sum(mode!='think' for _,mode,_ in wanted)
     # Only the reasoning, which comes last, may run out of time, and the report must say so.
@@ -775,7 +785,7 @@ def run(seconds,runtime_cached=False,launch=None):
     stage('hardware',limit_s=seconds)
     hardware=resources(); atomic_json(RESULTS/'resources.json',hardware)
     if launch is not None: check_launch(hardware,launch)
-    reading=copy_settings(launch)
+    reading=copy_settings(launch); select_tasks(launch['task_set'] if launch is not None else 'rules')
     stage('install')
     runtime_limit=min(RUNTIME_LIMIT_S,deadline-time.monotonic()-120)
     if runtime_cached:exe,env,version=install_binary('cuda',runtime_limit,runtime_cached=True,least_mb_s=reading['min_volume_mb_s'])
@@ -808,7 +818,7 @@ def run(seconds,runtime_cached=False,launch=None):
                 event('answer',**rows[-1])  # kept if a later answer fails
             thinking={'planned':sum(mode=='think' for _,mode,_ in plan()),'done':sum(r['mode']=='think' for r in rows)}
             event('thinking',**thinking)
-            report={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(HERE/'tasks.json'),'device':'cuda','context':CONTEXT,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume','runtime_source':'volume' if runtime_cached else 'github','benchmark_protocol':BENCH_PROTOCOL,'output_token_cap':OUT_TOKENS,'thinking_token_cap':THINK_TOKENS,'copy_s':copy_s,'load_s':load_s,'copy_bytes_per_s':rate,'offloaded_layers':layers,'gpu_model_mib':gpu_mib,'thinking':thinking,'rows':rows,'passed':sum(x['pass'] for x in rows),'summary':summarize(rows)}
+            report={'model_revision':PINS['model_revision'],'llama_commit':PINS['llama_commit'],'tasks_sha256':sha(TASK_FILE),'device':'cuda','context':CONTEXT,'speculation':'none','lazy_mode':'auto','weights_verified':True,'weights_source':'volume','runtime_source':'volume' if runtime_cached else 'github','benchmark_protocol':BENCH_PROTOCOL,'output_token_cap':OUT_TOKENS,'thinking_token_cap':THINK_TOKENS,'copy_s':copy_s,'load_s':load_s,'copy_bytes_per_s':rate,'offloaded_layers':layers,'gpu_model_mib':gpu_mib,'thinking':thinking,'rows':rows,'passed':sum(x['pass'] for x in rows),'summary':summarize(rows)}
             for row in report['summary']: event('score',**row)
             validate_report(json.dumps(report).encode()); atomic_json(RESULTS/'qwen-report.json',report)
         finally:

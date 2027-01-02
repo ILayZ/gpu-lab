@@ -24,6 +24,18 @@ class Setting:
         return value
 
 
+@dataclass(frozen=True)
+class Choice:
+    """A setting that is one of a few names."""
+    default: str
+    options: tuple
+
+    def read(self, name, text):
+        if text not in self.options:
+            raise ValueError(f"{name}: one of " + ", ".join(self.options))
+        return text
+
+
 def read(table, text):
     """`name=value name=value` -> every setting of the table; an empty text keeps the defaults."""
     chosen = {}
