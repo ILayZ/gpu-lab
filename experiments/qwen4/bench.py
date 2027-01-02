@@ -24,11 +24,19 @@ PINS=json.loads((HERE/'pins.json').read_text())
 TASKS=json.loads((HERE/'tasks.json').read_text())
 RESULTS=HERE/'results'
 WORK=HERE/'work'
+LAUNCH_FLOORS={'min_vram_gb':{'vram_mib':'vram_mib','vram_free_mib':'free_vram_mib'},'min_ram_gb':{'ram_bytes':'ram','available_bytes':'free_ram'},'min_disk_gb':{'disk_bytes':'free_disk'}}
 LOCAL_VOLUME='/root'  # where the template mounts the pod's local volume
 # Run 52941643376: all 41 layers on the card, 2.8 GB server memory while answering,
 # 33.4 GB written. The 12 GB n-gram table is read from disk; the rest is spare,
 # so that the table can stay in the page cache.
-MIN_RAM_BYTES,MIN_FREE_RAM_BYTES,MIN_FREE_DISK_BYTES=28*1024**3,24*1024**3,36*10**9
+
+
+def pod_needs():
+    """What the pod itself must have, from the model's own description."""
+    need=json.loads((HERE/'hardware.json').read_text())['pod']
+    return {'vram_mib':need['vram_mib'],'free_vram_mib':need['free_vram_mib'],'ram':need['ram_gib']*1024**3,'free_ram':need['free_ram_gib']*1024**3,'free_disk':need['free_disk_gb']*10**9}
+
+
 BASE='http://127.0.0.1:18080'
 MAX_RESPONSE=65536
 MAX_STREAM=512*1024
@@ -145,8 +153,42 @@ def local_volume(table=None):
     encrypted='crypt' in found.get('fstype','') or '/dev/mapper/' in found.get('source','')
     event('local_volume',mount=found.get('mount'),fstype=found.get('fstype'),looks_encrypted=encrypted,free_bytes=free)
     require(found.get('mount')==LOCAL_VOLUME and found['fstype']!='overlay','work directory is not on the local volume')
-    require(free>=MIN_FREE_DISK_BYTES,'local volume has less than 36 GB free')
+    least=pod_needs()['free_disk']
+    require(free>=least,f'local volume has less than {least//10**9} GB free')
     return free
+
+
+# Generations the controller rents (QWEN_GPU in lium_job.py), as nvidia-smi names them.
+GPU_NAME=re.compile(r'NVIDIA (?:GeForce RTX [345]0[6-9]0(?: Ti)?(?: SUPER)?|RTX (?:A[0-9]{4}|PRO [0-9]{4}[A-Za-z0-9 -]{0,30}|[0-9]{4} Ada(?: Generation)?))')
+
+
+def gpu_fits(name, total, free):
+    need=pod_needs()
+    return GPU_NAME.fullmatch(name) is not None and total>=need['vram_mib'] and need['free_vram_mib']<=free<=total
+
+
+def read_launch():
+    """The controller's launch.json; a paid run never goes on without it."""
+    launch=json.loads((HERE/'launch.json').read_text())
+    require(isinstance(launch,dict),'launch choice incomplete')
+    return launch
+
+
+def check_launch(hardware,launch):
+    """Refuse a pod that is not what this launch chose, before the copy costs time.
+
+    A catalogue GB is not what the pod measures, so hardware.json holds the
+    pod's own minimum. A launch that asks for more raises it in proportion.
+    """
+    require(isinstance(launch,dict) and set(launch)=={'gpu_model',*LAUNCH_FLOORS},'launch choice incomplete')
+    require(isinstance(launch['gpu_model'],str) and re.fullmatch('NVIDIA (?:GeForce )?'+re.escape(launch['gpu_model']),hardware['gpu']),'the pod has another GPU than the one we rented')
+    request=json.loads((HERE/'hardware.json').read_text())['request']; need=pod_needs()
+    for name,fields in LAUNCH_FLOORS.items():
+        asked,least=launch[name],request[name]['least']
+        require(type(asked) is int and least<=asked<=request[name]['most'],f'{name}: outside the limits')
+        for field,key in fields.items():
+            require(hardware[field]>=need[key]*asked/least,f'the pod has less than this launch asked for: {field}, {name}={asked}')
+    event('launch_checked',**launch)
 
 
 def resources():
@@ -155,7 +197,7 @@ def resources():
     require(len(rows)==1 and len(rows[0])==4,'exactly one GPU expected')
     name,total,free,driver=rows[0]; total,free=int(total),int(free)
     event('gpu',name=name,vram_mib=total,vram_free_mib=free,driver=driver)
-    require(name=='NVIDIA GeForce RTX 4090' and 24000<=total<=25000 and free>=22500,'unexpected GPU or insufficient free VRAM')
+    require(gpu_fits(name,total,free),'unexpected GPU or insufficient free VRAM')
     meminfo={r.split(':')[0]:int(r.split()[1])*1024 for r in Path('/proc/meminfo').read_text().splitlines() if r.startswith(('MemTotal:','MemAvailable:'))}
     # Provider rows are decimal GB; kernel values are bytes. Respect cgroup cap.
     ram=meminfo['MemTotal']; avail=meminfo['MemAvailable']
@@ -169,7 +211,7 @@ def resources():
         limit=int(cg.read_text());ram=min(ram,limit);avail=min(avail,limit-int(used.read_text()))
     disk=local_volume()
     event('host',ram_bytes=ram,available_bytes=avail,disk_bytes=disk,cpus=len(os.sched_getaffinity(0)))
-    require(ram>=MIN_RAM_BYTES and avail>=MIN_FREE_RAM_BYTES,'pod resource preflight failed')
+    require(ram>=pod_needs()['ram'] and avail>=pod_needs()['free_ram'],'pod resource preflight failed')
     return {'gpu':name,'vram_mib':total,'vram_free_mib':free,'driver':driver,'ram_bytes':ram,'available_bytes':avail,'disk_bytes':disk,'cpus':len(os.sched_getaffinity(0))}
 
 
@@ -598,7 +640,7 @@ def validate_directory(dest):
         require(item['bytes']==size and item['sha256']==digest,'weight receipt mismatch')
     require(transfer['source']=='volume' and transfer['copy_bytes_per_s']==report['copy_bytes_per_s'],'transfer rate receipt mismatch')
     res=json.loads((dest/'resources.json').read_text())
-    require(res['gpu']=='NVIDIA GeForce RTX 4090' and 24000<=res['vram_mib']<=25000 and res['vram_free_mib']>=22500 and res['ram_bytes']>=MIN_RAM_BYTES and res['available_bytes']>=MIN_FREE_RAM_BYTES and res['disk_bytes']>=MIN_FREE_DISK_BYTES,'resource receipt mismatch')
+    require(gpu_fits(res['gpu'],res['vram_mib'],res['vram_free_mib']) and res['ram_bytes']>=pod_needs()['ram'] and res['available_bytes']>=pod_needs()['free_ram'] and res['disk_bytes']>=pod_needs()['free_disk'],'resource receipt mismatch')
     version=(dest/'versions.txt').read_text();require(PINS['llama_commit'][:7] in version and PINS['model_revision'] in version and sha(HERE/'pins.json') in version,'version receipt mismatch')
     with (dest/'gpu.csv').open() as f:
         rows=list(csv.DictReader(f))
@@ -695,19 +737,20 @@ def copy_weights(limit,strict=False):
     return elapsed,{r['name']:{'bytes':r['bytes'],'sha256':r['sha256'],'seconds':r['copy_hash_s']} for r in done}
 
 
-def run(seconds,runtime_cached=False):
+def run(seconds,runtime_cached=False,launch=None):
     global SERVER_PID
     require(120<=seconds<=3000,'invalid run bound')
     deadline=STARTED+seconds
     stage('hardware',limit_s=seconds)
     hardware=resources(); atomic_json(RESULTS/'resources.json',hardware)
+    if launch is not None: check_launch(hardware,launch)
     stage('install')
     runtime_limit=min(RUNTIME_LIMIT_S,deadline-time.monotonic()-120)
     if runtime_cached:exe,env,version=install_binary('cuda',runtime_limit,runtime_cached=True)
     else:exe,env,version=install_binary('cuda',runtime_limit)
     (RESULTS/'versions.txt').write_text(version+'\n'+PINS['model_revision']+'\n'+sha(HERE/'pins.json')+'\n')
     devices=subprocess.run([str(exe),'--list-devices'],env=env,capture_output=True,text=True,check=True,timeout=20)
-    require('CUDA0' in devices.stdout+devices.stderr and '4090' in devices.stdout+devices.stderr,'llama CUDA backend unavailable')
+    require('CUDA0' in devices.stdout+devices.stderr and hardware['gpu'].removeprefix('NVIDIA ') in devices.stdout+devices.stderr,'llama CUDA backend unavailable')
     stage('copy',mounted=os.path.ismount(VOLUME))
     weights_limit=min(COPY_LIMIT_S,deadline-time.monotonic()-LOAD_LIMIT_S-INFERENCE_MIN_S)
     if runtime_cached:copy_s,files=copy_weights(weights_limit,strict=True)
@@ -769,4 +812,4 @@ if __name__=='__main__':
             require(set(missing)<={'libcuda.so.1'},'unexpected missing CUDA template library')
             print(path.name+': '+('driver library not present (CPU runner)' if missing else 'all dependencies resolved'))
     else:
-        with recorded(): run(args.run,runtime_cached=args.runtime_cache)
+        with recorded(): run(args.run,runtime_cached=args.runtime_cache,launch=read_launch())

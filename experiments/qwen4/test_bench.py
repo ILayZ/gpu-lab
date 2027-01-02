@@ -1,7 +1,7 @@
 import csv
 import hashlib
 import io
-import json
+import json,sys
 import os
 from pathlib import Path
 import signal
@@ -304,6 +304,13 @@ class Telemetry(unittest.TestCase):
             samples=self.events()[-2]['stages']['copy']
             self.assertEqual((samples['gpu_memory_mib'],samples['gpu_util_percent']),(20000,90))
 
+    def test_gpu_fits_by_memory_and_generation(self):
+        for name,total,free in (('GeForce RTX 4090',24564,24120),('GeForce RTX 3090',24576,24200),('RTX A5000',24564,24100),('RTX 4500 Ada Generation',24570,24000),('GeForce RTX 5090',32607,32000)):
+            with self.subTest(name=name):
+                self.assertTrue(bench.gpu_fits('NVIDIA '+name,total,free)); self.assertFalse(bench.gpu_fits('NVIDIA '+name,20475,20400)); self.assertFalse(bench.gpu_fits('NVIDIA '+name,total,22499))
+        for name in ('Tesla P40','NVIDIA TITAN RTX','Quadro RTX 6000','NVIDIA GeForce RTX 2080 Ti','RTX 4090',''):
+            with self.subTest(name=name): self.assertFalse(bench.gpu_fits(name,24576,24200))
+
     def complete_run(self,metrics,before=lambda:None):
         gb=1024**3
         hardware={'gpu':'NVIDIA GeForce RTX 4090','vram_mib':24564,'vram_free_mib':24100,'driver':'580.1','ram_bytes':58*gb,'available_bytes':55*gb,'disk_bytes':200*10**9,'cpus':16}
@@ -321,7 +328,7 @@ class Telemetry(unittest.TestCase):
         with patch.multiple(bench,resources=lambda:before() or hardware,install_binary=lambda mode,s:('llama',{},bench.PINS['llama_commit']),copy_weights=copied,
                             wait_ready=lambda proc,end:time.sleep(.05),gpu_offload=lambda text:(40,20000.0),complete=answer,
                             gpu_metrics=metrics),\
-                patch.object(bench.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'CUDA0: RTX 4090','')),patch.object(bench.subprocess,'Popen',return_value=Server()):
+                patch.object(bench.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'CUDA0: NVIDIA GeForce RTX 4090','')),patch.object(bench.subprocess,'Popen',return_value=Server()):
             with bench.recorded(): bench.run(3000)
 
     def volume(self,root,data=b'weights'*1000,manifest=True):
@@ -345,6 +352,29 @@ class Telemetry(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(ValueError,error): bench.copy_weights(30)
                         self.assertEqual(list(work.iterdir()),[])
+
+    def test_a_pod_other_than_the_chosen_one_stops_before_the_copy(self):
+        launch={'gpu_model':'RTX 5090','min_vram_gb':32,'min_ram_gb':60,'min_disk_gb':80}
+        pod={'gpu':'NVIDIA GeForce RTX 5090','vram_mib':32607,'vram_free_mib':32100,'driver':'x','ram_bytes':60*1024**3,'available_bytes':55*1024**3,'disk_bytes':80*10**9,'cpus':8}
+        bench.RESULTS.mkdir(parents=True,exist_ok=True); bench.check_launch(pod,launch)
+        small={'gpu_model':'RTX 4090','min_vram_gb':24,'min_ram_gb':30,'min_disk_gb':40}
+        bench.check_launch(pod|{'gpu':'NVIDIA GeForce RTX 4090','vram_mib':24564,'vram_free_mib':24040,'ram_bytes':28*1024**3,'available_bytes':24*1024**3,'disk_bytes':36*10**9},small)
+        cases=[({'gpu':'NVIDIA GeForce RTX 4090'},{},'another GPU'),({'gpu':'NVIDIA GeForce RTX 5090 D'},{},'another GPU'),({'vram_mib':24564},{},'vram_mib'),({'vram_free_mib':29999},{},'vram_free_mib'),
+               ({'ram_bytes':55*1024**3},{},'ram_bytes'),({'available_bytes':47*1024**3},{},'available_bytes'),({'disk_bytes':71*10**9},{},'disk_bytes'),
+               ({},{'min_vram_gb':8},'outside'),({},{'min_ram_gb':60.0},'outside'),({},{'extra':1},'incomplete'),({},{'gpu_model':None},'another GPU')]
+        for change,choice,error in cases:
+            with self.subTest(change=change,choice=choice),patch.object(bench,'resources',return_value=pod|change),patch.object(bench,'install_binary',side_effect=AssertionError('too late')),patch.object(bench,'copy_weights',side_effect=AssertionError('too late')):
+                with self.assertRaisesRegex(RuntimeError,error): bench.run(3000,launch=launch|choice)
+
+    def test_the_paid_command_needs_a_launch_choice(self):
+        for text,error in (('null','launch choice incomplete'),('[]','launch choice incomplete'),('{','JSONDecodeError'),(None,'FileNotFoundError')):
+            with self.subTest(text=text),tempfile.TemporaryDirectory() as d:
+                for name in ('bench.py','pins.json','tasks.json','hardware.json'): (Path(d)/name).write_bytes((bench.HERE/name).read_bytes())
+                if text is not None: (Path(d)/'launch.json').write_text(text)
+                done=subprocess.run([sys.executable,'-I','-B',str(Path(d)/'bench.py'),'--run','3000'],capture_output=True,text=True,timeout=30)
+                events=[json.loads(x) for x in (Path(d)/'results/events.jsonl').read_text().splitlines()]
+                self.assertNotEqual(done.returncode,0); self.assertIn(error,done.stderr); self.assertEqual(events[-1]['event'],'failed')
+                self.assertFalse([e for e in events if e['event']=='stage']); self.assertEqual(list((Path(d)/'work').iterdir()),[])
 
     def test_stuck_volume_read_ends_at_the_limit(self):
         bench.RESULTS.mkdir(parents=True,exist_ok=True); bench.WORK.mkdir(parents=True,exist_ok=True); free=threading.Event(); self.addCleanup(free.set)
