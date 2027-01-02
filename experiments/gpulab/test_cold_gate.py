@@ -67,9 +67,10 @@ class Tests(unittest.TestCase):
         self.assertTrue(ok["allow_paid_pod"])
         self.assertEqual(ok["image_start_rule"]["paid_transfer_bytes"], 6_491_891_139)
         self.assertIn("inventory_categories_unaccounted", report()["reasons"])
+        for limit in (180, 240): self.assertTrue(report({"limit_seconds":limit,"estimated_seconds":limit})["allow_paid_pod"])
         for change in ({"name":""},{"scope":"other"},{"image_cached":True},{"image_cached":None},{"slow_node":None},{"slow_node":True},
                        {"paid_transfer_bytes":0},{"estimated_seconds":121},{"estimated_seconds":None},{"estimated_seconds":float("nan")},
-                       {"limit_seconds":121},{"boot_limit_seconds":100},{"boot_limit_seconds":None}):
+                       {"limit_seconds":241},{"limit_seconds":0},{"limit_seconds":180,"estimated_seconds":181},{"limit_seconds":180.0},{"boot_limit_seconds":100},{"boot_limit_seconds":None}):
             with self.subTest(change=change):
                 self.assertIn("invalid_image_start_rule", report(change)["reasons"])
         self.assertIn("invalid_image_start_rule", report({}, load=479)["reasons"])

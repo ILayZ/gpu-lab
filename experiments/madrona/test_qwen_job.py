@@ -242,23 +242,24 @@ class QwenSelection(unittest.TestCase):
 
     def configured(self,**env):
         base={'QWEN_TIER':'secure','QWEN_MINUTES':'60','QWEN_VOLUME':VOLUME,'QWEN_SOURCE_RUN':'123'}
-        with patch.object(job,'WORKLOAD','madrona'),patch.object(job,'HERE',Path(job.__file__).parent),patch.dict(os.environ,base|env,clear=True):
-            job.configure_qwen(); return job.MAX_PRICE,job.MIN_VRAM,job.MIN_RAM,job.MIN_ALLOC_RAM,job.MIN_DISK,job.MIN_DOWN,job.CONFIRM,job.SETTINGS
+        with patch.object(job,'WORKLOAD','madrona'),patch.object(job,'HERE',Path(job.__file__).parent),patch.object(job,'IMAGE_START_S',120),patch.dict(os.environ,base|env,clear=True):
+            job.configure_qwen(); self.assertEqual(job.IMAGE_START_S,job.SETTINGS['max_image_start_s']); return job.MAX_PRICE,job.MIN_VRAM,job.MIN_RAM,job.MIN_ALLOC_RAM,job.MIN_DISK,job.MIN_DOWN,job.CONFIRM,job.SETTINGS
 
     def test_a_launch_chooses_settings_inside_the_limits(self):
         self.assertEqual(self.configured()[:6],(.40,24,30,30,40,300))
+        self.assertEqual(self.configured(JOB_SETTINGS='max_image_start_s=180')[7]['max_image_start_s'],180)
         got=self.configured(JOB_MAX_PRICE='0.45',JOB_SETTINGS='min_vram_gb=32 min_ram_gb=64 min_disk_gb=100 min_download_mbps=500')
         self.assertEqual(got[:6],(.45,32,64,64,100,500)); self.assertEqual(got[6],'rent Qwen4 secure 60m target 1h max $0.45 with min_vram_gb=32 min_ram_gb=64 min_disk_gb=100 min_download_mbps=500')
-        self.assertEqual(got[7],{'max_price':.45,'min_vram_gb':32,'min_ram_gb':64,'min_disk_gb':100,'min_download_mbps':500,'min_volume_mb_s':45,'copy_streams':4,'task_set':'rules','price_limit':.50})
-        for env in ({'JOB_MAX_PRICE':'0.51'},{'JOB_MAX_PRICE':'0.4'},{'JOB_SETTINGS':'min_vram_gb=20'},{'JOB_SETTINGS':'min_ram_gb=16'},{'JOB_SETTINGS':'hours=5'},{'JOB_SETTINGS':'task_set=other'},{'JOB_SETTINGS':'min_ram_gb=30  min_disk_gb=50'},{'JOB_SETTINGS':' min_ram_gb=30'},
+        self.assertEqual(got[7],{'max_price':.45,'min_vram_gb':32,'min_ram_gb':64,'min_disk_gb':100,'min_download_mbps':500,'max_image_start_s':120,'min_volume_mb_s':45,'copy_streams':4,'task_set':'rules','price_limit':.50})
+        for env in ({'JOB_MAX_PRICE':'0.51'},{'JOB_MAX_PRICE':'0.4'},{'JOB_SETTINGS':'min_vram_gb=20'},{'JOB_SETTINGS':'min_ram_gb=16'},{'JOB_SETTINGS':'hours=5'},{'JOB_SETTINGS':'task_set=other'},{'JOB_SETTINGS':'max_image_start_s=241'},{'JOB_SETTINGS':'max_image_start_s=59'},{'JOB_SETTINGS':'min_ram_gb=30  min_disk_gb=50'},{'JOB_SETTINGS':' min_ram_gb=30'},
                     {'JOB_MAX_PRICE':'0.40','JOB_SETTINGS':'max_price=0.50'},{'QWEN_TIER':'spot','JOB_SETTINGS':'min_vram_gb=32'}):
             with self.subTest(env=env),self.assertRaisesRegex(SystemExit,'no rent'): self.configured(**env)
 
     def test_an_approval_holds_for_its_settings_only(self):
         env={'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','LIUM_API_KEY':'k','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ',
              'QWEN_TIER':'secure','QWEN_MINUTES':'60','QWEN_VOLUME':VOLUME,'QWEN_SOURCE_RUN':'123'}
-        choices=['','min_download_mbps=100','min_vram_gb=32','min_ram_gb=64','min_disk_gb=100','min_volume_mb_s=10','copy_streams=1','task_set=gamepilot']; phrases={c:self.configured(JOB_SETTINGS=c)[6] for c in choices}
-        self.assertEqual(len(set(phrases.values())),8)
+        choices=['','min_download_mbps=100','min_vram_gb=32','min_ram_gb=64','min_disk_gb=100','max_image_start_s=180','min_volume_mb_s=10','copy_streams=1','task_set=gamepilot']; phrases={c:self.configured(JOB_SETTINGS=c)[6] for c in choices}
+        self.assertEqual(len(set(phrases.values())),9)
         for asked in choices:
             for approved in choices:
                 with patch.object(job,'WORKLOAD','madrona'),patch.object(job,'HERE',Path(job.__file__).parent),patch.dict(os.environ,env|{'JOB_SETTINGS':asked,'CONFIRM':phrases[approved]},clear=True),patch.object(job,'api') as api:
@@ -455,6 +456,18 @@ class QwenSelection(unittest.TestCase):
         for field,value in (('WORKLOAD','cachefill'),('TARGET_TIER','spot')):
             with patch.object(job,field,value): self.assertIsNone(job.image_evidence(offer,receipt))
         with patch.object(job,'WORKLOAD','cachefill'),self.assertRaisesRegex(RuntimeError,refused): ask()
+
+    def test_a_launch_may_wait_longer_for_the_image(self):
+        offer=self.node|{'id':test_job.NODE,'selected_price':.3,'selected_tier':'secure'}
+        def ask(limit,seconds):
+            receipt=dict(READY); reply=lambda path,**k:(lambda row: row if isinstance(row,list) else row|{'is_cached_template':False,'estimated_seconds':seconds})(image()(path))
+            with patch.object(job,'IMAGE_START_S',limit),patch.object(job,'api',side_effect=reply),patch('builtins.print'): job.verify_cached_image(offer,'key',receipt); job.cold_gate(offer,receipt)
+            return receipt['cold_gate']
+        gate=ask(180,176); row=gate['image_start_rule']  # the two nodes refused in run 53247965027
+        self.assertEqual((gate['allow_paid_pod'],row['limit_seconds'],row['estimated_seconds'],row['boot_limit_seconds']),(True,180,176,480))
+        for limit,seconds in ((120,176),(180,181)):
+            with self.subTest(limit=limit,seconds=seconds),self.assertRaisesRegex(RuntimeError,'not verified cached; no rent'): ask(limit,seconds)
+        with self.assertRaises(RuntimeError): ask(241,241)  # the gate has its own ceiling
 
     def test_image_rule_is_standing_and_secure_only(self):
         self.assertTrue(job.missing_image_allowed())

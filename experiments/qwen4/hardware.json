@@ -6,6 +6,9 @@
     "min_disk_gb": {"default": 40, "least": 40, "most": 500},
     "min_download_mbps": {"default": 300, "least": 100, "most": 5000}
   },
+  "image": {
+    "max_image_start_s": {"default": 120, "least": 60, "most": 240}
+  },
   "copy": {
     "min_volume_mb_s": {"default": 45, "least": 10, "most": 200},
     "copy_streams": {"default": 4, "least": 1, "most": 8}
