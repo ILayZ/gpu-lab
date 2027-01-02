@@ -20,6 +20,7 @@ Building needs its requirements (numpy, OpenCV), because its tests run.
 import ast
 from dataclasses import dataclass
 import importlib.util
+import itertools
 import json
 from pathlib import Path
 import random
@@ -61,7 +62,7 @@ class Claim:
 FIXES=[
     Fix('stroller','db896a54','tests.test_hiding.HidingTest.test_exit_prompt_lost_inside_presses_exit_before_walking',
         (Part('bot/hiding.py',('OUT_TIME','RouteHiding._left','RouteHiding._hold','RouteHiding.step'),("self.phase == 'hidden'",)),),
-        'The bot hides inside a stroller. The exit prompt can vanish although the bot is still inside. When it has been gone for OUT_TIME on playable frames and no hide prompt is visible either, the bot must first hold the exit key before it walks again. _left() means "we are already outside".'),
+        'The bot hides inside a stroller. The exit prompt can vanish although the bot is still inside. When it has been gone for OUT_TIME on playable frames and no hide prompt is visible either, the bot must first hold the exit key before it walks again. _left() means "we are already outside". In step(), playing: the game runs and the frame can be read; inside: playing, and the exit prompt is visible; prompt: playing, and the hide prompt is visible. Keys work on every playable frame.'),
     Fix('button','1328f00b','tests.test_flee.FleeTest.test_button_seen_before_the_shown_turn_is_not_pressed_yet',
         (Part('bot/route.py',('TAP_TURN','TAP_WAIT','Follower._reach'),('node =','seen =','self.place <','self.reach_node','if seen or')),),
         'The prompt of a button can be visible long before its node `tap`. With the prompt visible, the bot 7 nodes before `tap` and a taught turn of about 170 degrees still ahead, _reach() must return None, which means: keep walking and do not press yet.'),
@@ -76,10 +77,10 @@ FIXES=[
         'After a strong fix at 9.7 s, a missing fix at 9.8 s and a weak fix at 9.9 s must not erase the remembered strong fix: self.fix and self.fix_at still hold the one from 9.7 s.'),
     Fix('dead_end','e8084e10','tests.test_route_graph.GraphFormatTest.test_escape_must_lead_back_to_the_finish',
         (Part('bot/route_graph.py',('RouteGraph._travel','RouteGraph._validate_reachability')),),
-        'The finish is reachable by travel edges. One edge with mode "escape" leads to a shelter that has no outgoing edge. _validate_reachability() must reject this graph (_fail() raises).'),
+        'The finish is reachable by travel edges. One edge with mode "escape" leads to a shelter that has no outgoing edge. The source of this edge is reachable from the start by travel edges, and everything the edge requires is already confirmed there. _validate_reachability() must reject this graph (_fail() raises).'),
     Fix('mouse','fe8536f2','tests.test_game.HandsTest.test_turn_keeps_fractions_and_is_sent_whole',
         (Part('bot/game.py',('MAX_MOUSE','Hands.apply')),),
-        'One backend.move() takes at most MAX_MOUSE counts. With self.scale = 2, a single apply(Command(turn=1000)) must send all 2000 counts within this one call.'),
+        'One backend.move() takes at most MAX_MOUSE counts. Input is allowed: self.allowed() returns True, no key is held or tapped, and self.rest is 0.0. With self.scale = 2, a single apply(Command(turn=1000)) must send all 2000 counts within this one call.'),
     Fix('journal','85a50f8a','tests.test_outcomes.Outcomes.test_failed_shelter_does_not_end_the_attempt_by_itself',
         (Part('series.py',('classify',),("end = next(",'events = [',"if forced == 'stuck':\n    outcome")),),
         'A journal has "hide_failed" early on, then the bot played on, and the attempt ended by time: final["reason"] is "time_limit", there is no route_end event and no mission. The outcome must be "time_limit".'),
@@ -192,6 +193,21 @@ def verdict(repo, fix, version):
     return False
 
 
+def arrange(ids, rnd):
+    """Which fragment stands where: [(fix, is it the fixed version)] per task.
+
+    Every combination of three answers occurs once, so no answer follows from
+    its place or from its neighbours. No task repeats a fix, and no two tasks
+    have more than one fix in common.
+    """
+    patterns=list(itertools.product((True,False),repeat=REVIEW_CASES)); assert len(patterns)*REVIEW_CASES==2*len(ids)
+    for _ in range(100000):
+        rnd.shuffle(patterns); pool={good:rnd.sample(ids,len(ids)) for good in (True,False)}
+        groups=[[(pool[good].pop(),good) for good in p] for p in patterns]; sets=[{x for x,_ in g} for g in groups]
+        if all(len(s)==REVIEW_CASES for s in sets) and all(len(a&b)<2 for a,b in itertools.combinations(sets,2)): return groups
+    raise AssertionError('no arrangement')
+
+
 def review(repo):
     """Each fix appears twice, before and after, in different tasks: a model that always says yes gets half."""
     questions={}; receipts=[]
@@ -205,11 +221,7 @@ def review(repo):
         assert questions[fix.id,'before']!=questions[fix.id,'after'],fix.id
         for name in (n.split('.')[-1] for part in fix.parts for n in part.names):
             assert any(re.search(rf'^(def {name}\(|{name} = )',questions[fix.id,v],re.M) for v in ('before','after')),(fix.id,name)
-    ids=[f.id for f in FIXES]; groups=[]
-    for start in range(0,len(ids),REVIEW_CASES): groups.append([(x,i%2==start//REVIEW_CASES%2) for i,x in enumerate(ids[start:start+REVIEW_CASES])])
-    step=len(ids)//REVIEW_CASES; fixed=dict(x for g in groups for x in g)
-    other=[[ids[(row+2*i)%step*REVIEW_CASES+i] for i in range(REVIEW_CASES)] for row in range(step)]  # both answers in every task
-    groups+=[[(x,not fixed[x]) for x in row] for row in other]
+    groups=arrange([f.id for f in FIXES],random.Random(SEED))
     tasks=[]
     for group in groups:
         text='\n\n'.join(f'### Fragment {i}\n{questions[x,"after" if good else "before"]}' for i,(x,good) in enumerate(group,1))

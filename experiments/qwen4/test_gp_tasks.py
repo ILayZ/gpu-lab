@@ -1,5 +1,6 @@
 """Checks gp_tasks.json without Game Pilot. Code answers are computed again from the prompt itself."""
 import collections
+import itertools
 import json
 import re
 import unittest
@@ -31,7 +32,13 @@ class GamePilotTasks(unittest.TestCase):
         for rule in KINDS:
             counts=collections.Counter(x for t in self.of(rule) for x in t['expected'])
             self.assertLessEqual(max(counts.values()),sum(counts.values())/2,rule)
-        for t in self.of('gp_review'): self.assertEqual(set(t['expected']),{True,False},t['id'])
+
+    def test_review_answers_do_not_follow_from_their_place(self):
+        tasks=self.of('gp_review'); rows=[tuple(t['expected']) for t in tasks]
+        self.assertEqual(sorted(rows),sorted(itertools.product((True,False),repeat=3)))  # so each place is half true, and two answers never give the third
+        needs=[{f.split('\n')[0] for f in fragments(t)} for t in tasks]
+        for a,b in itertools.combinations(needs,2): self.assertLess(len(a&b),2)
+        self.assertEqual({len(n) for n in needs},{3})
 
     def test_program_answers_follow_from_the_shown_code(self):
         for t in self.of('gp_decide')+self.of('gp_journal'):

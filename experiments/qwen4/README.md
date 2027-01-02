@@ -15,11 +15,11 @@ Paid run [52941643376](https://github.com/ILayZ/gpu-lab/actions/runs/52941643376
 
 ### Tasks from Game Pilot
 
-`gp_tasks.json` has 20 tasks (96 answers) from the public repository `ILayZ/game-pilot`. A launch picks it with the setting `task_set=gamepilot`. **No model has run on it yet.**
+`gp_tasks.json` has 20 tasks (96 answers; 100 model requests with all modes and repeats) from the public repository `ILayZ/game-pilot`. A launch picks it with the setting `task_set=gamepilot`. **No model has run on it yet.**
 
 | Kind | Tasks | What the model does | Where the answers come from |
 |---|---|---|---|
-| `gp_review` | 8 × 3 | says whether a code fragment meets a requirement | 12 real bug fixes, each shown before and after in different tasks; the project's own test was run on both versions |
+| `gp_review` | 8 × 3 | says whether a code fragment meets a requirement | 12 real bug fixes, each shown before and after in different tasks; the project's own test was run on both versions. These are 12 pairs, not 24 independent fixes. All eight combinations of three answers occur once |
 | `gp_decide` | 4 × 6 | works out what the bot's decision code returns | the code itself |
 | `gp_journal` | 4 × 6 | works out how an attempt ended from its event journal | the project's journal reader |
 | `gp_notes` | 4 × 6 | answers yes, no or unknown from the project's notes (Russian) | written by hand, each with its reason in `make_gp_tasks.py` |
