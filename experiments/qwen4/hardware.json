@@ -14,7 +14,7 @@
     "copy_streams": {"default": 4, "least": 1, "most": 8}
   },
   "tasks": {
-    "task_set": {"default": "rules", "options": ["rules", "gamepilot", "review"]}
+    "task_set": {"default": "rules", "options": ["rules", "gamepilot", "review", "bugs"]}
   },
   "pod": {"vram_mib": 24000, "free_vram_mib": 22500, "ram_gib": 28, "free_ram_gib": 24, "free_disk_gb": 36}
 }
