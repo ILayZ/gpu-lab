@@ -48,10 +48,10 @@ def fakes(work):
                   'run --cpu-preflight first: exact runtime archive unavailable')
     target=volume/rc.ASSET_PATH;target.parent.mkdir(parents=True,exist_ok=True)
     shutil.copyfile(source,target);(volume/rc.MANIFEST_PATH).write_bytes(rc.manifest_bytes(pins))
-    def install(mode,seconds,runtime_cached=False):
+    def install(mode,seconds,runtime_cached=False,least_mb_s=0):
         bench.require(mode=='cuda' and runtime_cached,'rehearsal must use cached CUDA runtime path')
         bench.WORK.mkdir(exist_ok=True)
-        bench.copy_runtime(seconds)
+        bench.copy_runtime(seconds,least_mb_s)
         # Real archive extraction and presence check; CPU build serves the toy responses.
         dest=bench.WORK/'rehearsed-cuda';dest.mkdir()
         with tarfile.open(bench.WORK/rc.ASSET_NAME,'r:gz') as archive:archive.extractall(dest,filter='data')
@@ -84,7 +84,7 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         work=Path(d)
         with patch.multiple(bench,RESULTS=work/'results',WORK=work/'work',LOCAL_VOLUME=str(work.resolve())),bench.toy_thinking(),fakes(work):
-            with bench.recorded(): bench.run(1200,runtime_cached=True,launch={'gpu_model':'RTX 4090','min_vram_gb':24,'min_ram_gb':30,'min_disk_gb':40})
+            with bench.recorded(): bench.run(1200,runtime_cached=True,launch={'gpu_model':'RTX 4090','min_vram_gb':24,'min_ram_gb':30,'min_disk_gb':40,'min_volume_mb_s':10,'copy_streams':4})
             report=bench.validate_directory(bench.RESULTS)
             bench.validate_runtime_result(bench.RESULTS,report)
             thoughts=[json.loads(x) for x in (bench.RESULTS/'thinking.jsonl').read_text().splitlines()]
@@ -92,7 +92,7 @@ def main():
     bench.require(all(r['schema_ok'] for r in report['rows'] if r['mode']=='schema' or r['mode']=='think' and r['thinking_closed']),'structured output did not follow its schema')
     bench.require(any(t['closed'] for t in thoughts) and len(thoughts)==sum(r['mode']=='think' for r in report['rows']),'reasoning was not recorded')
     kinds={e['event'] for e in events}
-    bench.require({'gpu','host','launch_checked','copied','runtime_cached','fetched','answer','samples','score','finished'}<=kinds,'missing events: '+str(kinds))
+    bench.require({'gpu','host','launch_checked','block','copied','runtime_cached','fetched','answer','samples','score','finished'}<=kinds,'missing events: '+str(kinds))
     print(f"rehearsal of run(): {len(report['rows'])} answers, {len(events)} events, controller validator accepted")
 
 

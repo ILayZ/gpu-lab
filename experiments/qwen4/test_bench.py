@@ -91,7 +91,7 @@ class ContractSmoke(unittest.TestCase):
         with patch.object(bench,'runtime_cache',return_value=rc),patch.object(rc,'copy_from_mount',return_value=row) as copy,patch.object(bench,'event') as event,patch.object(bench,'fetch') as fetch:
             bench.copy_runtime(9)
             copy.assert_called_once()
-            event.assert_called_once_with('runtime_cached',file=rc.ASSET_NAME,bytes=rc.ASSET_BYTES,sha256=rc.ASSET_SHA,copy_hash_s=.5)
+            event.assert_called_once_with('runtime_cached',file=rc.ASSET_NAME,bytes=rc.ASSET_BYTES,sha256=rc.ASSET_SHA,copy_hash_s=.5,mb_s=489.9)
             fetch.assert_not_called()
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);good={'event':'runtime_cached','file':rc.ASSET_NAME,'bytes':rc.ASSET_BYTES,'sha256':rc.ASSET_SHA}
@@ -323,7 +323,7 @@ class Telemetry(unittest.TestCase):
             pid=os.getpid()
             def terminate(self): pass
             def wait(self,timeout=None): return 0
-        def copied(limit):
+        def copied(limit,streams=1):
             time.sleep(.05); return 1.0,{n:{'bytes':v[0],'sha256':v[1],'seconds':.1} for n,v in bench.PINS['weights'].items()}
         with patch.multiple(bench,resources=lambda:before() or hardware,install_binary=lambda mode,s:('llama',{},bench.PINS['llama_commit']),copy_weights=copied,
                             wait_ready=lambda proc,end:time.sleep(.05),gpu_offload=lambda text:(40,20000.0),complete=answer,
@@ -354,14 +354,14 @@ class Telemetry(unittest.TestCase):
                         self.assertEqual(list(work.iterdir()),[])
 
     def test_a_pod_other_than_the_chosen_one_stops_before_the_copy(self):
-        launch={'gpu_model':'RTX 5090','min_vram_gb':32,'min_ram_gb':60,'min_disk_gb':80}
+        launch={'gpu_model':'RTX 5090','min_vram_gb':32,'min_ram_gb':60,'min_disk_gb':80,'min_volume_mb_s':45,'copy_streams':4}
         pod={'gpu':'NVIDIA GeForce RTX 5090','vram_mib':32607,'vram_free_mib':32100,'driver':'x','ram_bytes':60*1024**3,'available_bytes':55*1024**3,'disk_bytes':80*10**9,'cpus':8}
         bench.RESULTS.mkdir(parents=True,exist_ok=True); bench.check_launch(pod,launch)
-        small={'gpu_model':'RTX 4090','min_vram_gb':24,'min_ram_gb':30,'min_disk_gb':40}
+        small={'gpu_model':'RTX 4090','min_vram_gb':24,'min_ram_gb':30,'min_disk_gb':40,'min_volume_mb_s':45,'copy_streams':4}
         bench.check_launch(pod|{'gpu':'NVIDIA GeForce RTX 4090','vram_mib':24564,'vram_free_mib':24040,'ram_bytes':28*1024**3,'available_bytes':24*1024**3,'disk_bytes':36*10**9},small)
         cases=[({'gpu':'NVIDIA GeForce RTX 4090'},{},'another GPU'),({'gpu':'NVIDIA GeForce RTX 5090 D'},{},'another GPU'),({'vram_mib':24564},{},'vram_mib'),({'vram_free_mib':29999},{},'vram_free_mib'),
                ({'ram_bytes':55*1024**3},{},'ram_bytes'),({'available_bytes':47*1024**3},{},'available_bytes'),({'disk_bytes':71*10**9},{},'disk_bytes'),
-               ({},{'min_vram_gb':8},'outside'),({},{'min_ram_gb':60.0},'outside'),({},{'extra':1},'incomplete'),({},{'gpu_model':None},'another GPU')]
+               ({},{'min_vram_gb':8},'outside'),({},{'min_ram_gb':60.0},'outside'),({},{'extra':1},'incomplete'),({},{'min_volume_mb_s':9},'outside'),({},{'copy_streams':9},'outside'),({},{'copy_streams':True},'outside'),({},{'gpu_model':None},'another GPU')]
         for change,choice,error in cases:
             with self.subTest(change=change,choice=choice),patch.object(bench,'resources',return_value=pod|change),patch.object(bench,'install_binary',side_effect=AssertionError('too late')),patch.object(bench,'copy_weights',side_effect=AssertionError('too late')):
                 with self.assertRaisesRegex(RuntimeError,error): bench.run(3000,launch=launch|choice)
@@ -393,12 +393,68 @@ class Telemetry(unittest.TestCase):
         for t in range(90,600,5):  # just fast enough, seen in steps of 2.15 GB
             self.assertFalse(bench.too_slow(int(total*t/600/2.15e9)*2.15e9,total,t,600),t)
 
+    def test_the_small_archive_tells_a_slow_volume(self):
+        # Seconds for the same 245 MB: one fast machine, then three slow ones.
+        seconds={3.81:True,8.603:False,8.228:False,8.765:False}
+        rc=bench.runtime_cache(); default=bench.copy_settings()['min_volume_mb_s']
+        for s,good in seconds.items():
+            row={'name':rc.ASSET_NAME,'bytes':rc.ASSET_BYTES,'sha256':rc.ASSET_SHA,'copy_hash_s':s}
+            for least,passes in ((default,good),(10,True),(0,True)):
+                with self.subTest(s=s,least=least),patch.object(rc,'copy_from_mount',return_value=row),patch.object(bench,'runtime_cache',return_value=rc),patch.object(bench,'event') as event:
+                    if passes: bench.copy_runtime(60,least)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError,r'volume too slow: (28|30) MB/s on the first 245 MB, this launch needs 45'): bench.copy_runtime(60,least)
+                    event.assert_called_once()  # the speed is recorded either way
+
+    def test_a_slow_archive_stops_before_unpacking_and_weights(self):
+        asked=[]
+        def install(mode,seconds,runtime_cached=False,least_mb_s=0): asked.append(least_mb_s); raise RuntimeError('volume too slow: test')
+        bench.RESULTS.mkdir(parents=True,exist_ok=True)
+        with patch.object(bench,'resources',return_value={}),patch.object(bench,'install_binary',install),patch.object(bench,'copy_weights',side_effect=AssertionError('too late')),self.assertRaisesRegex(RuntimeError,'too slow'):
+            bench.run(3000,runtime_cached=True)
+        self.assertEqual(asked,[45])
+
+    def test_weights_are_read_in_the_chosen_streams(self):
+        with tempfile.TemporaryDirectory() as d:
+            root,work=Path(d)/'mnt',Path(d)/'work'; root.mkdir(); work.mkdir(); bench.RESULTS.mkdir(parents=True,exist_ok=True)
+            pins,path=self.volume(root); cache=bench.model_cache(); cache.BLOCK=1000
+            with patch.multiple(bench,PINS=pins,VOLUME=root,WORK=work),patch.object(bench,'model_cache',return_value=cache): bench.copy_weights(30,strict=True,streams=3)
+            self.assertEqual((work/'a.gguf').read_bytes(),path.read_bytes())
+            blocks=[e for e in self.events() if e['event']=='block']; size=path.stat().st_size
+            self.assertEqual((sorted(b['block'] for b in blocks),sum(b['bytes'] for b in blocks)),(list(range((size+999)//1000)),size))
+
+    def stopped_at(self,written,total=32_897_838_496):
+        """written(t): bytes after t seconds. When does the check, run every 15 s, end the copy?"""
+        last,moved=0,0
+        for t in range(15,601,15):
+            copied=min(total,written(t))
+            if copied>last: last,moved=copied,t
+            if copied==total: return None
+            if bench.too_slow(copied,total,t,600,t-moved): return t
+        return 600
+
+    def test_more_streams_never_pay_longer_for_a_slow_volume(self):
+        block=2*1024**3; mb=10**6
+        steady=lambda speed: lambda t: int(speed*mb*t)
+        together=lambda speed,streams: lambda t: int(speed*mb*t/(block*streams))*block*streams  # all streams finish their blocks at once
+        self.assertEqual(self.stopped_at(lambda t:0),90)
+        self.assertEqual(self.stopped_at(steady(29)),90)
+        for streams in (1,4,8):
+            with self.subTest(streams=streams): self.assertEqual(self.stopped_at(together(29,streams)),90)
+        # The measured fast machine: 134 and 114 MB/s, also with blocks out of order.
+        for speed in (134,114):
+            self.assertIsNone(self.stopped_at(steady(speed)))
+            for streams in (1,4): self.assertIsNone(self.stopped_at(together(speed,streams)),(speed,streams))
+        # A mount that hangs after a good start is given 90 s, not the average's grace.
+        self.assertEqual(self.stopped_at(lambda t: 134*mb*min(t,150)),240)
+        self.assertFalse(bench.too_slow(100,100,500,600,400))  # all bytes are here, the hash is still running
+
     def test_slow_copy_ends_the_run_early(self):
         bench.RESULTS.mkdir(parents=True,exist_ok=True);bench.WORK.mkdir(parents=True,exist_ok=True);free=threading.Event();self.addCleanup(free.set)
         class Stuck:
             def stage_local(*a):free.wait(30);return []
         start=time.monotonic()
-        with patch.multiple(bench,model_cache=lambda:Stuck,SPEED_CHECK_S=0,COPY_STEP=0),patch.object(threading.Thread,'join',lambda s,t=None:time.sleep(.01)),self.assertRaisesRegex(RuntimeError,'volume too slow: 0.0 of 32.9 GB'):
+        with patch.multiple(bench,model_cache=lambda:Stuck,SPEED_CHECK_S=0,COPY_STEP=0),patch.object(threading.Thread,'join',lambda s,t=None:time.sleep(.01)),self.assertRaisesRegex(RuntimeError,'volume too slow: 0.0 of 32.9 GB in .* nothing new for'):
             bench.copy_weights(600,strict=True)
         self.assertLess(time.monotonic()-start,5)
 
