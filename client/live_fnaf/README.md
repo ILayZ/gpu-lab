@@ -17,3 +17,19 @@ For optional offline checks from the installed client folder use
     .\.venv\Scripts\python.exe .\live_fnaf\test_live.py
 
 Each launcher invocation makes a uniquely named local directory `execution_data/fnaf-<id>/`. It contains the metadata-only `events.jsonl` journal (arm/pause/stop/drain events), separate `arm-NNN.jsonl` upstream step logs, and per-arm `.server.jsonl` configuration sidecars. Keep the step logs private: they may contain screenshots and model text. The journal cannot establish gameplay success.
+
+## Changing the task during a run
+
+Pass a text file, and the launcher sends its contents as the task. Edits apply with the next frame, without stopping the loop or releasing the game:
+
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\live_fnaf\Start-FNAF.ps1 -InstructionFile .\task.txt
+
+A navigator in the same process can call `LiveInstruction.set(text)` instead (`live_instruction.py`).
+
+- **Each change erases the model's memory.** SASH at the pinned revision starts a fresh context when the system prompt changes. Change the task at a new landmark, not every few seconds, and put what the model must know into the text. Whitespace-only edits are ignored.
+- Write a temporary file and replace the real one (`os.replace`), so a half-written task is never read. A missing, empty, non-UTF-8 or over-long (2000 characters) file keeps the current task.
+- If the file already exists at startup, it replaces the default task. Delete an old one first.
+- A request already in flight finishes with the old task.
+- Step logs: `live_instruction` and `live_instruction_revision` are what was sent. The upstream `instruction` field keeps the task the arm started with. `events.jsonl` records `instruction_changed` and `instruction_applied` (the first answered request) without the text.
+
+Checked against the pinned client with a fake server and a fake game. The delay of the first answer after a change and the effect on play are not measured: that needs a GPU.

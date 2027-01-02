@@ -13,6 +13,8 @@ from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler
 from urllib.error import URLError
 from uuid import uuid4
 
+from live_instruction import InstructionFile, LiveInstruction, installed
+
 ROOT = Path(__file__).resolve().parent
 BASE_URL = "http://127.0.0.1:18000"
 TASK = ("In Security Breach, two arcade breakers are already active. Find the "
@@ -121,12 +123,12 @@ class SessionJournal:
         self.arm = 0
         self.lock = threading.RLock()
 
-    def event(self, event):
+    def event(self, event, **fields):
         # Failure events can come from the worker while pause/stop comes from
         # the hotkey loop. Serialize append and arm identity.
         with self.lock:
             row = dict(timestamp=datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
-                       arm=self.arm, event=event)
+                       arm=self.arm, event=event, **fields)
             with (self.root / 'events.jsonl').open('a', encoding='utf-8') as out:
                 out.write(json.dumps(row) + '\n')
 
@@ -191,8 +193,14 @@ class Gate:
             return self.backend.scroll(clicks)
 
 
-def play(cli, run, env, controller, gate, args, hwnd, log_path=None, journal=None):
+def play(cli, run, env, controller, gate, args, hwnd, log_path=None, journal=None, live=None):
     original = env.GeneralGameEnv
+    live = live or LiveInstruction(args.task)
+
+    def applied(revision, observation):
+        if journal is not None:
+            journal.event('instruction_applied', revision=revision, observation_index=observation)
+
     class SteamEnv(original):
         def refocus_game_window(self):
             gate.check()
@@ -213,14 +221,16 @@ def play(cli, run, env, controller, gate, args, hwnd, log_path=None, journal=Non
         cli.StopController = lambda: controller
         env.inputs = gate
         env.GeneralGameEnv = SteamEnv
-        argv = ['--game', 'security_breach_en', '--instruction', args.task,
+        argv = ['--game', 'security_breach_en', '--instruction', live.get()[0],
                 '--config', str(ROOT/'live.json'), '--window-id', str(hwnd),
                 '--start-delay', '0', '--frame-size', '1024x576',
                 '--monitor-index', str(args.monitor), '--model-api-url', BASE_URL]
         wait_for_idle(gate)
         if log_path is not None:
             argv += ['--execution-data-path', str(log_path)]
-        run.main(argv)
+        from lumine2_client.model import inference
+        with installed(live, cli, inference, applied):
+            run.main(argv)
     except KeyboardInterrupt:
         pass
     except Exception:
@@ -238,6 +248,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--monitor', type=int, default=1)
     parser.add_argument('--task', default=TASK)
+    parser.add_argument('--instruction-file', type=Path,
+                        help='UTF-8 text file with the current task; edits apply during the run')
     args = parser.parse_args()
     if os.name != 'nt':
         parser.error('Requires Windows')
@@ -272,6 +284,9 @@ def main():
 
     journal = SessionJournal(Path.cwd() / "execution_data" / ("fnaf-" + uuid4().hex))
     print("Session logs:", journal.root)
+    live = LiveInstruction(args.task)
+    source = InstructionFile(args.instruction_file, live) if args.instruction_file else None
+    next_poll, reported = 0, None
     registered = []
     worker = gate = deadline = controller = None
     waiting_for_drain = False
@@ -289,6 +304,14 @@ def main():
                 registered.append(ident)
         print('Paused. Focus gameplay and press F8. F9 exits. 120 s from first F8.')
         while True:
+            if source and time.monotonic() >= next_poll:
+                next_poll = time.monotonic() + .1
+                if source.poll():
+                    journal.event('instruction_changed', revision=live.get()[1])
+                    print('New task:', live.get()[0])
+                if source.error and source.error != reported:
+                    print('Instruction file ignored, keeping the current task:', source.error)
+                reported = source.error
             if user.GetAsyncKeyState(0x78) & 0x8000:
                 if gate:
                     gate.stop()
@@ -340,7 +363,7 @@ def main():
                 gate = Gate(env.inputs, controller.event, focused, deadline)
                 path = journal.new_arm()
                 worker = threading.Thread(target=play, args=(
-                    cli, run, env, controller, gate, args, hwnd, path, journal), daemon=True)
+                    cli, run, env, controller, gate, args, hwnd, path, journal, live), daemon=True)
                 worker.start()
             else:
                 print('F8 ignored. Focus the selected Steam window.')

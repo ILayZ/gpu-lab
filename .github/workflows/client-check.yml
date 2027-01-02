@@ -22,6 +22,6 @@ jobs:
           git -C upstream fetch --depth=1 https://github.com/LumineResearch/Lumine2.git $pin
           git -C upstream checkout --detach FETCH_HEAD
           if ((git -C upstream rev-parse HEAD) -ne $pin) { throw 'Wrong upstream revision' }
-          python -m pip install requests==2.34.2 orjson==3.13.0
+          python -m pip install requests==2.34.2 orjson==3.13.0 numpy==2.2.6 opencv-python-headless==4.12.0.88
           $env:PYTHONPATH = Join-Path $PWD 'upstream/client'
           python -B -m unittest discover -s client/live_fnaf -v
