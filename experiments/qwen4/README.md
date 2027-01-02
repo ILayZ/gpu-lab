@@ -13,6 +13,21 @@ Paid run [52941643376](https://github.com/ILayZ/gpu-lab/actions/runs/52941643376
 
 `make_tasks.py` builds `tasks.json`: a rule is its text plus the same rule as a function, cases are drawn with a fixed seed, and labels come from the function. `test_tasks.py` checks every function on cases worked out by hand. v2 has six rules, four tasks each, six cases per task: `confirm`, `wait`, `cohort`, `paired` (the v1 rules with the ambiguous wording removed), `node` (GPU share of a rented computer) and `hold` (early turn). v1 prompts are unchanged; compare runs only within one set and mode. The second pass at temperature 0 checks repeatability, it is not independent evidence, so do not count its rows as extra samples. These are short synthetic rules, not a measure of general model quality.
 
+### Tasks from Game Pilot
+
+`gp_tasks.json` has 20 tasks (96 answers) from the public repository `ILayZ/game-pilot`. **No model has run on it yet, and `bench.py` does not read it yet.**
+
+| Kind | Tasks | What the model does | Where the answers come from |
+|---|---|---|---|
+| `gp_review` | 8 × 3 | says whether a code fragment meets a requirement | 12 real bug fixes, each shown before and after in different tasks; the project's own test was run on both versions |
+| `gp_decide` | 4 × 6 | works out what the bot's decision code returns | the code itself |
+| `gp_journal` | 4 × 6 | works out how an attempt ended from its event journal | the project's journal reader |
+| `gp_notes` | 4 × 6 | answers yes, no or unknown from the project's notes (Russian) | written by hand, each with its reason in `make_gp_tasks.py` |
+
+The code, the fixes and the notes are real. The states and journals are drawn with a fixed seed in the project's format, because real journals stay on the owner's computer. Always giving the most common answer scores 50% in `gp_review`, 12% in `gp_decide`, 8% in `gp_journal` and 42% in `gp_notes`. Requirements are worded by hand, and comments are removed from the code because they describe the fixes.
+
+`python make_gp_tasks.py PATH_TO_GAME_PILOT` rebuilds the file (needs numpy and OpenCV), `--check` compares. `test_gp_tasks.py` needs neither: it computes the code answers again from the prompts.
+
 ## Weights come from the cache volume only
 The owner decided that Qwen4 is not rented without its cache: run 52941643376 spent 17 of 18 paid minutes downloading. `experiments/model_cache` puts the pinned files on a Lium volume from a CPU job. This experiment only reads them.
 
