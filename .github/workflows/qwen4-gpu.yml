@@ -39,6 +39,11 @@ on:
         type: string
         required: false
         default: ''
+      skip_nodes:
+        description: 'Node UUIDs to leave out, separated by spaces, e.g. one with a slow volume'
+        type: string
+        required: false
+        default: ''
       image_start:
         description: 'cached only = the image must be on the node; the exception also accepts a start the provider estimates within 120 s'
         type: choice
@@ -98,6 +103,7 @@ jobs:
       QWEN_VOLUME: ${{ inputs.volume_id }}
       QWEN_SOURCE_RUN: ${{ inputs.source_run }}
       QWEN_RUNTIME_SOURCE_RUN: ${{ inputs.runtime_source_run }}
+      QWEN_SKIP_NODES: ${{ inputs.skip_nodes }}
       IMAGE_START: ${{ inputs.image_start }}
     permissions:
       contents: read
@@ -160,6 +166,7 @@ jobs:
       QWEN_VOLUME: ${{ inputs.volume_id }}
       QWEN_SOURCE_RUN: ${{ inputs.source_run }}
       QWEN_RUNTIME_SOURCE_RUN: ${{ inputs.runtime_source_run }}
+      QWEN_SKIP_NODES: ${{ inputs.skip_nodes }}
       IMAGE_START: ${{ inputs.image_start }}
     permissions:
       contents: read

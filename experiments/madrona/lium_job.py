@@ -44,6 +44,7 @@ BIREFNET_RESULTS = {"install.log", "gpu.csv", "resources.json", "v2-lite.json", 
 # Explicit SKU allowlist: Ampere, Ada, Blackwell with >=12 GiB catalogue VRAM.
 BIREFNET_MODELS = {"RTX 3060", "RTX 3080", "RTX 3080 Ti", "RTX 3090", "RTX 3090 Ti", "RTX 4060 Ti", "RTX 4070", "RTX 4070 SUPER", "RTX 4070 Ti", "RTX 4070 Ti SUPER", "RTX 4080", "RTX 4080 SUPER", "RTX 4090", "RTX A2000", "RTX A4000", "RTX A4500", "RTX A5000", "RTX A6000", "L4", "A10", "A10G", "A40", "A100"}
 MAX_RENT_ATTEMPTS = 3
+SKIP_NODES = frozenset()
 DEFINITE_REJECTIONS = {"node_unavailable", "node_rent_in_progress", "node_paused_by_provider", "provider_banned", "price_changed"}
 KNOWN_ERROR_CODES = DEFINITE_REJECTIONS | {"node_below_bandwidth_floor", "idempotency_in_progress", "idempotency_outcome_unknown", "idempotency_key_invalid", "idempotency_key_reused", "no_executor_matches_spec", "node_not_found", "conflict", "gpu_count_invalid", "gpu_split_not_allowed", "template_invalid", "own_rent_in_progress", "image_needs_newer_driver", "client_error", "validation_error", "account_unfunded", "insufficient_balance", "upstream_unavailable", "internal_error"}
 TEMPLATE = "cbc0ffdc-aa35-441a-abaa-170a87c51a64"
@@ -876,6 +877,14 @@ def secure_birefnet_node_quote(matching,key,receipt,receipt_path=None):
     cold_gate(chosen,receipt)
     return chosen
 
+def skipped_nodes():
+    """Machines a person named in the launch, for example with a slow volume."""
+    nodes = os.getenv("QWEN_SKIP_NODES", "").split()
+    if len(nodes) > 8 or any(canonical_uuid(n) != n for n in nodes):
+        raise SystemExit("nodes to skip must be at most 8 exact UUIDs; no rent")
+    return set(nodes)
+
+
 def select_live_offer(pubkey, run_id, attempt, excluded, key, receipt=None, receipt_path=None, explain=False):
     # Native dry run confirms real pod-sized resources and server-side live
     # feasibility; cross-check exact model/24 GB/driver with public catalogue.
@@ -885,6 +894,7 @@ def select_live_offer(pubkey, run_id, attempt, excluded, key, receipt=None, rece
         report_catalogue(feed, receipt)
     if not candidates:
         raise RuntimeError("no qualifying catalogue offer; no rent")
+    excluded = excluded | SKIP_NODES
     matching = [n for n in candidates if n["id"] not in excluded]
     if not matching:
         raise RuntimeError("no fresh eligible catalogue offer; no rent")
@@ -1851,7 +1861,7 @@ def main():
     if any(p.get("pod_name") == name for p in list_pods(key)):
         raise RuntimeError("experiment name already exists; refusing new rent")
     receipt = {"template": TEMPLATE, "template_tag": TAG, "price_cap_usd_per_hour": MAX_PRICE,
-               "workload": WORKLOAD,
+               "workload": WORKLOAD, "skipped_nodes": sorted(SKIP_NODES),
                "max_requested_hours": 1, "state": "not_rented", "cleanup": "not_needed",
                "attempts": []}
     if WORKLOAD in TIERED:
@@ -2161,9 +2171,10 @@ def load_module(name, path):
 
 def configure_qwen():
     global WORKLOAD, POD_PREFIX, PACKAGE_FILES, RUN_MODE, HERE, RESULTS, REMOTE, CONFIRM, QUOTE_CONFIRM, MAX_RENT_ATTEMPTS
-    global MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN, TARGET_MINUTES, TARGET_TIER, VOLUME_ID, SOURCE_RUN, RUNTIME_SOURCE_RUN
+    global MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN, TARGET_MINUTES, TARGET_TIER, VOLUME_ID, SOURCE_RUN, RUNTIME_SOURCE_RUN, SKIP_NODES
     if WORKLOAD != "madrona":
         raise RuntimeError("workload already configured")
+    SKIP_NODES = skipped_nodes()
     tier, minutes = os.getenv("QWEN_TIER"), os.getenv("QWEN_MINUTES")
     if tier not in ("secure", "spot") or minutes not in ("30", "60"):
         raise SystemExit("explicit Qwen tier and duration required")
