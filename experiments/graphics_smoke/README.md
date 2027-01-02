@@ -97,3 +97,63 @@ test requires no commercial game or Steam interaction. A future real-game
 experiment would require independent publisher/platform authorization
 and licensing, plus the owner's own approval. Never bypass DRM, session
 or idle restrictions.
+
+## Stage 1: prepared headless artifact (no compiler downloads on rented GPUs)
+
+The free CPU workflow builds and validates a tiny native bundle (maximum
+2 MiB of executables/shaders, plus a bounded manifest). The bundle is
+available in its `graphics-smoke-cpu` artifact under `prepared-bundle/`;
+`prepared-manifest-sha256.txt` records the separately trusted manifest pin.
+A controller must verify the workflow's exact reviewed commit/run/artifact
+and retain the trusted pin before provisioning, not read a pin from the pod
+and treat that as independent integrity evidence.
+
+Build on the free Ubuntu 24.04 x86_64 CPU worker:
+
+```sh
+cd experiments/graphics_smoke
+pin=$(python3 prepared.py build --out /tmp/graphics-bundle)
+python3 prepared.py run --software-ci --bundle /tmp/graphics-bundle \
+  --manifest-sha256 "$pin" --out /tmp/graphics-prepared-cpu
+```
+
+For a future separately approved GPU run, send only the reviewed checkout
+(`run.py` and `prepared.py`) and three native files plus manifest. No
+compiler, shaders compiler, Mesa, package downloads, model weights, Steam,
+or display is needed on the paid node. The image must already contain
+Python 3.10+ and the userspace Vulkan loader (`libvulkan.so.1`); its
+Ubuntu release, architecture and libc identity must match the free build.
+Missing or mismatched dependencies/ABI fail closed instead of downloading
+an environment. The provider must confirm NVIDIA Vulkan ICD/graphics
+runtime mounts and a single GPU device prior to any rent (NVIDIA container
+driver capabilities `graphics,utility,compute` at container creation;
+`display` is needed for a separate X11 test). Ordinary compute-only
+containers are not sufficient. See
+[NVIDIA driver capabilities](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/docker-specialized.html)
+and [Lium templates](https://docs.lium.io/pod-users/templates).
+
+Future hardware command, NOT a rental/quote or authorization:
+
+```sh
+python3 prepared.py run --bundle /tmp/graphics-bundle \
+  --manifest-sha256 "$TRUSTED_CPU_MANIFEST_SHA256" \
+  --gpu-uuid "$EXPECTED_VULKAN_UUID" --out /tmp/graphics-prepared-gpu
+```
+
+The expected UUID must be independently bound to the exact allocation
+by the reviewed controller (not inferred from a renderer name or from the
+experiment's own result). The probe rejects ambiguity, wrong UUID, wrong
+mode and wrong pixels; successfully rendering proves only headless
+graphics. A GPU may still lack an isolated NVIDIA X11 display, an
+interactive game or platform authorization. Do not mount an existing
+desktop or try to install Steam on this stage.
+
+Suggested quote gate for a later review: single cheapest compatible
+secure NVIDIA GPU, fixed maximum actual rate $0.30/h, total paid lifetime
+at most 10 minutes ($0.05 compute before other charges), no volumes/no
+weights; provider-confirmed exact graphics-capable cached image, bounded
+startup/SSH/transfer/30s native timeout, upload small allowlisted receipts
+then positively verify deletion and billing. Any unknown charge, cache
+status, runtime capability, UUID mapping or ownership/TTL guard blocks
+rent. No retry. This free PR deliberately does not implement a provider
+controller or dispatch a paid workflow.
