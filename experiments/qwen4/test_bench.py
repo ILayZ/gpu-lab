@@ -1,7 +1,7 @@
 import csv
 import hashlib
 import io
-import json
+import json,sys
 import os
 from pathlib import Path
 import signal
@@ -365,6 +365,16 @@ class Telemetry(unittest.TestCase):
         for change,choice,error in cases:
             with self.subTest(change=change,choice=choice),patch.object(bench,'resources',return_value=pod|change),patch.object(bench,'install_binary',side_effect=AssertionError('too late')),patch.object(bench,'copy_weights',side_effect=AssertionError('too late')):
                 with self.assertRaisesRegex(RuntimeError,error): bench.run(3000,launch=launch|choice)
+
+    def test_the_paid_command_needs_a_launch_choice(self):
+        for text,error in (('null','launch choice incomplete'),('[]','launch choice incomplete'),('{','JSONDecodeError'),(None,'FileNotFoundError')):
+            with self.subTest(text=text),tempfile.TemporaryDirectory() as d:
+                for name in ('bench.py','pins.json','tasks.json','hardware.json'): (Path(d)/name).write_bytes((bench.HERE/name).read_bytes())
+                if text is not None: (Path(d)/'launch.json').write_text(text)
+                done=subprocess.run([sys.executable,'-I','-B',str(Path(d)/'bench.py'),'--run','3000'],capture_output=True,text=True,timeout=30)
+                events=[json.loads(x) for x in (Path(d)/'results/events.jsonl').read_text().splitlines()]
+                self.assertNotEqual(done.returncode,0); self.assertIn(error,done.stderr); self.assertEqual(events[-1]['event'],'failed')
+                self.assertFalse([e for e in events if e['event']=='stage']); self.assertEqual(list((Path(d)/'work').iterdir()),[])
 
     def test_stuck_volume_read_ends_at_the_limit(self):
         bench.RESULTS.mkdir(parents=True,exist_ok=True); bench.WORK.mkdir(parents=True,exist_ok=True); free=threading.Event(); self.addCleanup(free.set)

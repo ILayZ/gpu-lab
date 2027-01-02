@@ -167,6 +167,13 @@ def gpu_fits(name, total, free):
     return GPU_NAME.fullmatch(name) is not None and total>=need['vram_mib'] and need['free_vram_mib']<=free<=total
 
 
+def read_launch():
+    """The controller's launch.json; a paid run never goes on without it."""
+    launch=json.loads((HERE/'launch.json').read_text())
+    require(isinstance(launch,dict),'launch choice incomplete')
+    return launch
+
+
 def check_launch(hardware,launch):
     """Refuse a pod that is not what this launch chose, before the copy costs time.
 
@@ -805,4 +812,4 @@ if __name__=='__main__':
             require(set(missing)<={'libcuda.so.1'},'unexpected missing CUDA template library')
             print(path.name+': '+('driver library not present (CPU runner)' if missing else 'all dependencies resolved'))
     else:
-        with recorded(): run(args.run,runtime_cached=args.runtime_cache,launch=json.loads((HERE/'launch.json').read_text()))
+        with recorded(): run(args.run,runtime_cached=args.runtime_cache,launch=read_launch())
