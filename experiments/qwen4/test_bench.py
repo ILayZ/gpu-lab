@@ -398,6 +398,9 @@ class Telemetry(unittest.TestCase):
         self.assertEqual(json.loads((bench.HERE/'hardware.json').read_text())['tasks']['task_set'],{'default':'rules','options':list(bench.TASK_FILES)})
         rules=bench.plan(); bench.select_tasks('gamepilot'); own=bench.plan()
         self.assertEqual(({t['set'] for t,_,_ in own},len(own),sum(mode=='think' for _,mode,_ in own)),({'gp'},100,20)); self.assertEqual(bench.TASK_FILE.name,'gp_tasks.json')
+        bench.select_tasks('review'); steps=bench.plan(); thoughts=[(t['id'],n) for t,m,n in steps if m=='think']
+        self.assertEqual((len(steps),len(thoughts),len(set(thoughts))),(168,72,72)); self.assertEqual([n for _,n in thoughts],[0]*24+[1]*24+[2]*24)  # whole passes first
+        self.assertEqual([x['planned'] for x in bench.summarize([])],[48,48,72])
         bench.select_tasks('rules'); self.assertEqual(bench.plan(),rules); self.assertEqual(len(rules),136)
         with self.assertRaisesRegex(RuntimeError,'unknown'): bench.select_tasks('../tasks')
 

@@ -258,8 +258,8 @@ class QwenSelection(unittest.TestCase):
     def test_an_approval_holds_for_its_settings_only(self):
         env={'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','LIUM_API_KEY':'k','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ',
              'QWEN_TIER':'secure','QWEN_MINUTES':'60','QWEN_VOLUME':VOLUME,'QWEN_SOURCE_RUN':'123'}
-        choices=['','min_download_mbps=100','min_vram_gb=32','min_ram_gb=64','min_disk_gb=100','max_image_start_s=180','min_volume_mb_s=10','copy_streams=1','task_set=gamepilot']; phrases={c:self.configured(JOB_SETTINGS=c)[6] for c in choices}
-        self.assertEqual(len(set(phrases.values())),9)
+        choices=['','min_download_mbps=100','min_vram_gb=32','min_ram_gb=64','min_disk_gb=100','max_image_start_s=180','min_volume_mb_s=10','copy_streams=1','task_set=gamepilot','task_set=review']; phrases={c:self.configured(JOB_SETTINGS=c)[6] for c in choices}
+        self.assertEqual(len(set(phrases.values())),10)
         for asked in choices:
             for approved in choices:
                 with patch.object(job,'WORKLOAD','madrona'),patch.object(job,'HERE',Path(job.__file__).parent),patch.dict(os.environ,env|{'JOB_SETTINGS':asked,'CONFIRM':phrases[approved]},clear=True),patch.object(job,'api') as api:

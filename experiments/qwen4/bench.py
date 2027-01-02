@@ -21,7 +21,7 @@ import urllib.request
 
 HERE=Path(__file__).resolve().parent
 PINS=json.loads((HERE/'pins.json').read_text())
-TASK_FILES={'rules':'tasks.json','gamepilot':'gp_tasks.json'}  # a launch picks one: task_set
+TASK_FILES={'rules':'tasks.json','gamepilot':'gp_tasks.json','review':'gp_review.json'}  # a launch picks one: task_set
 TASK_FILE=HERE/TASK_FILES['rules']
 TASKS=json.loads(TASK_FILE.read_text())
 RESULTS=HERE/'results'
@@ -64,6 +64,7 @@ SPEED_CHECK_S,COPY_STEP=90,2200*10**6
 COPY_LIMIT_S=600  # first use measures the volume; a slow one must not eat the hour
 MODES=('free','schema','think')
 REPEATS=2
+THINK_PASSES=3  # at most; passes() says how many a set gets
 
 
 def require(flag, message):
@@ -461,13 +462,14 @@ def grade(task, text):
 
 
 def passes(task, mode):
-    """Reasoning is slow and sampled: one pass over every set but v1, after everything else."""
-    return REPEATS if mode!='think' else 1 if task['set']!='v1' else 0
+    """Reasoning is slow and sampled: one pass over a set, none over v1, three over the single reviews."""
+    return REPEATS if mode!='think' else {'v1':0,'gp1':THINK_PASSES}.get(task['set'],1)
 
 
 def plan():
     short=[(task,mode,repeat) for repeat in range(REPEATS) for mode in MODES for task in TASKS if mode!='think']
-    return short+[(task,'think',0) for task in TASKS if passes(task,'think')]
+    # Pass by pass: a run that ends early still has whole passes.
+    return short+[(task,'think',repeat) for repeat in range(THINK_PASSES) for task in TASKS if repeat<passes(task,'think')]
 
 
 def time_for(mode, left):

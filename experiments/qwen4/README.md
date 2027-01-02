@@ -15,7 +15,7 @@ Paid run [52941643376](https://github.com/ILayZ/gpu-lab/actions/runs/52941643376
 
 ### Tasks from Game Pilot
 
-`gp_tasks.json` has 20 tasks (96 answers; 100 model requests with all modes and repeats) from the public repository `ILayZ/game-pilot`. A launch picks it with the setting `task_set=gamepilot`. **No model has run on it yet.**
+`gp_tasks.json` has 20 tasks (96 answers; 100 model requests with all modes and repeats) from the public repository `ILayZ/game-pilot`. A launch picks it with the setting `task_set=gamepilot`. First run: 53265501602, 89 of 96 answers with reasoning and 65 without; two reviews used up the reasoning limit and count as wrong.
 
 | Kind | Tasks | What the model does | Where the answers come from |
 |---|---|---|---|
@@ -27,6 +27,8 @@ Paid run [52941643376](https://github.com/ILayZ/gpu-lab/actions/runs/52941643376
 The code, the fixes and the notes are real. The states and journals are drawn with a fixed seed in the project's format, because real journals stay on the owner's computer. Always giving the most common answer scores 50% in `gp_review`, 12% in `gp_decide`, 8% in `gp_journal` and 42% in `gp_notes`. Requirements are worded by hand, and comments are removed from the code because they describe the fixes.
 
 `python make_gp_tasks.py PATH_TO_GAME_PILOT` rebuilds the file (needs numpy and OpenCV), `--check` compares. `test_gp_tasks.py` needs neither: it computes the code answers again from the prompts.
+
+`gp_review.json` (`task_set=review`) asks for the same 24 fragments one at a time and reasons about each three times: 168 requests, 72 of them with reasoning. It shows whether the two unfinished reviews came from three fragments in one request, and how stable the answers are. The passes run one after another, so a run that ends early still has whole passes. Three passes over the same fragment are not three independent samples. `make_gp_review.py` builds the file from `gp_tasks.json`. **No model has run on it yet.**
 
 ## Weights come from the cache volume only
 The owner decided that Qwen4 is not rented without its cache: run 52941643376 spent 17 of 18 paid minutes downloading. `experiments/model_cache` puts the pinned files on a Lium volume from a CPU job. This experiment only reads them.
@@ -63,7 +65,7 @@ New `Qwen4 standalone contract smoke` workflow, PR checks without any provider k
 | `max_image_start_s`, longest start Lium may estimate; only `secure` may lack the image | 120 | 60 to 240 |
 | `min_volume_mb_s`, speed of the first small file from the volume | 45 | 10 to 200 |
 | `copy_streams`, 2 GiB blocks read at once | 4 | 1 to 8 |
-| `task_set`, which questions the model gets | rules | rules, gamepilot |
+| `task_set`, which questions the model gets | rules | rules, gamepilot, review |
 
 - **Price limit.** The owner sets the repository variable `QWEN4_PRICE_LIMIT` (GitHub: Settings, Secrets and variables, Actions, Variables), for example `0.70`. Empty means 0.50. Anything above 1.00 or not written like `0.70` stops the launch. The ceiling of 1.00 is in `lium_job.py` and moves only by pull request.
 - **Hardware.** The limits and the pod's own minimum are in `hardware.json`, next to the model's files, because they depend on the model. They move only by pull request.
