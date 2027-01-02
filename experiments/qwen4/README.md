@@ -36,15 +36,18 @@ New `Qwen4 standalone contract smoke` workflow, PR checks without any provider k
 - `quote only Qwen4 spot 60m target max $0.40`
 - `rent Qwen4 spot 60m target 1h max $0.40`
 
-**Settings of one launch.** No code change is needed to choose them. `max_price` is its own field and the price in the confirmation sentence; the others go into `settings`, for example `min_vram_gb=32 min_download_mbps=500`. The defaults are a fine start. A value outside the limits stops the job before any request. Moving the limits needs a pull request. The chosen values are in the receipt.
+**Settings of one launch.** No code change is needed to choose them. `max_price` is its own field and the price in the confirmation sentence; the others go into `settings`, for example `min_vram_gb=32 min_download_mbps=500`. A value outside the limits stops the job before any request. The chosen values are in the receipt.
 
 | Setting | Default | Allowed |
 |---|---|---|
-| `max_price`, USD per hour | 0.40 | 0.05 to 0.50 |
+| `max_price`, USD per hour | 0.40 | 0.05 to 0.50, or to the variable below |
 | `min_vram_gb`, `secure` only | 24 | 24 to 96 |
 | `min_ram_gb` | 30 | 30 to 256 |
 | `min_disk_gb` | 40 | 40 to 500 |
 | `min_download_mbps` | 300 | 100 to 5000 |
+
+- **Price limit.** The owner sets the repository variable `QWEN4_PRICE_LIMIT` (GitHub: Settings, Secrets and variables, Actions, Variables), for example `0.70`. Empty means 0.50. Anything above 1.00 or not written like `0.70` stops the launch. The ceiling of 1.00 is in `lium_job.py` and moves only by pull request.
+- **Hardware.** The limits and the pod's own minimum are in `hardware.json`, next to the model's files, because they depend on the model. They move only by pull request.
 
 Always fixed: one GPU, one hour at most, one rental per launch, the pod's own checks and removal.
 

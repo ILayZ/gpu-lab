@@ -62,10 +62,9 @@ PICKED_GPU = {"birefnet", "cachefill"}
 # and an unknown name may be one, so both are refused.
 MIN_VRAM = 24
 SETTINGS = None  # what this launch chose, for the receipt
-# name: default, least, most. The pod itself still needs 22.5 GB free video
-# memory, 28 GiB RAM and 36 GB free disk, so the floors stay where they are.
-QWEN_LIMITS = {"max_price": (.40, .05, .50, 2), "min_vram_gb": (24, 24, 96), "min_ram_gb": (30, 30, 256),
-               "min_disk_gb": (40, 40, 500), "min_download_mbps": (300, 100, 5000)}
+# Price per hour. The owner moves the limit in the GitHub repository variable
+# QWEN4_PRICE_LIMIT; without it the limit below holds. Nothing passes the ceiling.
+PRICE_DEFAULT, PRICE_LEAST, PRICE_LIMIT, PRICE_CEILING = .40, .05, .50, 1.00
 QWEN_GPU = re.compile(r"RTX (?:[345]0[6-9]0(?: Ti)?(?: SUPER)?|A[0-9]{4}|PRO [0-9]{4}[A-Za-z0-9 -]{0,30}|[0-9]{4} Ada(?: Generation)?)")
 POD_PREFIX = "madrona-bench-"
 PACKAGE_FILES = ("run.sh", "bench.py", "nvrtc_probe.py")
@@ -2190,13 +2189,24 @@ def load_module(name, path):
     return mod
 
 
-def read_settings(limits):
-    """The launch's own choice inside the limits of the code; anything else is no rent."""
-    mod = load_module("settings", Path(__file__).resolve().parent.parent / "gpulab" / "settings.py")
-    text = os.getenv("JOB_SETTINGS", "")
-    price = os.getenv("JOB_MAX_PRICE", "")
+def price_limit(mod):
+    """The owner's limit from the repository variable; a broken one stops the launch."""
+    text = os.getenv("JOB_PRICE_LIMIT", "")
     try:
-        return mod.read({k: mod.Setting(*v) for k, v in limits.items()}, f"max_price={price} {text}" if price else text)
+        return mod.Setting(PRICE_LIMIT, PRICE_LEAST, PRICE_CEILING, 2).read("price limit variable", text) if text else PRICE_LIMIT
+    except ValueError as err:
+        raise SystemExit(f"{err}; no rent") from None
+
+
+def read_settings(hardware):
+    """The launch's own choice inside the limits; anything else is no rent."""
+    mod = load_module("settings", Path(__file__).resolve().parent.parent / "gpulab" / "settings.py")
+    limit = price_limit(mod)
+    table = {"max_price": mod.Setting(min(PRICE_DEFAULT, limit), PRICE_LEAST, limit, 2)}
+    table |= {k: mod.Setting(**v) for k, v in json.loads(hardware.read_text())["request"].items()}
+    text, price = os.getenv("JOB_SETTINGS", ""), os.getenv("JOB_MAX_PRICE", "")
+    try:
+        return mod.read(table, f"max_price={price} {text}" if price else text) | {"price_limit": limit}
     except ValueError as err:
         raise SystemExit(f"{err}; no rent") from None
 
@@ -2226,13 +2236,13 @@ def configure_qwen():
     elif RUNTIME_SOURCE_RUN:
         raise SystemExit("runtime receipt only supports the authorized pilot; no rent")
     WORKLOAD, POD_PREFIX = "qwen4", "qwen4-bench-"
-    PACKAGE_FILES, RUN_MODE = ("run.sh", "bench.py", "pins.json", "tasks.json", "../model_cache/cache.py"), "cuda"
+    PACKAGE_FILES, RUN_MODE = ("run.sh", "bench.py", "pins.json", "tasks.json", "hardware.json", "../model_cache/cache.py"), "cuda"
     if RUNTIME_SOURCE_RUN:
         PACKAGE_FILES+=("../model_cache/runtime_cache.py",);RUN_MODE="cuda-cache"
     HERE = HERE.parent / "qwen4"
     # /root is the local volume, whose size the quote states; /tmp is not.
     RESULTS, REMOTE = HERE / "results", "/root/qwen4-bench"
-    SETTINGS = read_settings(QWEN_LIMITS)
+    SETTINGS = read_settings(HERE / "hardware.json")
     MAX_PRICE, MIN_VRAM, MIN_DISK, MIN_DOWN = (SETTINGS[k] for k in ("max_price", "min_vram_gb", "min_disk_gb", "min_download_mbps"))
     MIN_RAM = MIN_ALLOC_RAM = SETTINGS["min_ram_gb"]
     if tier == "spot" and MIN_VRAM != 24:

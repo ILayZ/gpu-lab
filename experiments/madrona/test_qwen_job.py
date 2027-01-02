@@ -224,10 +224,25 @@ class QwenSelection(unittest.TestCase):
         self.assertEqual(self.configured()[:6],(.40,24,30,30,40,300))
         got=self.configured(JOB_MAX_PRICE='0.45',JOB_SETTINGS='min_vram_gb=32 min_ram_gb=64 min_disk_gb=100 min_download_mbps=500')
         self.assertEqual(got[:6],(.45,32,64,64,100,500)); self.assertEqual(got[6],'rent Qwen4 secure 60m target 1h max $0.45')
-        self.assertEqual(got[7],{'max_price':.45,'min_vram_gb':32,'min_ram_gb':64,'min_disk_gb':100,'min_download_mbps':500})
+        self.assertEqual(got[7],{'max_price':.45,'min_vram_gb':32,'min_ram_gb':64,'min_disk_gb':100,'min_download_mbps':500,'price_limit':.50})
         for env in ({'JOB_MAX_PRICE':'0.51'},{'JOB_MAX_PRICE':'0.4'},{'JOB_SETTINGS':'min_vram_gb=20'},{'JOB_SETTINGS':'min_ram_gb=16'},{'JOB_SETTINGS':'hours=5'},
                     {'JOB_MAX_PRICE':'0.40','JOB_SETTINGS':'max_price=0.50'},{'QWEN_TIER':'spot','JOB_SETTINGS':'min_vram_gb=32'}):
             with self.subTest(env=env),self.assertRaisesRegex(SystemExit,'no rent'): self.configured(**env)
+
+    def test_price_limit_comes_from_the_repository_variable(self):
+        self.assertEqual(self.configured(JOB_PRICE_LIMIT='0.80',JOB_MAX_PRICE='0.80')[0],.80)
+        self.assertEqual(self.configured(JOB_PRICE_LIMIT='1.00',JOB_MAX_PRICE='1.00')[6],'rent Qwen4 secure 60m target 1h max $1.00')
+        self.assertEqual(self.configured(JOB_PRICE_LIMIT='0.30')[0],.30); self.assertEqual(self.configured(JOB_PRICE_LIMIT='')[7]['price_limit'],.50)
+        for limit,price in (('0.80','0.81'),('0.30','0.40'),('1.01','0.40'),('4.00','4.00'),('0,80','0.40'),('0.8','0.40'),('free','0.40'),('','0.51')):
+            with self.subTest(limit=limit,price=price),self.assertRaisesRegex(SystemExit,'no rent'): self.configured(JOB_PRICE_LIMIT=limit,JOB_MAX_PRICE=price)
+        text=(Path(job.__file__).parents[2]/'.github/workflows/qwen4-gpu.yml').read_text()
+        self.assertEqual(text.count('JOB_PRICE_LIMIT: ${{ vars.QWEN4_PRICE_LIMIT }}'),2)
+
+    def test_model_description_asks_for_no_less_than_the_pod_checks(self):
+        need=json.loads((Path(job.__file__).parents[1]/'qwen4/hardware.json').read_text()); ask,pod=need['request'],need['pod']
+        self.assertGreaterEqual(ask['min_vram_gb']['least']*1024,pod['vram_mib']); self.assertGreaterEqual(ask['min_ram_gb']['least'],pod['ram_gib'])
+        self.assertGreaterEqual(ask['min_disk_gb']['least'],pod['free_disk_gb']); self.assertIn('hardware.json',job.PACKAGE_FILES)
+        for row in ask.values(): self.assertTrue(row['least']<=row['default']<=row['most'])
 
     def test_settings_reach_selection(self):
         with patch.object(job,'MIN_VRAM',32):

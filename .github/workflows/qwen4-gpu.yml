@@ -41,7 +41,7 @@ on:
         required: false
         default: ''
       max_price:
-        description: 'Most to pay per hour in USD, 0.05 to 0.50; also part of the confirmation'
+        description: 'Most to pay per hour in USD, at most 0.50 or the variable QWEN4_PRICE_LIMIT; also part of the confirmation'
         type: string
         required: false
         default: '0.40'
@@ -111,6 +111,7 @@ jobs:
       QWEN_RUNTIME_SOURCE_RUN: ${{ inputs.runtime_source_run }}
       JOB_MAX_PRICE: ${{ inputs.max_price }}
       JOB_SETTINGS: ${{ inputs.settings }}
+      JOB_PRICE_LIMIT: ${{ vars.QWEN4_PRICE_LIMIT }}
       IMAGE_START: ${{ inputs.image_start }}
     permissions:
       contents: read
@@ -175,6 +176,7 @@ jobs:
       QWEN_RUNTIME_SOURCE_RUN: ${{ inputs.runtime_source_run }}
       JOB_MAX_PRICE: ${{ inputs.max_price }}
       JOB_SETTINGS: ${{ inputs.settings }}
+      JOB_PRICE_LIMIT: ${{ vars.QWEN4_PRICE_LIMIT }}
       IMAGE_START: ${{ inputs.image_start }}
     permissions:
       contents: read

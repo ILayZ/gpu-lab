@@ -28,7 +28,14 @@ LOCAL_VOLUME='/root'  # where the template mounts the pod's local volume
 # Run 52941643376: all 41 layers on the card, 2.8 GB server memory while answering,
 # 33.4 GB written. The 12 GB n-gram table is read from disk; the rest is spare,
 # so that the table can stay in the page cache.
-MIN_RAM_BYTES,MIN_FREE_RAM_BYTES,MIN_FREE_DISK_BYTES=28*1024**3,24*1024**3,36*10**9
+
+
+def pod_needs():
+    """What the pod itself must have, from the model's own description."""
+    need=json.loads((HERE/'hardware.json').read_text())['pod']
+    return {'vram_mib':need['vram_mib'],'free_vram_mib':need['free_vram_mib'],'ram':need['ram_gib']*1024**3,'free_ram':need['free_ram_gib']*1024**3,'free_disk':need['free_disk_gb']*10**9}
+
+
 BASE='http://127.0.0.1:18080'
 MAX_RESPONSE=65536
 MAX_STREAM=512*1024
@@ -144,7 +151,8 @@ def local_volume(table=None):
     encrypted='crypt' in found.get('fstype','') or '/dev/mapper/' in found.get('source','')
     event('local_volume',mount=found.get('mount'),fstype=found.get('fstype'),looks_encrypted=encrypted,free_bytes=free)
     require(found.get('mount')==LOCAL_VOLUME and found['fstype']!='overlay','work directory is not on the local volume')
-    require(free>=MIN_FREE_DISK_BYTES,'local volume has less than 36 GB free')
+    least=pod_needs()['free_disk']
+    require(free>=least,f'local volume has less than {least//10**9} GB free')
     return free
 
 
@@ -153,7 +161,8 @@ GPU_NAME=re.compile(r'NVIDIA (?:GeForce RTX [345]0[6-9]0(?: Ti)?(?: SUPER)?|RTX 
 
 
 def gpu_fits(name, total, free):
-    return GPU_NAME.fullmatch(name) is not None and total>=24000 and 22500<=free<=total
+    need=pod_needs()
+    return GPU_NAME.fullmatch(name) is not None and total>=need['vram_mib'] and need['free_vram_mib']<=free<=total
 
 
 def resources():
@@ -176,7 +185,7 @@ def resources():
         limit=int(cg.read_text());ram=min(ram,limit);avail=min(avail,limit-int(used.read_text()))
     disk=local_volume()
     event('host',ram_bytes=ram,available_bytes=avail,disk_bytes=disk,cpus=len(os.sched_getaffinity(0)))
-    require(ram>=MIN_RAM_BYTES and avail>=MIN_FREE_RAM_BYTES,'pod resource preflight failed')
+    require(ram>=pod_needs()['ram'] and avail>=pod_needs()['free_ram'],'pod resource preflight failed')
     return {'gpu':name,'vram_mib':total,'vram_free_mib':free,'driver':driver,'ram_bytes':ram,'available_bytes':avail,'disk_bytes':disk,'cpus':len(os.sched_getaffinity(0))}
 
 
@@ -605,7 +614,7 @@ def validate_directory(dest):
         require(item['bytes']==size and item['sha256']==digest,'weight receipt mismatch')
     require(transfer['source']=='volume' and transfer['copy_bytes_per_s']==report['copy_bytes_per_s'],'transfer rate receipt mismatch')
     res=json.loads((dest/'resources.json').read_text())
-    require(gpu_fits(res['gpu'],res['vram_mib'],res['vram_free_mib']) and res['ram_bytes']>=MIN_RAM_BYTES and res['available_bytes']>=MIN_FREE_RAM_BYTES and res['disk_bytes']>=MIN_FREE_DISK_BYTES,'resource receipt mismatch')
+    require(gpu_fits(res['gpu'],res['vram_mib'],res['vram_free_mib']) and res['ram_bytes']>=pod_needs()['ram'] and res['available_bytes']>=pod_needs()['free_ram'] and res['disk_bytes']>=pod_needs()['free_disk'],'resource receipt mismatch')
     version=(dest/'versions.txt').read_text();require(PINS['llama_commit'][:7] in version and PINS['model_revision'] in version and sha(HERE/'pins.json') in version,'version receipt mismatch')
     with (dest/'gpu.csv').open() as f:
         rows=list(csv.DictReader(f))
