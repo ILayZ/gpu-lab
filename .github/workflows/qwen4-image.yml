@@ -1,0 +1,20 @@
+name: Qwen4 small image, free check
+on:
+  pull_request:
+    paths:
+      - 'experiments/qwen4/image/**'
+      - 'experiments/qwen4/bench.py'
+      - 'experiments/qwen4/pins.json'
+      - '.github/workflows/qwen4-image.yml'
+permissions:
+  contents: read
+jobs:
+  small-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: docker buildx build --load -t qwen4:small experiments/qwen4/image
+      - run: bash experiments/qwen4/image/check.sh qwen4:small
