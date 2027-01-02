@@ -118,7 +118,9 @@ jobs:
           assert json.loads((failed/"preflight.json").read_text())["status"]=="failed"
           assert list(failed.iterdir())==[failed/"preflight.json"]
           preflight=json.loads((root/"fusion-mock"/"preflight.json").read_text())
-          assert preflight["remaining_usd"]==.046085 and preflight["reserved_estimate_usd"]<.046085
+          assert preflight["remaining_usd"]==.0420696135 and preflight["reserved_estimate_usd"]<.0420696135
+          assert set(preflight["model_reserves_usd"])=={"deepseek","qwen","glm"}
+          assert abs(sum(preflight["model_reserves_usd"].values())-preflight["reserved_estimate_usd"])<1e-12
           print("3/3 reasoning-only, 3/3 timeout, insufficient key blocked before any request")
           PY
 
