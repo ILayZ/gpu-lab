@@ -50,6 +50,11 @@ on:
         type: string
         required: false
         default: ''
+      proven_nodes:
+        description: 'Node UUIDs to try first, separated by spaces: they copied the model before'
+        type: string
+        required: false
+        default: ''
       skip_nodes:
         description: 'Node UUIDs to leave out, separated by spaces, e.g. one with a slow volume'
         type: string
@@ -71,7 +76,7 @@ jobs:
           python3 -m unittest -v test_job test_aloma_job test_qwen_job
           bash -n ../qwen4/run.sh
           cd ../qwen4
-          python3 -m unittest -v test_bench test_tasks test_gp_tasks
+          python3 -m unittest -v test_bench test_tasks test_gp_tasks test_gp_bugs
   cpu-preflight:
     if: github.event_name == 'pull_request' || inputs.confirmation == ''
     runs-on: ubuntu-24.04
@@ -113,6 +118,7 @@ jobs:
       JOB_SETTINGS: ${{ inputs.settings }}
       JOB_PRICE_LIMIT: ${{ vars.QWEN4_PRICE_LIMIT }}
       QWEN_SKIP_NODES: ${{ inputs.skip_nodes }}
+      QWEN_PROVEN_NODES: ${{ inputs.proven_nodes }}
     permissions:
       contents: read
       actions: read
@@ -178,6 +184,7 @@ jobs:
       JOB_SETTINGS: ${{ inputs.settings }}
       JOB_PRICE_LIMIT: ${{ vars.QWEN4_PRICE_LIMIT }}
       QWEN_SKIP_NODES: ${{ inputs.skip_nodes }}
+      QWEN_PROVEN_NODES: ${{ inputs.proven_nodes }}
     permissions:
       contents: read
       actions: read

@@ -120,6 +120,23 @@ class QwenSelection(unittest.TestCase):
         text=(Path(job.__file__).parents[2]/'.github/workflows/qwen4-gpu.yml').read_text()
         self.assertEqual(text.count('QWEN_SKIP_NODES: ${{ inputs.skip_nodes }}'),2)
 
+    def test_proven_nodes_are_taken_first(self):
+        cheap,dear=self.node|{'selected_price':.2,'selected_tier':'secure'},self.node|{'id':str(uuid.uuid4()),'selected_price':.3,'selected_tier':'secure'}
+        order=lambda: [n['id'] for n in sorted([dear,cheap],key=job.offer_order)]
+        self.assertEqual(order(),[cheap['id'],dear['id']])
+        with patch.object(job,'PROVEN_NODES',{dear['id']}): self.assertEqual(order(),[dear['id'],cheap['id']])
+        with patch.object(job,'PROVEN_NODES',{dear['id'],cheap['id']}): self.assertEqual(order(),[cheap['id'],dear['id']])  # among proven ones the price decides
+        # Proven is no pass: a proven node above the price limit never becomes a candidate.
+        row=self.node|{'id':str(uuid.uuid4()),'price_per_gpu_hour':job.MAX_PRICE+.01}
+        with patch.object(job,'PROVEN_NODES',{row['id']}): self.assertTrue(list(job.rejections(row)))
+        good=cheap['id']
+        with patch.dict(os.environ,{'QWEN_PROVEN_NODES':good}):
+            self.assertEqual(job.proven_nodes(),{good})
+            with patch.object(job,'SKIP_NODES',{good}),self.assertRaisesRegex(SystemExit,'both proven and skipped'): job.proven_nodes()
+        with patch.dict(os.environ,{'QWEN_PROVEN_NODES':'x'}),self.assertRaisesRegex(SystemExit,'no rent'): job.proven_nodes()
+        self.assertEqual(job.PROVEN_NODES,frozenset())
+        text=(Path(job.__file__).parents[2]/'.github/workflows/qwen4-gpu.yml').read_text(); self.assertEqual(text.count('QWEN_PROVEN_NODES: ${{ inputs.proven_nodes }}'),2)
+
     def test_price_tier_resources_and_quote(self):
         self.assertEqual(job.MAX_RENT_ATTEMPTS,1);self.assertEqual(job.TARGET_MINUTES,60)
         self.assertEqual(job.pod_name('123'),'qwen4-bench-123')
@@ -258,8 +275,8 @@ class QwenSelection(unittest.TestCase):
     def test_an_approval_holds_for_its_settings_only(self):
         env={'GITHUB_REPOSITORY':'ILayZ/gpu-lab','GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_RUN_ID':'123','LIUM_API_KEY':'k','GITHUB_WORKFLOW_REF':'ILayZ/gpu-lab/.github/workflows/qwen4-gpu.yml@refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'ILayZ','GITHUB_TRIGGERING_ACTOR':'ILayZ',
              'QWEN_TIER':'secure','QWEN_MINUTES':'60','QWEN_VOLUME':VOLUME,'QWEN_SOURCE_RUN':'123'}
-        choices=['','min_download_mbps=100','min_vram_gb=32','min_ram_gb=64','min_disk_gb=100','max_image_start_s=180','min_volume_mb_s=10','copy_streams=1','task_set=gamepilot','task_set=review']; phrases={c:self.configured(JOB_SETTINGS=c)[6] for c in choices}
-        self.assertEqual(len(set(phrases.values())),10)
+        choices=['','min_download_mbps=100','min_vram_gb=32','min_ram_gb=64','min_disk_gb=100','max_image_start_s=180','min_volume_mb_s=10','copy_streams=1','task_set=gamepilot','task_set=review','task_set=bugs']; phrases={c:self.configured(JOB_SETTINGS=c)[6] for c in choices}
+        self.assertEqual(len(set(phrases.values())),11)
         for asked in choices:
             for approved in choices:
                 with patch.object(job,'WORKLOAD','madrona'),patch.object(job,'HERE',Path(job.__file__).parent),patch.dict(os.environ,env|{'JOB_SETTINGS':asked,'CONFIRM':phrases[approved]},clear=True),patch.object(job,'api') as api:

@@ -21,7 +21,7 @@ import urllib.request
 
 HERE=Path(__file__).resolve().parent
 PINS=json.loads((HERE/'pins.json').read_text())
-TASK_FILES={'rules':'tasks.json','gamepilot':'gp_tasks.json','review':'gp_review.json'}  # a launch picks one: task_set
+TASK_FILES={'rules':'tasks.json','gamepilot':'gp_tasks.json','review':'gp_review.json','bugs':'gp_bugs.json'}  # a launch picks one: task_set
 TASK_FILE=HERE/TASK_FILES['rules']
 TASKS=json.loads(TASK_FILE.read_text())
 RESULTS=HERE/'results'
@@ -458,7 +458,9 @@ def grade(task, text):
         try: value,_=decoder.raw_decode(text,start)
         except ValueError: continue
         if is_answer(task,value): found=value; break
-    correct=0 if found is None else sum(a==b for a,b in zip(found,task['expected']))
+    # A bug can be named by any of its lines: accept lists them for a task with one item.
+    right=task.get('accept') or task['expected'][:1]
+    correct=0 if found is None else sum(a==b for a,b in zip(found,task['expected'])) if len(task['expected'])>1 else int(found[0] in right)
     return {'format_ok':format_ok,'schema_ok':schema_ok,'answer_found':found is not None,'correct':correct,'total':len(task['expected']),'pass':format_ok and correct==len(task['expected'])}
 
 
