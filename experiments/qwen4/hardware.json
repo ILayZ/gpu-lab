@@ -6,5 +6,9 @@
     "min_disk_gb": {"default": 40, "least": 40, "most": 500},
     "min_download_mbps": {"default": 300, "least": 100, "most": 5000}
   },
+  "copy": {
+    "min_volume_mb_s": {"default": 45, "least": 10, "most": 200},
+    "copy_streams": {"default": 4, "least": 1, "most": 8}
+  },
   "pod": {"vram_mib": 24000, "free_vram_mib": 22500, "ram_gib": 28, "free_ram_gib": 24, "free_disk_gb": 36}
 }

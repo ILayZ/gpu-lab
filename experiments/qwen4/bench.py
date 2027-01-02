@@ -102,14 +102,14 @@ LOAD_LIMIT_S=180
 INFERENCE_MIN_S=600
 
 
-def install_binary(mode, seconds=240, runtime_cached=False):
+def install_binary(mode, seconds=240, runtime_cached=False, least_mb_s=0):
     tag=PINS['llama_tag']
     name=f'llama-{tag}-bin-ubuntu-'+('cuda-12.8-x64.tar.gz' if mode=='cuda' else 'x64.tar.gz')
     WORK.mkdir(exist_ok=True)
     archive=WORK/name
     if runtime_cached:
         require(mode=='cuda','runtime cache is CUDA-only')
-        copy_runtime(seconds)
+        copy_runtime(seconds,least_mb_s)
     else:
         fetch(f'https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{name}',archive,PINS['binaries'][name],seconds,RUNTIME_BYTES if mode=='cuda' else None)
     dest=WORK/mode
@@ -167,6 +167,14 @@ def gpu_fits(name, total, free):
     return GPU_NAME.fullmatch(name) is not None and total>=need['vram_mib'] and need['free_vram_mib']<=free<=total
 
 
+def copy_settings(launch=None):
+    """How this launch reads the volume; without a choice, the defaults."""
+    table=json.loads((HERE/'hardware.json').read_text())['copy']
+    chosen={name:row['default'] if launch is None else launch[name] for name,row in table.items()}
+    for name,value in chosen.items(): require(type(value) is int and table[name]['least']<=value<=table[name]['most'],f'{name}: outside the limits')
+    return chosen
+
+
 def read_launch():
     """The controller's launch.json; a paid run never goes on without it."""
     launch=json.loads((HERE/'launch.json').read_text())
@@ -180,7 +188,8 @@ def check_launch(hardware,launch):
     A catalogue GB is not what the pod measures, so hardware.json holds the
     pod's own minimum. A launch that asks for more raises it in proportion.
     """
-    require(isinstance(launch,dict) and set(launch)=={'gpu_model',*LAUNCH_FLOORS},'launch choice incomplete')
+    require(isinstance(launch,dict) and set(launch)=={'gpu_model','min_volume_mb_s','copy_streams',*LAUNCH_FLOORS},'launch choice incomplete')
+    copy_settings(launch)
     require(isinstance(launch['gpu_model'],str) and re.fullmatch('NVIDIA (?:GeForce )?'+re.escape(launch['gpu_model']),hardware['gpu']),'the pod has another GPU than the one we rented')
     request=json.loads((HERE/'hardware.json').read_text())['request']; need=pod_needs()
     for name,fields in LAUNCH_FLOORS.items():
@@ -668,8 +677,12 @@ def runtime_cache():
     return mod
 
 
-def copy_runtime(limit):
-    """Bound even a hung volume read; never call the cold fetch path here."""
+def copy_runtime(limit,least_mb_s=0):
+    """Bound even a hung volume read; never call the cold fetch path here.
+
+    This small file is also the speed test of the volume: 3.8 s on the fast
+    machine of run 53203653135, 8.2 to 8.8 s on the three slow ones after it.
+    """
     require(limit>0,'no runtime copy budget')
     rc=runtime_cache(); cache=model_cache(); done=[]; failed=[]; start=time.monotonic()
     def work():
@@ -682,7 +695,12 @@ def copy_runtime(limit):
     if failed:raise failed[0]
     require(time.monotonic()<=start+limit and len(done)==1,'runtime copy did not produce proof within deadline')
     row=done[0];event('runtime_cached',file=row['name'],bytes=row['bytes'],sha256=row['sha256'],
-                      copy_hash_s=round(row['copy_hash_s'],3))
+                      copy_hash_s=round(row['copy_hash_s'],3),mb_s=round(volume_speed(row),1))
+    require(volume_speed(row)>=least_mb_s,f'volume too slow: {volume_speed(row):.0f} MB/s on the first {row["bytes"]/1e6:.0f} MB, this launch needs {least_mb_s}')
+
+
+def volume_speed(row):
+    return row['bytes']/1e6/max(row['copy_hash_s'],1e-6)
 
 
 def validate_runtime_result(dest,report):
@@ -697,39 +715,48 @@ def validate_runtime_result(dest,report):
             'runtime cold fetch observed')
 
 
-def too_slow(copied,total,elapsed,limit):
+def too_slow(copied,total,elapsed,limit,streams=1):
     """Whether the speed so far cannot finish the copy inside its limit.
 
     Run 53219733062 had 2.2 of 32.9 GB after 90 s and lost ten paid minutes;
     run 53203653135 had 12.3 GB by then. The size on disk grows in steps of
-    about 2 GB, so one step is always granted.
+    about 2 GB, so one step per stream is always granted.
     """
-    return elapsed>=SPEED_CHECK_S and (copied+COPY_STEP)*limit<total*elapsed
+    return elapsed>=SPEED_CHECK_S and (copied+COPY_STEP*streams)*limit<total*elapsed
 
 
-def copy_weights(limit,strict=False):
+def tell_blocks(progress,told):
+    rows=progress['blocks'][told:]
+    for row in rows: event('block',**row)
+    return told+len(rows)
+
+
+def copy_weights(limit,strict=False,streams=1):
     """Volume to local disk, hashed on the way. There is no download fallback.
 
     A read from a stuck mount may never return, so the copy runs in a daemon
     thread and this one keeps the time limit.
     """
     cache=model_cache(); done=[]; failed=[]; start=time.monotonic(); total=sum(v[0] for v in PINS['weights'].values())
+    progress={'bytes':0,'blocks':[]}; told=0
     # Historic mode retained its 15s hung-mount watchdog grace. Runtime-ready
     # mode has a strict combined transfer budget; do not extend its copy cap.
     if strict:require(limit>0,'no weight copy budget')
     watchdog=start+limit+(0 if strict else 15)
     def work():
-        try: done.extend(cache.stage_local(PINS,VOLUME,WORK,start+limit))
+        try: done.extend(cache.stage_local(PINS,VOLUME,WORK,start+limit,streams,progress))
         except BaseException as err: failed.append(err)
     thread=threading.Thread(target=work,daemon=True); thread.start()
     while thread.is_alive():
         thread.join(min(15,max(.001 if strict else .1,watchdog-time.monotonic())))
+        told=tell_blocks(progress,told)
         if thread.is_alive():
-            copied=sum(attempt(lambda: p.stat().st_size) or 0 for p in WORK.iterdir() if '.gguf' in p.name)
+            copied=progress['bytes']
             event('copying',bytes=copied,total_bytes=total,seconds=round(time.monotonic()-start,1))
             require(time.monotonic()<watchdog,'volume copy exceeded its time limit')
             spent=time.monotonic()-start
-            require(not too_slow(copied,total,spent,limit),f'volume too slow: {copied/1e9:.1f} of {total/1e9:.1f} GB in {spent:.0f} s')
+            require(not too_slow(copied,total,spent,limit,streams),f'volume too slow: {copied/1e9:.1f} of {total/1e9:.1f} GB in {spent:.0f} s')
+    tell_blocks(progress,told)
     if failed: raise failed[0]
     elapsed=time.monotonic()-start
     if strict:require(elapsed<=limit,'volume copy exceeded its time limit')
@@ -744,19 +771,20 @@ def run(seconds,runtime_cached=False,launch=None):
     stage('hardware',limit_s=seconds)
     hardware=resources(); atomic_json(RESULTS/'resources.json',hardware)
     if launch is not None: check_launch(hardware,launch)
+    reading=copy_settings(launch)
     stage('install')
     runtime_limit=min(RUNTIME_LIMIT_S,deadline-time.monotonic()-120)
-    if runtime_cached:exe,env,version=install_binary('cuda',runtime_limit,runtime_cached=True)
+    if runtime_cached:exe,env,version=install_binary('cuda',runtime_limit,runtime_cached=True,least_mb_s=reading['min_volume_mb_s'])
     else:exe,env,version=install_binary('cuda',runtime_limit)
     (RESULTS/'versions.txt').write_text(version+'\n'+PINS['model_revision']+'\n'+sha(HERE/'pins.json')+'\n')
     devices=subprocess.run([str(exe),'--list-devices'],env=env,capture_output=True,text=True,check=True,timeout=20)
     require('CUDA0' in devices.stdout+devices.stderr and hardware['gpu'].removeprefix('NVIDIA ') in devices.stdout+devices.stderr,'llama CUDA backend unavailable')
-    stage('copy',mounted=os.path.ismount(VOLUME))
+    stage('copy',mounted=os.path.ismount(VOLUME),streams=reading['copy_streams'])
     weights_limit=min(COPY_LIMIT_S,deadline-time.monotonic()-LOAD_LIMIT_S-INFERENCE_MIN_S)
-    if runtime_cached:copy_s,files=copy_weights(weights_limit,strict=True)
-    else:copy_s,files=copy_weights(weights_limit)
+    if runtime_cached:copy_s,files=copy_weights(weights_limit,strict=True,streams=reading['copy_streams'])
+    else:copy_s,files=copy_weights(weights_limit,streams=reading['copy_streams'])
     rate=sum(f['bytes'] for f in files.values())/copy_s
-    atomic_json(RESULTS/'transfer.json',{'source':'volume','copy_s':copy_s,'copy_bytes_per_s':rate,'files':files})
+    atomic_json(RESULTS/'transfer.json',{'source':'volume','copy_s':copy_s,'copy_bytes_per_s':rate,'streams':reading['copy_streams'],'files':files})
     require(deadline-time.monotonic()>=LOAD_LIMIT_S+INFERENCE_MIN_S,'not enough time for load and inference')
     args=server_args(exe,WORK/next(iter(PINS['weights'])))
     stage('load'); load=time.monotonic()
