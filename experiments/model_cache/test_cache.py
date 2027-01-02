@@ -90,6 +90,19 @@ class CacheTest(unittest.TestCase):
             if at==2000:raise OSError("mount gone")
             return real(fd,n,at)
         with patch.object(cache.os,"pread",failing),self.assertRaisesRegex(OSError,"mount gone"):self.parallel(data)
+    def test_parallel_copy_writes_nothing_after_it_gave_up(self):
+        data=os.urandom(4000);real=os.pread,os.pwrite;free=threading.Event();back=threading.Event();late=[];self.addCleanup(free.set)
+        def pread(fd,n,at):
+            if at!=2000:return real[0](fd,n,at)
+            b=real[0](fd,n,at);free.wait(20);back.set();return b
+        def pwrite(fd,b,at):
+            if at>=2000 and at<3000:late.append(at)
+            return real[1](fd,b,at)
+        with patch.object(cache.os,"pread",pread),patch.object(cache.os,"pwrite",pwrite):
+            with self.assertRaisesRegex(ValueError,"deadline"):self.parallel(data,deadline=time.monotonic()+.3)
+            free.set();self.assertTrue(back.wait(5));time.sleep(.1)
+        self.assertEqual(late,[])
+        with patch.object(cache.os,"pwrite",lambda *a:0),self.assertRaisesRegex(ValueError,"no progress"):self.parallel(data)
     def test_traversal_and_budget(self):
         with self.assertRaises(ValueError):Object("example/model","a"*40,"../file.gguf",1,"b"*64)
         with self.assertRaises(ValueError):read_plan({"model_repo":"x/y","model_revision":"a"*40,"weights":{"a.gguf":[33_000_000_001,"b"*64]}})
