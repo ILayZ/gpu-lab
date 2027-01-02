@@ -82,7 +82,7 @@ def with_cache(replies):
 
 class QwenSelection(unittest.TestCase):
     def setUp(self):
-        names=('IMAGE_EXCEPTION','WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN','RUNTIME_SOURCE_RUN')
+        names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN','RUNTIME_SOURCE_RUN')
         restore=patch.multiple(job,**{n:getattr(job,n) for n in names});restore.start();self.addCleanup(restore.stop)
         with patch.dict(os.environ,{'QWEN_TIER':'secure','QWEN_MINUTES':'60','QWEN_VOLUME':VOLUME,'QWEN_SOURCE_RUN':'123'},clear=True):job.configure_qwen()
         # A receipt outside the repository; everything else keeps the real folder.
@@ -177,7 +177,7 @@ class QwenSelection(unittest.TestCase):
         text=(Path(job.__file__).parents[2]/'.github/workflows/qwen4-gpu.yml').read_text()
         for phrase in (job.QUOTE_CONFIRM,job.CONFIRM):
             self.assertTrue(phrase.endswith('max $0.40'))
-            self.assertEqual(text.count("format('"+phrase.replace('secure 60m','{0} {1}m')+"{2}'"),1)
+            self.assertEqual(text.count("format('"+phrase.replace('secure 60m','{0} {1}m')+"'"),1)
         self.assertNotIn('$0.30',text); self.assertNotIn('$0.35',text)
 
     def test_pod_output_is_echoed_once_and_inert(self):
@@ -320,16 +320,16 @@ class QwenSelection(unittest.TestCase):
         self.assertIsNone(job.image_evidence(offer,receipt))
         self.assertLess(job.SEARCH_S,job.IMAGE_EVIDENCE_S)
 
-    def test_missing_image_passes_only_as_the_named_exception(self):
+    def test_missing_image_passes_only_under_the_rule(self):
         offer=self.node|{'id':test_job.NODE,'selected_price':.3,'selected_tier':'secure'}
         def ask(allowed=True,**changes):
             def reply(path,**kwargs):
                 row=image()(path)
                 return row if isinstance(row,list) else row|{'is_cached_template':False,'estimated_seconds':60}|changes
             receipt=dict(READY)
-            with patch.object(job,'IMAGE_EXCEPTION',allowed),patch.object(job,'api',side_effect=reply),patch('builtins.print'): job.verify_cached_image(offer,'key',receipt); job.cold_gate(offer,receipt)
+            with patch.object(job,'IMAGE_RULE',job.IMAGE_RULE if allowed else {}),patch.object(job,'api',side_effect=reply),patch('builtins.print'): job.verify_cached_image(offer,'key',receipt); job.cold_gate(offer,receipt)
             return receipt
-        receipt=ask(estimated_seconds=job.IMAGE_START_S); receipt=ask(); gate=receipt['cold_gate']; row=gate['image_start_exception']
+        receipt=ask(estimated_seconds=job.IMAGE_START_S); receipt=ask(); gate=receipt['cold_gate']; row=gate['image_start_rule']
         self.assertTrue(gate['allow_paid_pod']); self.assertGreaterEqual(gate['reserve_seconds'],job.QWEN_BOOT_MINUTES*60)
         self.assertLessEqual(gate['paid_transfer_budget_seconds']+gate['reserve_seconds'],3600)
         self.assertEqual({k:row[k] for k in ('image_cached','paid_transfer_bytes','estimated_seconds','limit_seconds','slow_node','boot_limit_seconds','max_start_usd')},{'image_cached':False,'paid_transfer_bytes':6491891139,'estimated_seconds':60,'limit_seconds':120,'slow_node':False,'boot_limit_seconds':480,'max_start_usd':.04})
@@ -338,22 +338,22 @@ class QwenSelection(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,refused): ask(allowed=False)
         for bad in ({'estimated_seconds':job.IMAGE_START_S+1},{'estimated_seconds':None},{'is_slow_machine':True},{'is_slow_machine':None},{'docker_image_size':1},{'is_cached_template':None}):
             with self.subTest(bad=bad),self.assertRaisesRegex(RuntimeError,refused): ask(**bad)
-        # The same evidence is worth nothing when strict, for another node or another workload.
-        self.assertIsNone(job.image_evidence(offer,receipt))
-        with patch.object(job,'IMAGE_EXCEPTION',True):
-            self.assertIsNotNone(job.image_evidence(offer,receipt)); self.assertIsNone(job.image_evidence(offer|{'id':VOLUME},receipt))
-            with patch.object(job,'WORKLOAD','cachefill'): self.assertIsNone(job.image_evidence(offer,receipt))
+        # The same evidence is worth nothing without the rule, for another node or another workload.
+        with patch.object(job,'IMAGE_RULE',{}): self.assertIsNone(job.image_evidence(offer,receipt))
+        self.assertIsNotNone(job.image_evidence(offer,receipt)); self.assertIsNone(job.image_evidence(offer|{'id':VOLUME},receipt))
+        for field,value in (('WORKLOAD','cachefill'),('TARGET_TIER','spot')):
+            with patch.object(job,field,value): self.assertIsNone(job.image_evidence(offer,receipt))
         with patch.object(job,'WORKLOAD','cachefill'),self.assertRaisesRegex(RuntimeError,refused): ask()
 
-    def test_exception_must_be_named_in_this_launch(self):
-        plain=(job.CONFIRM,job.QUOTE_CONFIRM); self.assertFalse(job.IMAGE_EXCEPTION)
-        named=patch.dict(os.environ,{'IMAGE_START':'owner exception 120s'})
-        for field,value in (('WORKLOAD','cachefill'),('TARGET_TIER','spot')):
-            with named,patch.object(job,field,value),self.assertRaisesRegex(SystemExit,'no rent'): job.allow_image_exception()
-        with named: job.allow_image_exception()
-        self.assertTrue(job.IMAGE_EXCEPTION); self.assertEqual((job.CONFIRM,job.QUOTE_CONFIRM),tuple(x+' image exception 120s' for x in plain))
+    def test_image_rule_is_standing_and_secure_only(self):
+        self.assertTrue(job.missing_image_allowed())
+        for field,value in (('TARGET_TIER','spot'),('WORKLOAD','cachefill'),('WORKLOAD','madrona')):
+            with patch.object(job,field,value): self.assertFalse(job.missing_image_allowed())
         text=(job.HERE.parents[1]/'.github/workflows/qwen4-gpu.yml').read_text()
-        self.assertIn("default: 'cached only'",text); self.assertEqual(text.count('IMAGE_START: ${{ inputs.image_start }}'),2); self.assertEqual(text.count("' image exception 120s' || ''"),4)
+        self.assertNotIn('image_start',text)
+        for sentence in (job.CONFIRM,job.QUOTE_CONFIRM):
+            sentence=sentence.replace('secure 60m','{0} {1}m')
+            self.assertIn(f"format('{sentence}', inputs.tier, inputs.minutes)",text); self.assertIn(f"format('{sentence} runtime cache run {{2}}', inputs.tier, inputs.minutes, inputs.runtime_source_run)",text)
 
     def test_unknown_storage_is_accepted_only_with_a_large_local_volume(self):
         full={'share':1.0,'ram_gb':54.6,'local_volume_gb':161,'storage_gb':None}  # free quote 53170394050
@@ -470,7 +470,7 @@ class QwenSelection(unittest.TestCase):
                 if path.endswith('/rent'): raise RuntimeError('stop at the paid request')
                 return base(path,*args,**kwargs)
             def keygen(cmd,**kwargs): Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
-            with tempfile.TemporaryDirectory() as d,patch.object(job,'RESULTS',Path(d)),patch.object(job,'checked_context',return_value=('123','key')),patch.object(job,'IMAGE_EXCEPTION',True),\
+            with tempfile.TemporaryDirectory() as d,patch.object(job,'RESULTS',Path(d)),patch.object(job,'checked_context',return_value=('123','key')),\
                  patch.object(job,'api',side_effect=reply),patch.object(job.subprocess,'run',side_effect=keygen),patch.object(job.signal,'signal'),patch.object(job.time,'sleep'),patch('builtins.print'):
                 with self.assertRaises(RuntimeError) as stop: job.main()
                 return str(stop.exception),asked,json.loads((Path(d)/'controller.json').read_text())
@@ -480,7 +480,7 @@ class QwenSelection(unittest.TestCase):
                 error,asked,receipt=run({},change); self.assertIn('not verified cached; no rent',error)
                 self.assertEqual(len([x for x in asked if 'deployment-estimate' in x]),2); self.assertEqual((rents(asked),receipt['attempts']),([],[]))
         error,asked,receipt=run({},{}); rent=rents(asked); self.assertEqual(len(rent),1,error)
-        self.assertIn('deployment-estimate',asked[rent[0]-1]); self.assertEqual(receipt['cold_gate']['image_start_exception']['paid_transfer_bytes'],6491891139)
+        self.assertIn('deployment-estimate',asked[rent[0]-1]); self.assertEqual(receipt['cold_gate']['image_start_rule']['paid_transfer_bytes'],6491891139)
 
     def test_summary_agrees_with_selection(self):
         variants=[{},{'gpu_memory_gb':48},{'available_now':False},{'available_gpu_count':0},{'min_rentable_gpu_count':2},
@@ -634,7 +634,7 @@ class QwenSelection(unittest.TestCase):
 
 class RuntimePilot(unittest.TestCase):
     def setUp(self):
-        names=('IMAGE_EXCEPTION','WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN','RUNTIME_SOURCE_RUN')
+        names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN','RUNTIME_SOURCE_RUN')
         restore=patch.multiple(job,**{n:getattr(job,n) for n in names});restore.start();self.addCleanup(restore.stop)
         self.rc=job.load_module("rt_contract",job.HERE.parent/"model_cache/runtime_cache.py")
         self.cache=job.load_module("model_cache",job.HERE.parent/"model_cache/cache.py")
@@ -754,11 +754,12 @@ class RuntimePilot(unittest.TestCase):
             receipt["image_preflight"]=self.gate_fixture(offer)["image_preflight"]
             job.cold_gate(offer,receipt)
             return offer
+        def again(offer,key,receipt):receipt["image_preflight"]=self.gate_fixture(offer)["image_preflight"]
         def keygen(cmd,**kwargs):Path(cmd[-1]+'.pub').write_text('ssh-ed25519 fake')
-        with tempfile.TemporaryDirectory() as d,patch.object(job,"RESULTS",Path(d)),patch.object(job,"checked_context",return_value=("123","key")),patch.object(job,"api",return_value=[template]) as api,patch.object(job,"list_pods",return_value=[]),patch.object(job,"verify_cache",side_effect=prove),patch.object(job,"select_live_offer",side_effect=select),patch.object(job,"cleanup_after_dry_run",return_value="verified_absent"),patch.object(job.subprocess,"run",side_effect=keygen),patch.object(job.signal,"signal"),patch("builtins.print"):
+        with tempfile.TemporaryDirectory() as d,patch.object(job,"RESULTS",Path(d)),patch.object(job,"checked_context",return_value=("123","key")),patch.object(job,"verify_cached_image",side_effect=again) as image,patch.object(job,"api",return_value=[template]) as api,patch.object(job,"list_pods",return_value=[]),patch.object(job,"verify_cache",side_effect=prove),patch.object(job,"select_live_offer",side_effect=select),patch.object(job,"cleanup_after_dry_run",return_value="verified_absent"),patch.object(job.subprocess,"run",side_effect=keygen),patch.object(job.signal,"signal"),patch("builtins.print"):
             with self.assertRaisesRegex(RuntimeError,"verified_source_evidence_missing.*no rent"):job.main()
             receipt=json.loads((Path(d)/"controller.json").read_text())
-        self.assertEqual(len(seen),2)
+        self.assertEqual(len(seen),2);image.assert_called_once()
         self.assertEqual(receipt["cleanup"],"verified_absent")
         self.assertFalse(any(c.args[0].endswith("/rent") for c in api.call_args_list))
 
