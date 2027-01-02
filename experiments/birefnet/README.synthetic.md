@@ -110,9 +110,8 @@ The native quote and paid entrypoint demand authenticated deployment-estimate
 for every image before any named rent (default metadata alone, including
 pre_pull=False, is not proof). It must give the exact template size, a
 non-slow machine and an estimate <=120s; otherwise fail closed without rent.
-Without a cached image that is a refusal too, unless the launch names the
-exception the owner gave for one rental on 2027-01-01: `image_start: owner exception 120s` and a confirmation ending in
-` image exception 120s`. Quote 53151385888 had refused a node with 60s. The
+An image that is not on the node is fine under the same limits: the owner's
+standing rule since 2027-01-02, for `secure` only; `spot` still needs it there. The
 paid pull is then recorded and bounded by the 5 minute boot limit. Every
 secure launch asks again right before the rent request and passes gate #49:
 1.57 GB at 60% of the catalogue speed, 300s boot, 240s work and 180s cleanup

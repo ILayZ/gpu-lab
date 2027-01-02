@@ -244,6 +244,39 @@ class GuardTests(unittest.TestCase):
             self.assertIs(p["provider"]["zdr"],True)
             self.assertIs(p["provider"]["allow_fallbacks"],False)
             self.assertEqual(p["max_tokens"],MAX_OUTPUT)
+    def test_model_specific_reserves_and_routing(self):
+        prompt = "x" * 11093  # QBT #476's approved frozen prompt size.
+        expected = {"deepseek": .00645287, "qwen": .00584702, "glm": .0083797}
+        receipt = validate_key({"limit": .05, "limit_remaining": .0420696135,
+                                "limit_reset": None, "include_byok_in_limit": True}, prompt)
+        for name, model in MODELS.items():
+            self.assertAlmostEqual(estimated_model(model, prompt), expected[name])
+            self.assertAlmostEqual(receipt["model_reserves_usd"][name], expected[name])
+            self.assertEqual(payload_for(model, prompt)["provider"]["max_price"], MAX_PRICE[model])
+            self.assertEqual(config(model, 1)["providers"]["openrouter"]["body"]["provider"],
+                             routing_for(model))
+            self.assertEqual(Guard(model,prompt,MockUpstream()).stats["budget_estimate_usd"],
+                             estimated_model(model,prompt))
+        self.assertAlmostEqual(receipt["reserved_estimate_usd"], sum(expected.values()))
+        with self.assertRaises(ValueError):
+            validate_key({"limit":.05, "limit_remaining":sum(expected.values())-.000001,
+                          "limit_reset":None,"include_byok_in_limit":True},prompt)
+        for model in MODELS.values():
+            b=payload_for(model,PROMPT)
+            b["provider"]["max_price"]["completion"]=.60
+            with self.assertRaises(ValueError):
+                validate_request(b,model,PROMPT)
+            self.assertNotEqual(MAX_PRICE[model]["completion"],.60)
+
+    def test_model_receipt_enforces_individual_reserve(self):
+        for model in MODELS.values():
+            guard=Guard(model,PROMPT,MockUpstream())
+            event={"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,
+                            "cost":guard.stats["budget_estimate_usd"]+.000001}}
+            with self.assertRaises(ReviewFailure):
+                parse_sse(("data: "+json.dumps(event)).encode(), guard.stats)
+            self.assertNotIn("cost_usd",guard.stats)
+
     def test_request_rejection(self):
         bad=[("model",MODELS["glm"]),("provider",{}),("tools",[{}]),
              ("functions",[{}]),("max_tokens",MAX_OUTPUT+1),("stream",False),

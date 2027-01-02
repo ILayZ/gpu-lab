@@ -31,10 +31,10 @@ The llama.cpp archive (245 MB) is still downloaded: run 52941643376 spent 6.5 se
 ## Manual authorization boundary
 New `Qwen4 standalone contract smoke` workflow, PR checks without any provider key. Free native quote on `main` only, explicit owner and first attempt; shared concurrency with Madrona/ALoMa. Select `tier=secure` (default) or `spot` only with separate explicit owner approval, `minutes=60` (default); `30` no longer passes the transfer gate. Examples of exact confirmation strings:
 
-- `quote only Qwen4 secure 60m target max $0.40`
-- `rent Qwen4 secure 60m target 1h max $0.40`
-- `quote only Qwen4 spot 60m target max $0.40`
-- `rent Qwen4 spot 60m target 1h max $0.40`
+- `quote only Qwen4 secure 60m target max $0.40 with default settings`
+- `rent Qwen4 secure 60m target 1h max $0.40 with default settings`
+- `quote only Qwen4 spot 60m target max $0.40 with default settings`
+- `rent Qwen4 spot 60m target 1h max $0.40 with default settings`
 
 **Settings of one launch.** No code change is needed to choose them. `max_price` is its own field and the price in the confirmation sentence; the others go into `settings`, for example `min_vram_gb=32 min_download_mbps=500`. A value outside the limits stops the job before any request. The chosen values are in the receipt.
 
@@ -49,6 +49,9 @@ New `Qwen4 standalone contract smoke` workflow, PR checks without any provider k
 - **Price limit.** The owner sets the repository variable `QWEN4_PRICE_LIMIT` (GitHub: Settings, Secrets and variables, Actions, Variables), for example `0.70`. Empty means 0.50. Anything above 1.00 or not written like `0.70` stops the launch. The ceiling of 1.00 is in `lium_job.py` and moves only by pull request.
 - **Hardware.** The limits and the pod's own minimum are in `hardware.json`, next to the model's files, because they depend on the model. They move only by pull request.
 
+- **Confirmation.** The sentence ends with the exact `settings` text, for example `… with min_ram_gb=64`, or with `default settings`. Another choice needs another sentence, checked by the workflow and by the controller before any request.
+- **On the pod.** `launch.json` carries the rented card and the chosen minimums. `check_launch()` stops a pod that does not match before anything is downloaded or copied. A launch that asks for more raises the pod's own minimum in proportion.
+
 Always fixed: one GPU, one hour at most, one rental per launch, the pod's own checks and removal.
 
 The free quote prints a `Catalogue summary:` line, also saved in `quote-only.json`. `models` lists the cards with 24 GB or more; `rejected_by` counts these nodes under every condition they fail. `only_blocker` counts nodes that fail exactly one condition, with their cheapest listed price: `price` there is the cheapest node that fits everything except the cap. It describes the public catalogue only, authorizes nothing and changes no limit.
@@ -61,7 +64,7 @@ No automatic continuation or second rental. Results: per-shard copy seconds+SHA,
 
 **Before a rental.** For `secure`, up to ten catalogue nodes are asked one by one for an exact price and allocation, cheapest first, as for BiRefNet; `spot` still uses the provider's dry run. Free quote 53135032824 showed why: the dry run offered two usable nodes of six, neither confirmed the image, and the answer was not recorded. The exact quote does not mention the volume, so only the rent request shows whether a node accepts it (`volume_checked: false` in the receipt). All questions together get 90 s; then the nodes found so far are used and the rest are recorded as `not_asked`. Two free checks follow, also in `quote only`:
 
-1. The 6.49 GB image must already be on the node (`verify_cached_image`, the provider's own estimate, no guarantee). Exception the owner gave for one rental on 2027-01-01: a launch with `image_start: owner exception 120s` and a confirmation ending in ` image exception 120s` also accepts `cached: false` with an estimated start of at most 120 s on a node not called slow. The gate then reports the 6.49 GB paid transfer and keeps the whole 8 minutes in the reserve. `storage_gb: null` is accepted for a secure node whose `local_volume_gb` is at least 40; a stated `storage_gb` must be at least 10, because almost nothing is written there: `storage_gb` is the limit of the container's own filesystem and null when the node cannot impose one, `local_volume_gb` is the volume at `/root` ([OpenAPI](https://lium.io/api/openapi.json), `JobQuoteAllocation`; free quote 53170394050). Everything is therefore kept in `/root`. Before the first copy the pod requires that the work directory is on a separate mount at `/root`, not on the container overlay, with at least 36 GB free, and records both (`local_volume` event). Lium encrypts that volume by default and [reports](https://docs.lium.io/pod-users/encrypted-volumes) about 210 MB/s for writes, so the copy may take about 160 seconds of its 600; we have not measured it. A refused allocation is recorded with the offered and needed RAM, disk and share. A refusal is recorded with its known fields (`cached`, `estimated_s`, `slow_node`), without node IDs. The boot limit is therefore 8 minutes, not 15.
+1. The 6.49 GB image is on the node, or the provider estimates a start of at most 120 s on a node it does not call slow (`verify_cached_image`; its estimate, no guarantee). This is the owner's standing rule since 2027-01-02, for `secure` only; `spot` still needs the image on the node. Without the image the gate reports the 6.49 GB paid transfer and keeps the whole 8 minutes in the reserve. `storage_gb: null` is accepted for a secure node whose `local_volume_gb` is at least 40; a stated `storage_gb` must be at least 10, because almost nothing is written there: `storage_gb` is the limit of the container's own filesystem and null when the node cannot impose one, `local_volume_gb` is the volume at `/root` ([OpenAPI](https://lium.io/api/openapi.json), `JobQuoteAllocation`; free quote 53170394050). Everything is therefore kept in `/root`. Before the first copy the pod requires that the work directory is on a separate mount at `/root`, not on the container overlay, with at least 36 GB free, and records both (`local_volume` event). Lium encrypts that volume by default and [reports](https://docs.lium.io/pod-users/encrypted-volumes) about 210 MB/s for writes, so the copy may take about 160 seconds of its 600; we have not measured it. A refused allocation is recorded with the offered and needed RAM, disk and share. A refusal is recorded with its known fields (`cached`, `estimated_s`, `slow_node`), without node IDs. The boot limit is therefore 8 minutes, not 15.
 2. `experiments/gpulab/cold_gate.py` adds up everything the paid hour has to move. The volume has not been measured, so its full copy limit counts:
 
 | Stage | Seconds |
@@ -92,8 +95,8 @@ The original expiry is January 8, 10:59:25.216069 UTC; never extend it.
 The workflow now accepts an additional `runtime_source_run` input. The
 confirmation strings for this configuration are:
 
-    quote only Qwen4 secure 60m target max $0.40 runtime cache run RUN
-    rent Qwen4 secure 60m target 1h max $0.40 runtime cache run RUN
+    quote only Qwen4 secure 60m target max $0.40 runtime cache run RUN with default settings
+    rent Qwen4 secure 60m target 1h max $0.40 runtime cache run RUN with default settings
 
 These are examples, not authorization. Replace tier/minutes/RUN only with the
 owner-approved exact values. New runtime-mode requests retain the original

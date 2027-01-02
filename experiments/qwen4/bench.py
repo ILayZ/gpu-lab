@@ -24,6 +24,7 @@ PINS=json.loads((HERE/'pins.json').read_text())
 TASKS=json.loads((HERE/'tasks.json').read_text())
 RESULTS=HERE/'results'
 WORK=HERE/'work'
+LAUNCH_FLOORS={'min_vram_gb':{'vram_mib':'vram_mib','vram_free_mib':'free_vram_mib'},'min_ram_gb':{'ram_bytes':'ram','available_bytes':'free_ram'},'min_disk_gb':{'disk_bytes':'free_disk'}}
 LOCAL_VOLUME='/root'  # where the template mounts the pod's local volume
 # Run 52941643376: all 41 layers on the card, 2.8 GB server memory while answering,
 # 33.4 GB written. The 12 GB n-gram table is read from disk; the rest is spare,
@@ -163,6 +164,23 @@ GPU_NAME=re.compile(r'NVIDIA (?:GeForce RTX [345]0[6-9]0(?: Ti)?(?: SUPER)?|RTX 
 def gpu_fits(name, total, free):
     need=pod_needs()
     return GPU_NAME.fullmatch(name) is not None and total>=need['vram_mib'] and need['free_vram_mib']<=free<=total
+
+
+def check_launch(hardware,launch):
+    """Refuse a pod that is not what this launch chose, before the copy costs time.
+
+    A catalogue GB is not what the pod measures, so hardware.json holds the
+    pod's own minimum. A launch that asks for more raises it in proportion.
+    """
+    require(isinstance(launch,dict) and set(launch)=={'gpu_model',*LAUNCH_FLOORS},'launch choice incomplete')
+    require(isinstance(launch['gpu_model'],str) and re.fullmatch('NVIDIA (?:GeForce )?'+re.escape(launch['gpu_model']),hardware['gpu']),'the pod has another GPU than the one we rented')
+    request=json.loads((HERE/'hardware.json').read_text())['request']; need=pod_needs()
+    for name,fields in LAUNCH_FLOORS.items():
+        asked,least=launch[name],request[name]['least']
+        require(type(asked) is int and least<=asked<=request[name]['most'],f'{name}: outside the limits')
+        for field,key in fields.items():
+            require(hardware[field]>=need[key]*asked/least,f'the pod has less than this launch asked for: {field}, {name}={asked}')
+    event('launch_checked',**launch)
 
 
 def resources():
@@ -699,12 +717,13 @@ def copy_weights(limit,strict=False):
     return elapsed,{r['name']:{'bytes':r['bytes'],'sha256':r['sha256'],'seconds':r['copy_hash_s']} for r in done}
 
 
-def run(seconds,runtime_cached=False):
+def run(seconds,runtime_cached=False,launch=None):
     global SERVER_PID
     require(120<=seconds<=3000,'invalid run bound')
     deadline=STARTED+seconds
     stage('hardware',limit_s=seconds)
     hardware=resources(); atomic_json(RESULTS/'resources.json',hardware)
+    if launch is not None: check_launch(hardware,launch)
     stage('install')
     runtime_limit=min(RUNTIME_LIMIT_S,deadline-time.monotonic()-120)
     if runtime_cached:exe,env,version=install_binary('cuda',runtime_limit,runtime_cached=True)
@@ -773,4 +792,4 @@ if __name__=='__main__':
             require(set(missing)<={'libcuda.so.1'},'unexpected missing CUDA template library')
             print(path.name+': '+('driver library not present (CPU runner)' if missing else 'all dependencies resolved'))
     else:
-        with recorded(): run(args.run,runtime_cached=args.runtime_cache)
+        with recorded(): run(args.run,runtime_cached=args.runtime_cache,launch=json.loads((HERE/'launch.json').read_text()))

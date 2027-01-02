@@ -353,6 +353,19 @@ class Telemetry(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError,error): bench.copy_weights(30)
                         self.assertEqual(list(work.iterdir()),[])
 
+    def test_a_pod_other_than_the_chosen_one_stops_before_the_copy(self):
+        launch={'gpu_model':'RTX 5090','min_vram_gb':32,'min_ram_gb':60,'min_disk_gb':80}
+        pod={'gpu':'NVIDIA GeForce RTX 5090','vram_mib':32607,'vram_free_mib':32100,'driver':'x','ram_bytes':60*1024**3,'available_bytes':55*1024**3,'disk_bytes':80*10**9,'cpus':8}
+        bench.RESULTS.mkdir(parents=True,exist_ok=True); bench.check_launch(pod,launch)
+        small={'gpu_model':'RTX 4090','min_vram_gb':24,'min_ram_gb':30,'min_disk_gb':40}
+        bench.check_launch(pod|{'gpu':'NVIDIA GeForce RTX 4090','vram_mib':24564,'vram_free_mib':24040,'ram_bytes':28*1024**3,'available_bytes':24*1024**3,'disk_bytes':36*10**9},small)
+        cases=[({'gpu':'NVIDIA GeForce RTX 4090'},{},'another GPU'),({'gpu':'NVIDIA GeForce RTX 5090 D'},{},'another GPU'),({'vram_mib':24564},{},'vram_mib'),({'vram_free_mib':29999},{},'vram_free_mib'),
+               ({'ram_bytes':55*1024**3},{},'ram_bytes'),({'available_bytes':47*1024**3},{},'available_bytes'),({'disk_bytes':71*10**9},{},'disk_bytes'),
+               ({},{'min_vram_gb':8},'outside'),({},{'min_ram_gb':60.0},'outside'),({},{'extra':1},'incomplete'),({},{'gpu_model':None},'another GPU')]
+        for change,choice,error in cases:
+            with self.subTest(change=change,choice=choice),patch.object(bench,'resources',return_value=pod|change),patch.object(bench,'install_binary',side_effect=AssertionError('too late')),patch.object(bench,'copy_weights',side_effect=AssertionError('too late')):
+                with self.assertRaisesRegex(RuntimeError,error): bench.run(3000,launch=launch|choice)
+
     def test_stuck_volume_read_ends_at_the_limit(self):
         bench.RESULTS.mkdir(parents=True,exist_ok=True); bench.WORK.mkdir(parents=True,exist_ok=True); free=threading.Event(); self.addCleanup(free.set)
         class Stuck:

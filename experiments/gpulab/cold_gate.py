@@ -26,8 +26,8 @@ def seconds(n, mbps):
 def ceil(x):
     return -(-x.numerator // x.denominator)
 
-def image_exception(row, scope, reserve):
-    """A named, explicitly launched exception: the image is pulled during a paid start."""
+def image_start_cost(row, scope, reserve):
+    """The image is not on the node and is pulled during a paid start, under a named rule."""
     estimate = row.get("estimated_seconds") if isinstance(row, dict) else None
     limit = row.get("limit_seconds") if isinstance(row, dict) else None
     boot = row.get("boot_limit_seconds") if isinstance(row, dict) else None
@@ -110,12 +110,12 @@ def evaluate(manifest):
     if not isinstance(absent, list) or any(not isinstance(x, str) or x not in CATEGORIES for x in absent):
         fail.append("invalid_not_applicable")
         absent = []
-    exception = manifest.get("image_start_exception")
-    if exception is not None:
+    pull = manifest.get("image_start_rule")
+    if pull is not None:
         # Not "nothing to transfer": the bytes are paid and reported, and the
         # whole boot limit, not the estimate, is in the load reserve.
-        if not image_exception(exception, scope, reserve) or "image" in categories | set(absent):
-            fail.append("invalid_image_start_exception")
+        if not image_start_cost(pull, scope, reserve) or "image" in categories | set(absent):
+            fail.append("invalid_image_start_rule")
         categories = categories | {"image"}
     if categories & set(absent) or categories | set(absent) != CATEGORIES:
         fail.append("inventory_categories_unaccounted")
@@ -187,7 +187,7 @@ def evaluate(manifest):
             "reserve_seconds": reserve_total,
             "volume_trial_hard_cap_seconds": volume_trial_cap,
             "provider_free_deadline_seconds": free_deadline if totals["provider_free"] else None,
-            "image_start_exception": exception}
+            "image_start_rule": pull}
 
 def unique_object(pairs):
     obj = {}
