@@ -74,7 +74,7 @@ SEARCH_S = 90  # all questions together: shorter than IMAGE_EVIDENCE_S and the q
 CALL_S = 10
 QWEN_CONTAINER_GB = 10  # Qwen4 writes to the local volume, hardly anything to the container itself
 IMAGE_EVIDENCE_S = 180  # from the provider's answer to the rent request
-QWEN_RESULTS = {"install.log", "versions.txt", "gpu.csv", "events.jsonl", "resources.json", "transfer.json", "qwen-report.json", "server.log"}
+QWEN_RESULTS = {"install.log", "versions.txt", "gpu.csv", "events.jsonl", "resources.json", "transfer.json", "qwen-report.json", "thinking.jsonl", "server.log"}
 ALOMA_RESULTS = {"install.log", "versions.txt", "gpu.csv", "aloma-report.json", "aloma-report.log"}
 MAX_ARTIFACT = 40 * 1024 * 1024
 SNAPSHOT_SECONDS = 45
@@ -2182,10 +2182,10 @@ def configure_qwen():
     HERE = HERE.parent / "qwen4"
     # /root is the local volume, whose size the quote states; /tmp is not.
     RESULTS, REMOTE = HERE / "results", "/root/qwen4-bench"
-    MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN = .35, 30, 30, 40, 300
+    MAX_PRICE, MIN_RAM, MIN_ALLOC_RAM, MIN_DISK, MIN_DOWN = .40, 30, 30, 40, 300
     TARGET_MINUTES, TARGET_TIER, MAX_RENT_ATTEMPTS = int(minutes), tier, 1
-    CONFIRM = f"rent Qwen4 RTX4090 {tier} {minutes}m target 1h max $0.35"
-    QUOTE_CONFIRM = f"quote only Qwen4 RTX4090 {tier} {minutes}m target max $0.35"
+    CONFIRM = f"rent Qwen4 RTX4090 {tier} {minutes}m target 1h max $0.40"
+    QUOTE_CONFIRM = f"quote only Qwen4 RTX4090 {tier} {minutes}m target max $0.40"
     if RUNTIME_SOURCE_RUN:
         suffix=f" runtime cache run {RUNTIME_SOURCE_RUN}"
         CONFIRM+=suffix;QUOTE_CONFIRM+=suffix
