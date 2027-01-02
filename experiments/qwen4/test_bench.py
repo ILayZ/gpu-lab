@@ -355,6 +355,23 @@ class Telemetry(unittest.TestCase):
         self.assertLess(time.monotonic()-start,5)
         self.assertIn('copying',[e['event'] for e in self.events()])
 
+    def test_slow_volume_is_seen_after_ninety_seconds(self):
+        total=sum(v[0] for v in bench.PINS['weights'].values()); gb=10**9
+        slow=((15,.011),(60,.011),(75.3,2.158),(90.3,2.158),(150.6,4.306),(300,7.6),(600,17.19)); fast=((15,.011),(30.2,2.158),(90.9,12.272),(182.7,25.781))
+        self.assertEqual([bench.too_slow(b*gb,total,t,600) for t,b in slow],[False]*3+[True]*4)
+        self.assertFalse(any(bench.too_slow(b*gb,total,t,600) for t,b in fast))
+        for t in range(90,600,5):  # just fast enough, seen in steps of 2.15 GB
+            self.assertFalse(bench.too_slow(int(total*t/600/2.15e9)*2.15e9,total,t,600),t)
+
+    def test_slow_copy_ends_the_run_early(self):
+        bench.RESULTS.mkdir(parents=True,exist_ok=True);bench.WORK.mkdir(parents=True,exist_ok=True);free=threading.Event();self.addCleanup(free.set)
+        class Stuck:
+            def stage_local(*a):free.wait(30);return []
+        start=time.monotonic()
+        with patch.multiple(bench,model_cache=lambda:Stuck,SPEED_CHECK_S=0,COPY_STEP=0),patch.object(threading.Thread,'join',lambda s,t=None:time.sleep(.01)),self.assertRaisesRegex(RuntimeError,'volume too slow: 0.0 of 32.9 GB'):
+            bench.copy_weights(600,strict=True)
+        self.assertLess(time.monotonic()-start,5)
+
     def test_runtime_ready_weights_have_no_watchdog_grace(self):
         bench.RESULTS.mkdir(parents=True,exist_ok=True);bench.WORK.mkdir(parents=True,exist_ok=True)
         free=threading.Event();self.addCleanup(free.set)

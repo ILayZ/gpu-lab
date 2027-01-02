@@ -50,6 +50,7 @@ BENCH_PROTOCOL='qwen4-contract-v3-512-think12288'
 CALL_LIMIT_S=90
 MAX_REPORT=1024*1024
 VOLUME=Path('/mnt')  # where Lium mounts the staged weights
+SPEED_CHECK_S,COPY_STEP=90,2200*10**6
 COPY_LIMIT_S=600  # first use measures the volume; a slow one must not eat the hour
 MODES=('free','schema','think')
 REPEATS=2
@@ -654,6 +655,16 @@ def validate_runtime_result(dest,report):
             'runtime cold fetch observed')
 
 
+def too_slow(copied,total,elapsed,limit):
+    """Whether the speed so far cannot finish the copy inside its limit.
+
+    Run 53219733062 had 2.2 of 32.9 GB after 90 s and lost ten paid minutes;
+    run 53203653135 had 12.3 GB by then. The size on disk grows in steps of
+    about 2 GB, so one step is always granted.
+    """
+    return elapsed>=SPEED_CHECK_S and (copied+COPY_STEP)*limit<total*elapsed
+
+
 def copy_weights(limit,strict=False):
     """Volume to local disk, hashed on the way. There is no download fallback.
 
@@ -675,6 +686,8 @@ def copy_weights(limit,strict=False):
             copied=sum(attempt(lambda: p.stat().st_size) or 0 for p in WORK.iterdir() if '.gguf' in p.name)
             event('copying',bytes=copied,total_bytes=total,seconds=round(time.monotonic()-start,1))
             require(time.monotonic()<watchdog,'volume copy exceeded its time limit')
+            spent=time.monotonic()-start
+            require(not too_slow(copied,total,spent,limit),f'volume too slow: {copied/1e9:.1f} of {total/1e9:.1f} GB in {spent:.0f} s')
     if failed: raise failed[0]
     elapsed=time.monotonic()-start
     if strict:require(elapsed<=limit,'volume copy exceeded its time limit')

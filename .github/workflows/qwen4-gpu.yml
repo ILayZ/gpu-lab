@@ -39,6 +39,11 @@ on:
         type: string
         required: false
         default: ''
+      skip_nodes:
+        description: 'Node UUIDs to leave out, separated by spaces, e.g. one with a slow volume'
+        type: string
+        required: false
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -93,6 +98,7 @@ jobs:
       QWEN_VOLUME: ${{ inputs.volume_id }}
       QWEN_SOURCE_RUN: ${{ inputs.source_run }}
       QWEN_RUNTIME_SOURCE_RUN: ${{ inputs.runtime_source_run }}
+      QWEN_SKIP_NODES: ${{ inputs.skip_nodes }}
     permissions:
       contents: read
       actions: read
@@ -154,6 +160,7 @@ jobs:
       QWEN_VOLUME: ${{ inputs.volume_id }}
       QWEN_SOURCE_RUN: ${{ inputs.source_run }}
       QWEN_RUNTIME_SOURCE_RUN: ${{ inputs.runtime_source_run }}
+      QWEN_SKIP_NODES: ${{ inputs.skip_nodes }}
     permissions:
       contents: read
       actions: read

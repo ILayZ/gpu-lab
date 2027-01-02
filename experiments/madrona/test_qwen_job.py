@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import uuid
 import unittest
 from unittest.mock import patch
 import lium_job as job
@@ -82,7 +83,7 @@ def with_cache(replies):
 
 class QwenSelection(unittest.TestCase):
     def setUp(self):
-        names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN','RUNTIME_SOURCE_RUN')
+        names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN','RUNTIME_SOURCE_RUN','SKIP_NODES')
         restore=patch.multiple(job,**{n:getattr(job,n) for n in names});restore.start();self.addCleanup(restore.stop)
         with patch.dict(os.environ,{'QWEN_TIER':'secure','QWEN_MINUTES':'60','QWEN_VOLUME':VOLUME,'QWEN_SOURCE_RUN':'123'},clear=True):job.configure_qwen()
         # A receipt outside the repository; everything else keeps the real folder.
@@ -94,6 +95,23 @@ class QwenSelection(unittest.TestCase):
         reader=patch.object(job,'staging_receipt',proof); reader.start(); self.addCleanup(reader.stop)
         write_proof(self.home)
         self.node=test_job.SafetyTests().node()|{'tier':'secure','price_per_gpu_hour':.40,'ram_gb':55,'disk_free_gb':100,'network_download_mbps':300,'gpu_count':1,'gpu_driver':'595.58.03'}
+
+    def test_named_nodes_are_left_out(self):
+        other=self.node|{'id':str(uuid.uuid4())}; seen=[]
+        def quote(nodes,*a): seen.append([n['id'] for n in nodes]); return nodes[0]
+        with patch.object(job,'api',return_value={}),patch.object(job,'candidate_offers',return_value=[self.node,other]),patch.object(job,'secure_qwen_node_quote',quote),patch.object(job,'refuse_dry_run_pod'):
+            job.select_live_offer('ssh',"1",1,set(),'k')
+            with patch.object(job,'SKIP_NODES',{self.node['id']}):
+                job.select_live_offer('ssh',"1",1,set(),'k')
+                with self.assertRaisesRegex(RuntimeError,'no fresh eligible'): job.select_live_offer('ssh',"1",1,{other['id']},'k')
+        self.assertEqual(seen,[[self.node['id'],other['id']],[other['id']]])
+        good=self.node['id']
+        for text,count in (('',0),(good,1),(f"{good}  {other['id']}",2)):
+            with patch.dict(os.environ,{'QWEN_SKIP_NODES':text}): self.assertEqual(len(job.skipped_nodes()),count)
+        for text in ('x',good[:8],good.upper()+'A',good+','+other['id'],' '.join(str(uuid.uuid4()) for _ in range(9))):
+            with self.subTest(text=text),patch.dict(os.environ,{'QWEN_SKIP_NODES':text}),self.assertRaisesRegex(SystemExit,'no rent'): job.skipped_nodes()
+        text=(Path(job.__file__).parents[2]/'.github/workflows/qwen4-gpu.yml').read_text()
+        self.assertEqual(text.count('QWEN_SKIP_NODES: ${{ inputs.skip_nodes }}'),2)
 
     def test_price_tier_resources_and_quote(self):
         self.assertEqual(job.MAX_RENT_ATTEMPTS,1);self.assertEqual(job.TARGET_MINUTES,60)
@@ -634,7 +652,7 @@ class QwenSelection(unittest.TestCase):
 
 class RuntimePilot(unittest.TestCase):
     def setUp(self):
-        names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN','RUNTIME_SOURCE_RUN')
+        names=('WORKLOAD','POD_PREFIX','PACKAGE_FILES','RUN_MODE','HERE','RESULTS','REMOTE','CONFIRM','QUOTE_CONFIRM','MAX_RENT_ATTEMPTS','MAX_PRICE','MIN_RAM','MIN_ALLOC_RAM','MIN_DISK','MIN_DOWN','TARGET_MINUTES','TARGET_TIER','VOLUME_ID','SOURCE_RUN','RUNTIME_SOURCE_RUN','SKIP_NODES')
         restore=patch.multiple(job,**{n:getattr(job,n) for n in names});restore.start();self.addCleanup(restore.stop)
         self.rc=job.load_module("rt_contract",job.HERE.parent/"model_cache/runtime_cache.py")
         self.cache=job.load_module("model_cache",job.HERE.parent/"model_cache/cache.py")
